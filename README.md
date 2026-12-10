@@ -103,7 +103,7 @@ downloads page can just work, tim:
 - [videos](#videos) · [screenshots](#screenshots) · [what it does](#what-it-does)
 - [install](#install) · [uninstall](#uninstall) · [first start](#first-start)
 - [security](#security) · [epic accounts and sign-in](#epic-accounts-and-sign-in) · [privacy](#privacy)
-- [status](#status) · [limits and known issues](#limits-and-known-issues)
+- [status](#status) · [roadmap](ROADMAP.md) · [limits and known issues](#limits-and-known-issues)
 - [how it works](#how-it-works) · [building from source](#building-from-source)
 - [support me](#support-me) · [licence](#licence)
 
@@ -173,6 +173,8 @@ time. if tim's getting your money anyway, someone else might as well get a cut.
   anti-cheat doesn't allow the steam deck, and that one's on tim, not us.
 - **other launchers**: riot games, gog and roblox get the same treatment: their games in steam's library, an
   account switcher inside steam, and updates handled by steam like a steam game's. more games, fewer launchers.
+
+the full list of what's planned is in the **[roadmap](ROADMAP.md)**.
 
 ---
 
