@@ -1,0 +1,22 @@
+[package]
+name = "weener-coexist-test"
+description = "Stand-in test for weener + Millennium sharing Steam's debugging pipe (M7)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "steam"
+path = "src/bin/steam.rs"
+
+[[bin]]
+name = "steamwebhelper"
+path = "src/bin/steamwebhelper.rs"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+retour = "0.3.1"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_LibraryLoader"] }

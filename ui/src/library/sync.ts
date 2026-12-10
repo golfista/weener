@@ -1,0 +1,544 @@
+// Puts the Epic library into Steam's own library, using Steam's own data:
+//  - each Epic game is a non-Steam shortcut: `"<weener>\epicd.exe" launch <AppName>`;
+//  - all of them are in a normal (not dynamic) user collection "Epic Games";
+//  - artwork is applied with SetCustomArtworkForApp and kept current: epicd re-resolves it
+//    when Epic's images or the game change (and every few days for Steam/SteamGridDB) and
+//    says which assets changed; art the user set or cleared themselves is never touched.
+// The AppName -> shortcut appid mapping lives in epicd (data\shortcuts.json). The shortcut's
+// exe and name never change after creation, so its appid (and playtime, collections) stays
+// stable.
+
+import { call } from '../ipc';
+import { applySearchAliases } from './searchAliases';
+import { onAppOverviewChanges, setPlaytimeProvider } from '../steam/clienthooks';
+import { loadAchievements } from '../epic/achievements';
+import { allEpicGames } from '../epic/state';
+
+declare const SteamClient: any;
+declare const appStore: any;
+declare const collectionStore: any;
+
+export const COLLECTION_NAME = 'Epic Games';
+const ASSET_TYPE: Record<string, number> = { capsule: 0, hero: 1, logo: 2, header: 3 };
+
+interface ShortcutEntry {
+  appId: number;
+  art?: boolean;
+  /** The game left the library and its shortcut was removed (the art record is kept). */
+  removed?: boolean;
+}
+
+const status: any = { running: false, last: null, errors: [] as string[] };
+export const syncStatus = status;
+
+function overview(appId: number) {
+  try {
+    return appStore.GetAppOverviewByAppID(appId);
+  } catch {
+    return null;
+  }
+}
+
+/** A shortcut's target (Steam's app details), or null. */
+function shortcutExe(appId: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    const apps = (window as any).SteamClient && (window as any).SteamClient.Apps;
+    if (!apps || typeof apps.RegisterForAppDetails !== 'function') return resolve(null);
+    let reg: any = null;
+    const done = (v: string | null) => {
+      clearTimeout(timer);
+      try {
+        reg && reg.unregister && reg.unregister();
+      } catch {}
+      resolve(v);
+    };
+    const timer = setTimeout(() => done(null), 4000);
+    try {
+      reg = apps.RegisterForAppDetails(appId, (d: any) => done(d && typeof d.strShortcutExe === 'string' ? d.strShortcutExe : null));
+    } catch {
+      done(null);
+    }
+  });
+}
+
+async function waitForOverview(appId: number, ms = 15000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const o = overview(appId);
+    if (o) return o;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return null;
+}
+
+/** Steam's stored user collections (works before the Library page has ever been shown). */
+function findCollection(): any {
+  const all: any = collectionStore.collectionsFromStorage;
+  for (const c of all ? all.values() : []) {
+    if (String(c.id).startsWith('uc-') && c.displayName === COLLECTION_NAME) return c;
+  }
+  return null;
+}
+
+/** The id of weener's "Epic Games" collection, once it exists. */
+export function epicCollectionId(): string | undefined {
+  const c = findCollection();
+  return c ? String(c.id) : undefined;
+}
+
+/**
+ * The "Epic Games" shelf on the library Home page (user's choice, 2026-12-07): added once with
+ * Steam's own call (showcaseStore.AddNewShowcase, the one behind Steam's EA Play shelf button).
+ * Recorded in weener's settings, so a shelf the user removes is never added back.
+ */
+async function addHomeShelfOnce(collection: any) {
+  try {
+    const settings: any = await call('settings.get');
+    if (settings && settings.homeShelfAdded) return;
+    const store = (window as any).showcaseStore;
+    const id = collection && collection.id && !String(collection.id).startsWith('uc-') ? null : collection && collection.id;
+    if (!store || typeof store.AddNewShowcase !== 'function' || !id) return;
+    if (!(store.showcases || []).some((s: any) => s && s.strCollectionId === id)) store.AddNewShowcase(id);
+    await call('settings.set', { key: 'homeShelfAdded', value: true });
+  } catch (e) {
+    console.warn('[weener] home shelf', e);
+  }
+}
+
+async function ensureCollection(): Promise<any> {
+  let c = findCollection();
+  if (!c) {
+    c = collectionStore.NewUnsavedCollection(COLLECTION_NAME, undefined, []);
+    await c.Save();
+    c = findCollection() || c;
+  }
+  return c;
+}
+
+function cropBase64(b64: string, ext: string, w: number, h: number, as: 'jpeg' | 'png' = 'jpeg'): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const target = w / h;
+      const src = img.width / img.height;
+      let sx = 0, sy = 0, sw = img.width, sh = img.height;
+      if (src > target) {
+        sw = img.height * target;
+        sx = (img.width - sw) / 2;
+      } else {
+        sh = img.width / target;
+        sy = (img.height - sh) / 2;
+      }
+      const scale = Math.min(1, w / sw);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(sw * scale);
+      canvas.height = Math.round(sh * scale);
+      const ctx = canvas.getContext('2d')!;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      resolve((as === 'png' ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.92)).split(',')[1]);
+    };
+    img.onerror = () => reject(new Error('image decode failed'));
+    img.src = `data:image/${ext === 'png' ? 'png' : 'jpeg'};base64,${b64}`;
+  });
+}
+
+/** The signed-in Steam user's account id (userdata folder name). */
+function steamAccount(): string {
+  try {
+    const sid = (window as any).App.m_CurrentUser.strSteamID;
+    return String(BigInt(sid) - 76561197960265728n);
+  } catch {
+    return '';
+  }
+}
+
+/** Applies whatever art epicd says is new for this game. Returns the kinds applied. */
+async function applyArt(appId: number, appName: string): Promise<string[]> {
+  const steamAccountId = steamAccount();
+  if (!steamAccountId) return [];
+  const art = await call('art.pending', { appName, appId, steamAccount: steamAccountId }, 120000);
+  const kinds: Record<string, string> = {};
+  for (const [kind, a] of Object.entries<any>(art.assets || {})) {
+    if (!a || !a.b64) continue;
+    if (kind === 'icon') {
+      // The library list icon: a square PNG file the shortcut points at.
+      const [w, h] = a.crop || [256, 256];
+      const png = await cropBase64(a.b64, a.ext, w, h, 'png');
+      const { path } = await call('art.saveIcon', { appName, b64: png });
+      // Point the shortcut at weener's file once; later refreshes just rewrite that file, so an
+      // icon the user picked in Properties stays theirs.
+      if (a.first) SteamClient.Apps.SetShortcutIcon(appId, path);
+      kinds[kind] = a.fp;
+      continue;
+    }
+    const type = ASSET_TYPE[kind];
+    if (type === undefined) continue;
+    let b64 = a.b64;
+    let ext = a.ext === 'png' ? 'png' : 'jpg';
+    if (a.crop) {
+      b64 = await cropBase64(a.b64, a.ext, a.crop[0], a.crop[1]);
+      ext = 'jpg';
+    }
+    await SteamClient.Apps.SetCustomArtworkForApp(appId, b64, ext, type);
+    kinds[kind] = a.fp;
+  }
+  if (Object.keys(kinds).length) await call('art.applied', { appName, appId, steamAccount: steamAccountId, kinds }, 30000);
+  return Object.keys(kinds);
+}
+
+// ---- Play time ---------------------------------------------------------------------------------
+// Epic's play time for the account is the source of truth: sessions started from Steam are
+// reported to Epic when the game closes (epicd launch), and the library is refreshed then.
+// Every Steam view (game page, library sort, Home shelves) reads `minutes_playtime_forever`
+// from the app overview, so for Epic games that field returns Epic's total (Steam's own count is
+// kept underneath and used only for games Epic has no play time for). Nothing is written back
+// to Steam.
+const epicMinutes = new Map<number, number>();
+/** Epic's total play time for a game (minutes), if Epic has any. */
+export function epicPlaytimeMinutes(appId: number): number | undefined {
+  return epicMinutes.get(appId);
+}
+setPlaytimeProvider(epicPlaytimeMinutes);
+/** Listeners told when an Epic game's play time changes (Steam doesn't redraw for it). */
+const playtimeListeners = new Set<(appId: number) => void>();
+export function onEpicPlaytimeChanged(cb: (appId: number) => void): () => void {
+  playtimeListeners.add(cb);
+  return () => playtimeListeners.delete(cb);
+}
+export function applyEpicPlaytime(appId: number, minutes: number) {
+  const changed = epicMinutes.has(appId) && epicMinutes.get(appId) !== minutes;
+  epicMinutes.set(appId, minutes);
+  if (changed) setTimeout(() => playtimeListeners.forEach((cb) => cb(appId)), 0);
+  const o = overview(appId);
+  if (o) applyEpicPlaytimeTo(o, appId);
+}
+// Controller support from Epic's store tag (epic/controller.ts): Steam's `xbox_controller_support`
+// (2 = full) drives Big Picture's gamepad badge and Steam's "Controller support" filter.
+const controllerSupport = new Map<number, number>();
+export function setEpicControllerSupport(appId: number, level: number) {
+  controllerSupport.set(appId, level);
+  const o = overview(appId);
+  if (o) applyEpicPlaytimeTo(o, appId);
+}
+
+function applyEpicPlaytimeTo(o: any, appId: number) {
+  if (controllerSupport.has(appId)) overrideField(o, 'xbox_controller_support', () => controllerSupport.get(appId));
+  overrideField(o, 'minutes_playtime_forever', () => {
+    const epic = epicMinutes.get(appId);
+    const steam = steamTotal.get(appId);
+    return epic === undefined && steam === undefined ? undefined : Math.max(epic || 0, steam || 0);
+  });
+  overrideField(o, 'minutes_playtime_last_two_weeks', () => steamTwoWeeks.get(appId));
+}
+
+/**
+ * Gives an overview field weener's value (`value()`; undefined = Steam's own). Steam's newer
+ * overview objects don't allow an accessor: the value is set directly there.
+ */
+function overrideField(o: any, field: string, value: () => number | undefined) {
+  const cur = Object.getOwnPropertyDescriptor(o, field);
+  if (cur && cur.configurable === false) {
+    const v = value();
+    if (v !== undefined && o[field] !== v) {
+      try {
+        o[field] = v;
+      } catch {}
+    }
+    return;
+  }
+  if (cur && cur.get && (cur.get as any).__weener) return;
+  let steam = Number(o[field]) || 0;
+  const get: any = () => {
+    const v = value();
+    return v === undefined ? steam : v;
+  };
+  get.__weener = true;
+  Object.defineProperty(o, field, {
+    get,
+    set: (v: any) => {
+      steam = Number(v) || 0;
+    },
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+// Steam's own play time for Epic shortcuts (it records it, by the shortcut's app id as a signed
+// number, in localconfig.vdf, but never puts it on a shortcut's overview): "Last two weeks" in Big
+// Picture and Steam's total where Epic has none. Read from epicd; Steam writes the file as it goes.
+const steamTwoWeeks = new Map<number, number>();
+const steamTotal = new Map<number, number>();
+async function loadSteamShortcutPlaytime() {
+  const acct = steamAccount();
+  if (!acct) return;
+  let m: Record<string, { twoWeeks?: number; total?: number }>;
+  try {
+    m = await call('steam.shortcutPlaytime', { steamAccount: acct });
+  } catch {
+    return;
+  }
+  for (const g of allEpicGames()) {
+    const r = m[String(g.appId | 0)];
+    if (!r) continue;
+    if (r.twoWeeks !== undefined) steamTwoWeeks.set(g.appId, Number(r.twoWeeks) || 0);
+    if (r.total !== undefined) steamTotal.set(g.appId, Number(r.total) || 0);
+    const o = overview(g.appId);
+    if (o) applyEpicPlaytimeTo(o, g.appId);
+  }
+}
+setTimeout(() => {
+  void loadSteamShortcutPlaytime();
+  setInterval(() => void loadSteamShortcutPlaytime(), 120000);
+}, 8000);
+// A replaced overview object (Steam updates an app) gets the values again.
+onAppOverviewChanges(() => {
+  for (const appId of new Set([...epicMinutes.keys(), ...steamTwoWeeks.keys()])) {
+    const o = overview(appId);
+    if (o) applyEpicPlaytimeTo(o, appId);
+  }
+});
+
+/**
+ * When the game was added to the Epic account, as Steam's acquired date (`rt_purchased_time`,
+ * used by "Date acquired" sorting and Steam's acquired labels). Steam never sets one for
+ * shortcuts; if it ever does, Steam's value wins.
+ */
+const epicAcquired = new Map<number, number>();
+/** Recently acquired games Steam was asked to re-sort this session. */
+const resorted = new Set<number>();
+// Steam resets a shortcut's activity time when it updates the app: put it back each time.
+onAppOverviewChanges(() => {
+  for (const [appId, rt] of epicAcquired) {
+    const o = overview(appId);
+    if (o && (Number(o.rt_recent_activity_time) || 0) < rt) applyEpicAcquired(appId, rt);
+  }
+});
+export function applyEpicAcquired(appId: number, rt: number) {
+  epicAcquired.set(appId, rt);
+  const o = overview(appId);
+  if (!o || !rt) return;
+  const curAcq = Object.getOwnPropertyDescriptor(o, 'rt_purchased_time');
+  if (curAcq && curAcq.configurable === false) {
+    // Steam's newer overview objects have fixed fields (MobX observables): set the values the
+    // way Steam's own updates do. Recent activity too, or a just-claimed game (whose shortcut
+    // Steam made seconds ago, activity 0) never reaches the top of Recent.
+    try {
+      if (!Number(o.rt_purchased_time)) o.rt_purchased_time = rt;
+      if ((Number(o.rt_recent_activity_time) || 0) < rt) o.rt_recent_activity_time = rt;
+    } catch {}
+    return;
+  }
+  // Each field on its own: Steam's next overview can carry one of them over and not the other.
+  let changed = false;
+  if (!(curAcq && curAcq.get && (curAcq.get as any).__weener)) {
+    let steam = Number(o.rt_purchased_time) || 0;
+    const get: any = () => steam || rt;
+    get.__weener = true;
+    Object.defineProperty(o, 'rt_purchased_time', {
+      get,
+      set: (v: any) => {
+        steam = Number(v) || 0;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    changed = true;
+  }
+  // Steam's Recent sort and month groups use rt_recent_activity_time, which for a Steam game is
+  // also set by its purchase: a newly bought or claimed Epic game goes to the top the same way.
+  const act = Object.getOwnPropertyDescriptor(o, 'rt_recent_activity_time');
+  if (act && act.configurable === false) {
+    // An observable overview (Steam makes one after some updates): set it as Steam does; MobX
+    // tells Steam's lists, which re-sort by themselves.
+    try {
+      if ((Number(o.rt_recent_activity_time) || 0) < rt) o.rt_recent_activity_time = rt;
+    } catch {}
+  } else if (!(act && act.get && (act.get as any).__weener)) {
+    let steamAct = Number(o.rt_recent_activity_time) || 0;
+    const getAct: any = () => Math.max(steamAct, rt);
+    getAct.__weener = true;
+    Object.defineProperty(o, 'rt_recent_activity_time', {
+      get: getAct,
+      set: (v: any) => {
+        steamAct = Number(v) || 0;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    changed = true;
+  }
+  // Steam's Recent order is computed once and only redone when Steam updates an app; a value set
+  // here doesn't redo it. For a game bought or claimed lately, Steam is asked once per session to
+  // update the shortcut the native way: its name with an invisible zero-width character, then its
+  // name again (nothing visible changes; Steam re-sorts with the times above).
+  if (rt > Date.now() / 1000 - 14 * 86400 && !resorted.has(appId)) {
+    resorted.add(appId);
+    void changed;
+    setTimeout(() => {
+      try {
+        const cur = overview(appId);
+        const name = String((cur && cur.display_name) || '').replace(/​/g, '');
+        if (!name) return;
+        const SC = (window as any).SteamClient;
+        SC.Apps.SetShortcutName(appId, name + '​');
+        setTimeout(() => {
+          try {
+            SC.Apps.SetShortcutName(appId, name);
+          } catch {}
+        }, 400);
+      } catch {}
+    }, 2000);
+  }
+}
+
+/**
+ * Steam replaces an app's overview object when it changes (e.g. after a play session), which
+ * drops the accessors above: re-apply them whenever an Epic overview is seen again.
+ */
+export function ensureEpicOverview(o: any) {
+  try {
+    ensureEpicOverviewUnsafe(o);
+  } catch (e) {
+    // Never let this break Steam's own views.
+    console.warn('[weener] overview fields', e);
+  }
+}
+// Overview objects already given weener's fields (Steam's list rows call this on every draw).
+const prepared = new WeakSet<object>();
+function ensureEpicOverviewUnsafe(o: any) {
+  if (!o || typeof o !== 'object' || prepared.has(o)) return;
+  const id = Number(o.appid);
+  if (epicMinutes.has(id)) {
+    const d = Object.getOwnPropertyDescriptor(o, 'minutes_playtime_forever');
+    if (!(d && d.get && (d.get as any).__weener)) applyEpicPlaytimeTo(o, id);
+  }
+  if (epicAcquired.has(id)) {
+    applyEpicAcquired(id, epicAcquired.get(id)!); // (each field only when missing)
+    // (Later play time changes reach the overview directly: applyEpicPlaytime.)
+    prepared.add(o);
+  }
+}
+
+/** Runs `fn` over `items`, `n` at a time. */
+async function pool<T>(items: T[], n: number, fn: (x: T) => Promise<void>) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (i < items.length) await fn(items[i++]);
+  }));
+}
+
+export async function syncLibrary(): Promise<void> {
+  if (status.running) return;
+  status.running = true;
+  status.errors = [];
+  status.progress = { shortcuts: 0, art: 0, total: 0 };
+  try {
+    const [lib, map, paths] = await Promise.all([call('library.list'), call('shortcuts.get'), call('paths')]);
+    const games: any[] = lib.games || [];
+    if (!games.length) return;
+    status.progress.total = games.length;
+    const exe = `"${paths.epicd}"`;
+    const dir = `"${paths.weenerDir}"`;
+    const collection = await ensureCollection();
+    void addHomeShelfOnce(collection);
+    const inCollection = new Set((collection.allApps || []).map((a: any) => a.appid));
+    const toCollect: any[] = [];
+    const ready: { g: any; appId: number }[] = [];
+
+    let waitedForSteam = false;
+    // Pass 1: every game in Steam's library and in the collection, right away.
+    for (const g of games) {
+      try {
+        // A game needs a name to become a shortcut (second-PC tester, 2026-12-09: launcher games
+        // with no title made nameless shortcuts with no id); epicd always sends one now.
+        if (!g.title) continue;
+        let entry: ShortcutEntry | undefined = map[g.appName];
+        // An entry saved without Steam's app id is no entry.
+        if (entry && typeof entry.appId !== 'number') entry = undefined;
+        // Steam may still be loading shortcuts (just after a start or a restart): the first known one
+        // that's missing gets up to 30 s, later ones 5 s, before it counts as gone and is made again
+        // (a second "Fortnite" appeared after a Restart Steam; second-PC tester, 2026-12-09).
+        if (entry && !overview(entry.appId)) {
+          await waitForOverview(entry.appId, waitedForSteam ? 5000 : 30000);
+          waitedForSteam = true;
+        }
+        if (entry && entry.removed) entry = undefined;
+        if (!entry || !overview(entry.appId)) {
+          // Steam's AddShortcut(name, exe, arguments, command line): no arguments; the start folder is set after.
+          const appId: number = await SteamClient.Apps.AddShortcut(g.title, exe, '', `launch ${g.appName}`);
+          if (typeof appId !== 'number' || !appId) throw new Error('Steam gave no id for the new shortcut');
+          SteamClient.Apps.SetShortcutName(appId, g.title);
+          SteamClient.Apps.SetShortcutLaunchOptions(appId, `launch ${g.appName}`);
+          SteamClient.Apps.SetShortcutStartDir(appId, dir);
+          entry = { appId, removed: false };
+          await call('shortcuts.set', { appName: g.appName, entry });
+        }
+        const o = await waitForOverview(entry.appId);
+        if (o && !inCollection.has(entry.appId)) toCollect.push(o);
+        if (g.epicPlaytime) applyEpicPlaytime(entry.appId, Math.round(g.epicPlaytime / 60));
+        if (g.acquired) applyEpicAcquired(entry.appId, Number(g.acquired));
+        ready.push({ g, appId: entry.appId });
+        // Short names for Steam's library search (uefn, rl, fn…; searchAliases.ts).
+        applySearchAliases(entry.appId, g.title, o);
+        status.progress.shortcuts++;
+      } catch (e: any) {
+        status.errors.push(`${g.title}: ${e && e.message ? e.message : e}`);
+      }
+    }
+    // Leftover weener shortcuts: same name as an Epic game, pointing at weener's epicd.exe, but not
+    // the one weener recorded for it (a sync cut off between AddShortcut and saving its id left one
+    // with no launch options). Removed, as only weener makes shortcuts to epicd.exe.
+    try {
+      const mine = new Set(Object.values(map as Record<string, ShortcutEntry>).map((e) => e && e.appId).concat(ready.map((r) => r.appId)));
+      const titles = new Set(games.map((g) => g.title));
+      const all: any[] = (window as any).appStore && (window as any).appStore.allApps ? (window as any).appStore.allApps : [];
+      for (const o of all) {
+        if (!o || !o.appid || mine.has(o.appid) || !titles.has(o.display_name) || !(o.appid > 0x7fffffff)) continue;
+        const exe = await shortcutExe(o.appid);
+        if (exe && /epicd\.exe/i.test(exe)) {
+          console.warn('[weener] removing a leftover shortcut', o.appid, o.display_name);
+          SteamClient.Apps.RemoveShortcut(o.appid);
+        }
+      }
+    } catch {}
+    // Games no longer in the Epic library (an account signed out, or items that aren't games,
+    // such as Unreal Engine assets) leave Steam's library too, as a lost licence does for a Steam
+    // game. A shortcut's app id comes from its exe and name, so if the game comes back it gets the
+    // same id (screenshots and Steam play time stay with it).
+    const current = new Set(games.map((g) => g.appName));
+    for (const [appName, entry] of Object.entries(map as Record<string, ShortcutEntry>)) {
+      if (current.has(appName) || !entry || entry.removed || typeof entry.appId !== 'number') continue;
+      try {
+        if (overview(entry.appId)) SteamClient.Apps.RemoveShortcut(entry.appId);
+        await call('shortcuts.remove', { appName });
+        status.removed = (status.removed || 0) + 1;
+      } catch (e: any) {
+        status.errors.push(`${appName}: ${e && e.message ? e.message : e}`);
+      }
+    }
+    if (toCollect.length) {
+      const target = collection.AsDragDropCollection ? collection.AsDragDropCollection() : collection;
+      target.AddApps(toCollect);
+      await collection.Save();
+    }
+
+    // Pass 2: artwork and icons, a few games at a time.
+    await pool(ready, 4, async ({ g, appId }) => {
+      try {
+        const applied = await applyArt(appId, g.appName);
+        if (applied.length) console.log(`[weener] ${g.title}: art applied (${applied.join(', ')})`);
+      } catch (e: any) {
+        status.errors.push(`${g.title} art: ${e && e.message ? e.message : e}`);
+      }
+      status.progress.art++;
+    });
+    // Achievements for the games the user plays (installed or with Epic play time), so their
+    // pages show them at once; others load when their page is opened.
+    const played = ready.filter(({ g }) => g.installed || g.epicPlaytime);
+    await pool(played, 2, async ({ g }) => loadAchievements(g.appName));
+    status.last = { at: Date.now(), games: games.length, added: toCollect.length };
+  } finally {
+    status.running = false;
+  }
+}

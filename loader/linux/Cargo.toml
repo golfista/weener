@@ -1,0 +1,13 @@
+[package]
+name = "weener-preload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "weener's Linux loader: an LD_PRELOAD library for Steam"
+
+[lib]
+name = "weener"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

@@ -1,0 +1,11 @@
+{
+  "name": "weener-ui",
+  "private": true,
+  "version": "0.10.0-alpha",
+  "license": "GPL-3.0-only",
+  "description": "weener's UI bundle, injected into Steam's SharedJSContext",
+  "scripts": {
+    "build": "bun build src/index.tsx --outfile dist/weener.js --format iife --target browser --minify-syntax --minify-whitespace",
+    "typecheck": "tsc --noEmit"
+  }
+}

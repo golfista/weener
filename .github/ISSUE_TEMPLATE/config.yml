@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: security problem
+    url: https://github.com/golfista/weener/security/advisories/new
+    about: report it privately, so it can be fixed before anyone abuses it.

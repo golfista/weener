@@ -1,0 +1,716 @@
+//! The Epic download queue: install / update / repair / verify / uninstall, one at a time.
+//!
+//! Each job runs the bundled legendary and reads its progress output (text, not JSON):
+//!   `= Progress: 12.34% (123/1000), Running for 00:00:10, ETA: 00:01:20`
+//!   ` - Downloaded: 123.45 MiB, Written: 120.00 MiB`
+//!   ` + Download\t- 12.34 MiB/s (raw) / 12.00 MiB/s (decompressed)`
+//!   ` + Disk\t- 11.00 MiB/s (write) / 0.00 MiB/s (read)`
+//!   `Download size: 1234.56 MiB (Compression savings: …)`, `Verification progress: 12/34 (35.3%)`
+//! Pause stops legendary; resume runs the same command again and legendary continues from its
+//! resume file. The UI turns this state into Steam's own download data (DownloadItem /
+//! DownloadOverview), so Steam's Downloads page, footer and graph show Epic downloads natively.
+
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::state::State;
+use crate::{legendary, log};
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Job {
+    pub id: u64,
+    pub app_name: String,
+    pub title: String,
+    pub app_id: u64,
+    pub account: String,
+    /// install | update | repair | verify | uninstall
+    pub kind: String,
+    /// queued | running | paused | done | error
+    pub state: String,
+    pub base_path: Option<String>,
+    /// The current install folder. "move": its name is kept under the new base path;
+    /// "uninstall": the folder epicd deletes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_from: Option<String>,
+    pub total_bytes: u64,
+    pub downloaded_bytes: u64,
+    pub written_bytes: u64,
+    pub net_bps: u64,
+    pub peak_net_bps: u64,
+    pub disk_bps: u64,
+    pub eta_secs: u64,
+    pub percent: f64,
+    pub error: Option<String>,
+    pub added_at: u64,
+    pub started_at: u64,
+    pub finished_at: u64,
+    /// The PC on the local network the build's files are being copied from (Steam's "Transferring
+    /// game files on local network from device"), while they are (lan.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lan_peer: Option<String>,
+    /// An update: the installed build it started from (Steam's "Update Failed" applies only while
+    /// that build is still installed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_version: Option<String>,
+    /// "validating" while a repair (Steam's Verify) or weener's check after an install or update
+    /// reads the files (Steam's Validating); empty while downloading.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub phase: String,
+    /// A change of the game's install components (sdl.rs): the full set of legendary install tags
+    /// to have afterwards. Runs as an update of the installed game, like a Steam DLC download.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_tags: Option<Vec<String>>,
+    #[serde(skip)]
+    pid: Option<u32>,
+}
+
+#[derive(Default)]
+pub struct Queue {
+    pub jobs: Vec<Job>,
+    next_id: u64,
+}
+
+impl Queue {
+    pub fn add(&mut self, mut job: Job) -> u64 {
+        self.next_id += 1;
+        job.id = self.next_id;
+        // Replace a finished/failed job for the same game.
+        self.jobs.retain(|j| !(j.app_name == job.app_name && (j.state == "done" || j.state == "error")));
+        if let Some(existing) = self.jobs.iter_mut().find(|j| j.app_name == job.app_name && j.kind == job.kind) {
+            if existing.state == "paused" {
+                existing.state = "queued".into();
+            }
+            return existing.id;
+        }
+        let id = job.id;
+        self.jobs.push(job);
+        id
+    }
+}
+
+pub fn new_job(app_name: &str, title: &str, app_id: u64, account: &str, kind: &str, base_path: Option<String>) -> Job {
+    Job {
+        id: 0,
+        app_name: app_name.into(),
+        title: title.into(),
+        app_id,
+        account: account.into(),
+        kind: kind.into(),
+        state: "queued".into(),
+        base_path,
+        move_from: None,
+        total_bytes: 0,
+        downloaded_bytes: 0,
+        written_bytes: 0,
+        net_bps: 0,
+        peak_net_bps: 0,
+        disk_bps: 0,
+        eta_secs: 0,
+        percent: 0.0,
+        error: None,
+        added_at: crate::accounts::now(),
+        started_at: 0,
+        finished_at: 0,
+        lan_peer: None,
+        from_version: None,
+        phase: String::new(),
+        pid: None,
+        install_tags: None,
+    }
+}
+
+/// True while a download, update or repair is running (background lookups wait for it).
+pub fn busy(state: &State) -> bool {
+    state.jobs.lock().unwrap().jobs.iter().any(|j| j.state == "running")
+}
+
+pub fn snapshot(state: &State) -> Value {
+    json!({ "jobs": state.jobs.lock().unwrap().jobs })
+}
+
+pub(crate) fn publish(state: &State) {
+    state.emit("downloads.state", snapshot(state));
+    save_history(state);
+}
+
+/// Finished and failed downloads stay in Steam's Downloads page (Completed) until the person
+/// clears them, across epicd restarts, like Steam's own: kept in datadownloads.json.
+const HISTORY_MAX: usize = 50;
+fn history_file(state: &State) -> std::path::PathBuf {
+    state.data_dir.join("downloads.json")
+}
+fn save_history(state: &State) {
+    let done: Vec<Job> = state.jobs.lock().unwrap().jobs.iter().filter(|j| j.state == "done" || j.state == "error").cloned().collect();
+    let keep = &done[done.len().saturating_sub(HISTORY_MAX)..];
+    if let Ok(t) = serde_json::to_string(keep) {
+        let _ = std::fs::write(history_file(state), t);
+    }
+}
+fn load_history(state: &State) {
+    let Some(list) = std::fs::read_to_string(history_file(state)).ok().and_then(|t| serde_json::from_str::<Vec<Job>>(&t).ok()) else { return };
+    let mut q = state.jobs.lock().unwrap();
+    for mut j in list {
+        if q.jobs.iter().any(|x| x.app_name == j.app_name) {
+            continue;
+        }
+        q.next_id += 1;
+        j.id = q.next_id;
+        q.jobs.push(j);
+    }
+}
+
+/// Starts the queue worker (once).
+pub fn start_worker(state: Arc<State>) {
+    load_history(&state);
+    std::thread::spawn(move || loop {
+        let next = {
+            let q = state.jobs.lock().unwrap();
+            if q.jobs.iter().any(|j| j.state == "running") { None } else { q.jobs.iter().find(|j| j.state == "queued").map(|j| j.id) }
+        };
+        match next {
+            Some(id) => run_job(&state, id),
+            None => std::thread::sleep(Duration::from_millis(500)),
+        }
+    });
+}
+
+pub(crate) fn with_job<R>(state: &State, id: u64, f: impl FnOnce(&mut Job) -> R) -> Option<R> {
+    state.jobs.lock().unwrap().jobs.iter_mut().find(|j| j.id == id).map(f)
+}
+
+fn run_job(state: &Arc<State>, id: u64) {
+    let Some(job) = with_job(state, id, |j| {
+        j.state = "running".into();
+        j.error = None;
+        if j.started_at == 0 {
+            j.started_at = crate::accounts::now();
+        }
+        j.clone()
+    }) else {
+        return;
+    };
+    publish(state);
+    log(&format!("job {} {} {} started", job.id, job.kind, job.app_name));
+
+    let cfg = state.accounts.lock().unwrap().config_dir(&job.account);
+    if job.kind == "update" {
+        let from = crate::rpc::read_library(state)["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(job.app_name.as_str()))).and_then(|g| g["installed"]["version"].as_str().map(str::to_string));
+        with_job(state, id, |j| j.from_version = from);
+    }
+    // Steam's local network game transfer: the files other PCs here have of the build are copied
+    // first and legendary downloads only the rest (lan.rs), for installs and updates alike.
+    if (job.kind == "install" || job.kind == "update") && job.install_tags.is_none() {
+        crate::lan::transfer(state, id, &job.app_name, &cfg, job.kind == "update", job.base_path.as_deref());
+        if with_job(state, id, |j| j.state != "running").unwrap_or(true) {
+            publish(state);
+            return; // paused or removed while copying
+        }
+    }
+    // Steam's Verify checks every file: a leftover resume list would make legendary skip them all
+    // unchecked ("Skipping 101 files based on resume data", 2026-12-09, after a LAN install).
+    if job.kind == "repair" || job.kind == "verify" {
+        let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, &job.app_name));
+    }
+    // Files copied from the local network (or a paused download) are in legendary's resume file:
+    // legendary continues from it instead of taking the folder over.
+    let resuming = crate::lan::resume_file(&cfg, &job.app_name).exists();
+    let mut args: Vec<String> = vec!["-y".into()];
+    // For a move between drives: the old folder, deleted once legendary has the new one.
+    let mut remove_after: Option<std::path::PathBuf> = None;
+    match job.kind.as_str() {
+        // Install components chosen in Steam's DLC list (sdl.rs): legendary installs exactly these
+        // tags; files of new tags download (it adds missing files on its own), files of tags left
+        // out are deleted.
+        "update" if job.install_tags.is_some() => {
+            let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, &job.app_name));
+            args.extend(["install".into(), job.app_name.clone(), "--skip-dlcs".into()]);
+            for t in job.install_tags.clone().unwrap_or_default() {
+                args.push(format!("--install-tag={t}"));
+            }
+        }
+        // The game's files are already in that library (Steam's "discovering existing files"): take
+        // them over and repair, so only missing or changed files download.
+        "install" if !resuming && job.base_path.as_deref().and_then(|b| crate::libscan::existing_install(std::path::Path::new(b), &job.app_name, &cfg)).is_some_and(|dir| {
+            let ok = state.legendary.run(&cfg, &["import", &job.app_name, &dir.to_string_lossy(), "--with-dlcs"]).map(|o| o.ok).unwrap_or(false);
+            log(&format!("job {}: existing files in {} {}", job.id, dir.display(), if ok { "taken over; repairing" } else { "couldn't be taken over; installing" }));
+            ok
+        }) => {
+            args.extend(["install".into(), job.app_name.clone(), "--repair".into()]);
+        }
+        "install" | "update" => {
+            args.extend(["install".into(), job.app_name.clone(), "--skip-sdl".into()]);
+            // An install brings its add-ons along. An update doesn't: legendary's --with-dlcs with
+            // --update-only stops at the first add-on that isn't installed ("Update requested for …,
+            // but app not installed!", Fortnite 2026-12-09); the installed ones get their own update
+            // jobs once the game's is done (below).
+            args.push(if job.kind == "update" { "--skip-dlcs".into() } else { "--with-dlcs".into() });
+            if job.kind == "update" {
+                args.push("--update-only".into());
+                // A game legendary marks "needs verification" (every import does) is repaired
+                // instead of updated: without this the old build was verified, nothing installed and
+                // the job ended "done", so Fortnite kept asking for its update (2026-12-09).
+                args.push("--repair-and-update".into());
+            }
+            if let Some(base) = &job.base_path {
+                args.extend(["--base-path".into(), base.clone()]);
+            }
+        }
+        "repair" => args.extend(["install".into(), job.app_name.clone(), "--repair".into()]),
+        "verify" => args.extend(["verify".into(), job.app_name.clone()]),
+        "uninstall" => {
+            // Steam shows its own uninstalls with a progress bar ("Uninstalling", status 2 with a
+            // percent). legendary prints no progress, so epicd deletes the files itself, counting
+            // bytes, and then legendary only forgets the game (--keep-files).
+            if let Some(dir) = job.move_from.clone().map(std::path::PathBuf::from).filter(|d| d.is_dir()) {
+                if let Err(e) = delete_dir(state, id, &dir, job.total_bytes.max(1)) {
+                    log(&format!("job {id}: couldn't delete {}: {e}", dir.display()));
+                    with_job(state, id, |j| (j.state = "error".into(), j.error = Some(format!("couldn't delete the game's files: {e}"))));
+                    publish(state);
+                    crate::rpc::refresh_library_async(state.clone());
+                    return;
+                }
+            }
+            args.extend(["uninstall".into(), job.app_name.clone(), "--skip-uninstaller".into(), "--keep-files".into()]);
+        }
+        "move" => {
+            let (Some(base), Some(from)) = (job.base_path.clone(), job.move_from.clone()) else {
+                with_job(state, id, |j| (j.state = "error".into(), j.error = Some("no source or destination for move".into())));
+                publish(state);
+                return;
+            };
+            let src = std::path::PathBuf::from(&from);
+            let dest = std::path::Path::new(&base).join(src.file_name().unwrap_or_default());
+            let drive = |p: &std::path::Path| p.to_string_lossy().get(..2).map(|d| d.to_ascii_lowercase());
+            args.extend(["move".into(), job.app_name.clone(), base.clone()]);
+            if drive(&src) != drive(&dest) {
+                // legendary moves only within a drive: copy here (with progress), then tell it.
+                if let Err(e) = copy_dir(state, id, &src, &dest, job.total_bytes.max(1)) {
+                    let _ = std::fs::remove_dir_all(&dest);
+                    with_job(state, id, |j| (j.state = "error".into(), j.error = Some(format!("couldn't copy the game: {e}"))));
+                    publish(state);
+                    return;
+                }
+                args.push("--skip-move".into());
+                remove_after = Some(src);
+            } else {
+                let _ = std::fs::create_dir_all(&base);
+            }
+        }
+        other => {
+            with_job(state, id, |j| (j.state = "error".into(), j.error = Some(format!("unknown job kind {other}"))));
+            publish(state);
+            return;
+        }
+    }
+
+    let mut run = match run_legendary(state, id, &args, &cfg, (0, 0)) {
+        Ok(r) => r,
+        Err(e) => {
+            with_job(state, id, |j| (j.state = "error".into(), j.error = Some(e)));
+            publish(state);
+            return;
+        }
+    };
+    // A game's update is one download with its installed add-ons (DLC, Unreal Editor for Fortnite),
+    // like a Steam game's update with its DLC (user, 2026-12-09: "show in one download like a steam
+    // game"): each add-on runs after the game in the same job; bytes keep counting up.
+    let mut written_apps = vec![job.app_name.clone()];
+    if job.kind == "update" && job.install_tags.is_none() && run.exit_ok && with_job(state, id, |j| j.state == "running").unwrap_or(false) {
+        let (dlcs, standalone) = installed_addons(state, &job.app_name, &cfg);
+        written_apps.extend(dlcs.iter().cloned());
+        // An add-on with its own library entry (Unreal Editor for Fortnite) is its own app: its own
+        // update, on its own row (user, 2026-12-09: "uefn should be separate").
+        for (app, app_id, title) in standalone {
+            state.jobs.lock().unwrap().add(new_job(&app, &title, app_id, &job.account, "update", None));
+            log(&format!("job {id}: {app} queued for its own update"));
+        }
+        for addon in dlcs {
+            let base = with_job(state, id, |j| (j.downloaded_bytes.max(j.total_bytes), j.total_bytes.max(j.downloaded_bytes))).unwrap_or((0, 0));
+            log(&format!("job {id}: updating add-on {addon} of {}", job.app_name));
+            let a: Vec<String> = ["-y", "install", addon.as_str(), "--skip-sdl", "--skip-dlcs", "--update-only", "--repair-and-update"].iter().map(|x| x.to_string()).collect();
+            match run_legendary(state, id, &a, &cfg, base) {
+                Ok(r) => run = Run { tail: r.tail, last_err: r.last_err, exit_ok: r.exit_ok, code: r.code },
+                Err(e) => run = Run { tail: Default::default(), last_err: e, exit_ok: false, code: None },
+            }
+            if !run.exit_ok || !with_job(state, id, |j| j.state == "running").unwrap_or(false) {
+                break;
+            }
+        }
+    }
+    // Like Steam, what was written is checked before the game counts as installed or updated
+    // (Validating); damaged files are downloaded again (a repair) in the same entry.
+    if (job.kind == "install" || job.kind == "update") && run.exit_ok && with_job(state, id, |j| j.state == "running").unwrap_or(false) {
+        let since = with_job(state, id, |j| j.started_at).unwrap_or(0);
+        for app in &written_apps {
+            match crate::lan::check_written(state, id, &cfg, app, since) {
+                Ok(bad) if bad.is_empty() => log(&format!("job {id}: {app}: written files checked")),
+                Ok(bad) => {
+                    log(&format!("job {id}: {app}: {} damaged file(s) ({}…); repairing", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+                    let a: Vec<String> = ["-y", "install", app.as_str(), "--repair"].iter().map(|x| x.to_string()).collect();
+                    let base = with_job(state, id, |j| (j.downloaded_bytes, j.total_bytes)).unwrap_or((0, 0));
+                    match run_legendary(state, id, &a, &cfg, base) {
+                        Ok(r) => run = Run { tail: r.tail, last_err: r.last_err, exit_ok: r.exit_ok, code: r.code },
+                        Err(e) => run = Run { tail: Default::default(), last_err: e, exit_ok: false, code: None },
+                    }
+                    if !run.exit_ok {
+                        break;
+                    }
+                }
+                Err(e) if e == "stopped" => break,
+                Err(e) => log(&format!("job {id}: {app}: files not checked: {e}")),
+            }
+        }
+    }
+    let Run { tail, mut last_err, exit_ok, code } = run;
+
+    let paused = with_job(state, id, |j| j.state == "paused").unwrap_or(false);
+    if paused {
+        log(&format!("job {id} paused"));
+    } else {
+        // legendary exits with 0 even when a move fails ("ERROR: …"): trust its error line.
+        let ok = exit_ok && !(job.kind == "move" && !last_err.is_empty());
+        if !ok {
+            log(&format!("job {id} failed (exit {code:?}); legendary's last lines: {}", tail.iter().cloned().collect::<Vec<_>>().join(" | ")));
+            if last_err.is_empty() {
+                last_err = tail.back().cloned().unwrap_or_default();
+            }
+        }
+        if ok {
+            // A finished install or update leaves no resume list behind (legendary keeps it when it
+            // exits early with nothing to download), so nothing later trusts it unchecked.
+            if job.kind == "install" || job.kind == "update" || job.kind == "repair" {
+                for app in &written_apps {
+                    let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, app));
+                }
+            }
+            if let Some(old) = &remove_after {
+                if let Err(e) = std::fs::remove_dir_all(old) {
+                    log(&format!("move: couldn't remove the old folder {}: {e}", old.display()));
+                }
+            }
+            // The Epic Games Launcher (kept as a fallback) follows the game to its new folder.
+            if job.kind == "move" {
+                if let (Some(base), Some(from)) = (&job.base_path, &job.move_from) {
+                    let src = std::path::PathBuf::from(from);
+                    let dest = std::path::Path::new(base).join(src.file_name().unwrap_or_default());
+                    crate::egl::repoint(&job.app_name, &src, &dest);
+                }
+            }
+        }
+        with_job(state, id, |j| {
+            j.pid = None;
+            j.finished_at = crate::accounts::now();
+            j.net_bps = 0;
+            j.disk_bps = 0;
+            if ok {
+                j.state = "done".into();
+                j.percent = 100.0;
+                j.downloaded_bytes = j.downloaded_bytes.max(j.total_bytes);
+            } else {
+                j.state = "error".into();
+                j.error = Some(if last_err.is_empty() { "legendary failed".into() } else { legendary::last_error(&last_err) });
+            }
+        });
+        log(&format!("job {id} finished: {}", if ok { "done" } else { "error" }));
+        // Like Steam: playable the moment the download ends. legendary's local install list is
+        // read now (under a second); the full library refresh (Epic calls) follows.
+        // Like Steam: playable the moment the job ends; a failed update may still have changed the
+        // installed build (Steam kept showing UPDATE until the next library refresh).
+        crate::rpc::mark_installs_now(state);
+        crate::rpc::refresh_library_async(state.clone());
+    }
+    publish(state);
+}
+
+/// A game's installed add-ons, from its library entry and legendary's install list: its DLC, and
+/// those with their own library entry and Steam shortcut (Unreal Editor for Fortnite) as
+/// (AppName, Steam app id, title).
+fn installed_addons(state: &State, app: &str, cfg: &std::path::Path) -> (Vec<String>, Vec<(String, u64, String)>) {
+    let installed: Value = std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let shortcuts: Value = std::fs::read_to_string(state.data_dir.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let lib = crate::rpc::read_library(state);
+    let Some(game) = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).cloned() else { return (Vec::new(), Vec::new()) };
+    let (mut dlcs, mut standalone) = (Vec::new(), Vec::new());
+    for d in game["dlcs"].as_array().into_iter().flatten() {
+        let Some(a) = d["appName"].as_str() else { continue };
+        if !installed[a].is_object() {
+            continue;
+        }
+        let own = lib["games"].as_array().is_some_and(|g| g.iter().any(|x| x["appName"].as_str() == Some(a)));
+        match shortcuts[a]["appId"].as_u64().filter(|id| own && *id != 0) {
+            Some(id) => standalone.push((a.to_string(), id, d["title"].as_str().unwrap_or(a).to_string())),
+            None => dlcs.push(a.to_string()),
+        }
+    }
+    (dlcs, standalone)
+}
+
+/// One legendary run's outcome.
+struct Run {
+    tail: std::collections::VecDeque<String>,
+    last_err: String,
+    exit_ok: bool,
+    code: Option<i32>,
+}
+
+/// Runs legendary for a job, turning its progress into the job's. `base`: bytes (downloaded,
+/// total) of earlier parts of the same job (a game's update, then its add-ons), added to this run's.
+fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::Path, base: (u64, u64)) -> Result<Run, String> {
+    let child = crate::sys::hide_window(&mut Command::new(&state.legendary.exe))
+        .args(args)
+        .env("LEGENDARY_CONFIG_PATH", cfg)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = child.map_err(|e| format!("couldn't start legendary: {e}"))?;
+    with_job(state, id, |j| j.pid = Some(child.id()));
+    // stdout is small for these commands; drain it so legendary never blocks on it.
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || for _ in BufReader::new(out).lines() {});
+    }
+    let mut last_publish = std::time::Instant::now();
+    let mut last_err = String::new();
+    // The last lines legendary printed, logged when a job fails without an ERROR line.
+    let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut part = new_job("", "", 0, "", "", None);
+    if let Some(err) = child.stderr.take() {
+        // Read every line even if it isn't valid UTF-8 (titles like "LEGO®"): stopping early
+        // would leave legendary's output unread.
+        for raw in BufReader::new(err).split(10u8).map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&raw).trim_end().to_string();
+            if tail.len() == 5 {
+                tail.pop_front();
+            }
+            tail.push_back(line.clone());
+            if line.contains("ERROR") || line.contains("CRITICAL") {
+                last_err = line.clone();
+            }
+            parse_progress(&mut part, &line);
+            with_job(state, id, |j| {
+                if base == (0, 0) {
+                    parse_progress(j, &line);
+                } else {
+                    j.total_bytes = base.1 + part.total_bytes;
+                    j.downloaded_bytes = base.0 + part.downloaded_bytes;
+                    j.written_bytes = base.0 + part.written_bytes;
+                    j.net_bps = part.net_bps;
+                    j.peak_net_bps = j.peak_net_bps.max(part.net_bps);
+                    j.disk_bps = part.disk_bps;
+                    j.eta_secs = part.eta_secs;
+                    j.percent = if j.total_bytes > 0 { (j.downloaded_bytes as f64 * 100.0 / j.total_bytes as f64).min(99.9) } else { part.percent };
+                }
+            });
+            if last_publish.elapsed() >= Duration::from_millis(500) {
+                publish(state);
+                last_publish = std::time::Instant::now();
+            }
+        }
+    }
+    let status = child.wait();
+    Ok(Run { tail, last_err, exit_ok: status.as_ref().map(|s| s.success()).unwrap_or(false), code: status.ok().and_then(|s| s.code()) })
+}
+
+/// Copies a game folder to another drive, updating the job's progress (bytes written).
+fn copy_dir(state: &Arc<State>, id: u64, src: &std::path::Path, dest: &std::path::Path, total: u64) -> std::io::Result<()> {
+    if dest.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", dest.display())));
+    }
+    let mut done: u64 = 0;
+    let mut last = std::time::Instant::now();
+    let mut stack = vec![(src.to_path_buf(), dest.to_path_buf())];
+    while let Some((from, to)) = stack.pop() {
+        std::fs::create_dir_all(&to)?;
+        for e in std::fs::read_dir(&from)? {
+            let e = e?;
+            let (f, t) = (e.path(), to.join(e.file_name()));
+            if e.file_type()?.is_dir() {
+                stack.push((f, t));
+            } else {
+                done += std::fs::copy(&f, &t)?;
+                if last.elapsed() >= Duration::from_millis(500) {
+                    with_job(state, id, |j| (j.written_bytes = done, j.downloaded_bytes = done, j.percent = (done as f64 * 100.0 / total as f64).min(99.0)));
+                    publish(state);
+                    last = std::time::Instant::now();
+                }
+            }
+        }
+    }
+    with_job(state, id, |j| (j.written_bytes = done, j.downloaded_bytes = done));
+    Ok(())
+}
+
+/// Deletes a game's folder, updating the job's percent by bytes removed. Refuses a drive root or
+/// a folder right under one (a game always sits deeper, e.g. R:gamesFortnite).
+fn delete_dir(state: &Arc<State>, id: u64, dir: &std::path::Path, total: u64) -> std::io::Result<()> {
+    if dir.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count() < 2 {
+        return Err(std::io::Error::other(format!("{} is not a game folder", dir.display())));
+    }
+    let mut done: u64 = 0;
+    let mut last = std::time::Instant::now();
+    let mut dirs = vec![dir.to_path_buf()];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            let path = e.path();
+            let ft = e.file_type()?;
+            if ft.is_dir() && !ft.is_symlink() {
+                dirs.push(path.clone());
+                stack.push(path);
+                continue;
+            }
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            if let Err(err) = std::fs::remove_file(&path) {
+                // Read-only files (some games ship them): clear the flag and try again.
+                let mut perm = std::fs::metadata(&path)?.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perm.set_readonly(false);
+                std::fs::set_permissions(&path, perm).map_err(|_| err)?;
+                std::fs::remove_file(&path)?;
+            }
+            done += size;
+            if last.elapsed() >= Duration::from_millis(300) {
+                with_job(state, id, |j| j.percent = (done as f64 * 100.0 / total as f64).min(99.0));
+                publish(state);
+                last = std::time::Instant::now();
+            }
+        }
+    }
+    // Folders last, deepest first.
+    for d in dirs.iter().rev() {
+        let _ = std::fs::remove_dir(d);
+    }
+    Ok(())
+}
+
+/// Updates a job from one line of legendary's output.
+fn parse_progress(j: &mut Job, line: &str) {
+    let num = |s: &str| s.trim().trim_end_matches(',').parse::<f64>().ok();
+    if let Some(rest) = after(line, "Download size: ") {
+        j.phase.clear(); // checked: now downloading what was missing or damaged
+        if let Some(mib) = rest.split_whitespace().next().and_then(num) {
+            j.total_bytes = (mib * MIB) as u64;
+        }
+    }
+    if let Some(rest) = after(line, "Progress: ") {
+        if let Some(p) = rest.split('%').next().and_then(num) {
+            j.percent = p;
+        }
+        if let Some(eta) = after(rest, "ETA: ") {
+            j.eta_secs = hms(eta.trim());
+        }
+    }
+    if let Some(rest) = after(line, "Downloaded: ") {
+        if let Some(mib) = rest.split_whitespace().next().and_then(num) {
+            j.downloaded_bytes = (mib * MIB) as u64;
+        }
+        if let Some(w) = after(rest, "Written: ").and_then(|w| w.split_whitespace().next()).and_then(num) {
+            j.written_bytes = (w * MIB) as u64;
+        }
+    }
+    if let Some(rest) = after(line, "Download\t- ") {
+        if let Some(mibs) = rest.split_whitespace().next().and_then(num) {
+            j.net_bps = (mibs * MIB) as u64;
+            j.peak_net_bps = j.peak_net_bps.max(j.net_bps);
+        }
+    }
+    if let Some(rest) = after(line, "Disk\t- ") {
+        if let Some(mibs) = rest.split_whitespace().next().and_then(num) {
+            j.disk_bps = (mibs * MIB) as u64;
+        }
+    }
+    if let Some(rest) = after(line, "Verification progress: ") {
+        j.phase = "validating".into();
+        if let Some(p) = rest.split('(').nth(1).and_then(|x| x.split('%').next()).and_then(num) {
+            j.percent = p;
+        }
+    }
+    // Keep bytes consistent with the percentage when legendary only reports one of them.
+    if j.total_bytes > 0 && j.downloaded_bytes == 0 && j.percent > 0.0 {
+        j.downloaded_bytes = (j.total_bytes as f64 * j.percent / 100.0) as u64;
+    }
+}
+
+fn after<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    s.find(key).map(|i| &s[i + key.len()..])
+}
+
+fn hms(s: &str) -> u64 {
+    let parts: Vec<u64> = s.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).take(3).filter_map(|x| x.parse().ok()).collect();
+    match parts.as_slice() {
+        [h, m, sec] => h * 3600 + m * 60 + sec,
+        [m, sec] => m * 60 + sec,
+        _ => 0,
+    }
+}
+
+/// Stops a running job (pause) without removing it.
+pub fn pause(state: &State, app_id: u64) {
+    let pid = {
+        let mut q = state.jobs.lock().unwrap();
+        let Some(j) = q.jobs.iter_mut().find(|j| j.app_id == app_id && (j.state == "running" || j.state == "queued")) else { return };
+        let pid = if j.state == "running" { j.pid.take() } else { None };
+        j.state = "paused".into();
+        j.net_bps = 0;
+        j.disk_bps = 0;
+        pid
+    };
+    if let Some(pid) = pid {
+        kill_tree(pid);
+    }
+    publish(state);
+}
+
+pub fn resume(state: &State, app_id: u64) {
+    if let Some(j) = state.jobs.lock().unwrap().jobs.iter_mut().find(|j| j.app_id == app_id && (j.state == "paused" || j.state == "error")) {
+        j.state = "queued".into();
+        j.error = None;
+    }
+    publish(state);
+}
+
+pub fn remove(state: &State, app_id: u64) {
+    let pid = {
+        let mut q = state.jobs.lock().unwrap();
+        let pid = q.jobs.iter_mut().find(|j| j.app_id == app_id && j.state == "running").and_then(|j| {
+            j.state = "paused".into(); // so the runner doesn't record it as failed
+            j.pid.take()
+        });
+        q.jobs.retain(|j| j.app_id != app_id);
+        pid
+    };
+    if let Some(pid) = pid {
+        kill_tree(pid);
+    }
+    publish(state);
+}
+
+/// Moves a queued job by `delta` places (negative = towards the front).
+pub fn move_by(state: &State, app_id: u64, delta: i64) {
+    {
+        let mut q = state.jobs.lock().unwrap();
+        if let Some(i) = q.jobs.iter().position(|j| j.app_id == app_id) {
+            let to = (i as i64 + delta).clamp(0, q.jobs.len() as i64 - 1) as usize;
+            let j = q.jobs.remove(i);
+            q.jobs.insert(to, j);
+        }
+    }
+    publish(state);
+}
+
+fn kill_tree(pid: u32) {
+    // legendary is a PyInstaller program (a bootstrap process plus Python): stop both.
+    crate::sys::kill_tree(pid);
+}

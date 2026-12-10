@@ -1,0 +1,39 @@
+weener
+Copyright (C) 2026 golfista (https://golfista.zip)
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, version 3 of the License
+only (GPL-3.0-only), with the additional terms below. The full licence text is in the file LICENSE.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+General Public License for more details.
+
+
+ADDITIONAL TERMS (GNU GPL version 3, section 7(b))
+
+1. Author attribution. You must keep the author attribution
+
+       weener by https://golfista.zip
+
+   unchanged and visible in the Appropriate Legal Notices that weener displays to its users:
+   the "About weener" section of weener's settings page (the WEENER tab inside Steam), or, in a
+   modified version, the equivalent place in its settings or about screen. The attribution must
+   remain readable and must not be hidden, removed or made harder to find than the other entries
+   in that place. Credit for your own changes may be added next to it.
+
+2. These additional terms apply to this program and to every modified version and work based on
+   it, as allowed by section 7 of the GNU General Public License version 3. If you receive a copy
+   of this program with these terms, you may not remove them (section 7, last paragraphs).
+
+
+THIRD-PARTY SOFTWARE
+
+- legendary (https://github.com/legendary-gl/legendary), GPL-3.0: downloaded by the installer as
+  a separate, unmodified program and run as a subprocess. Its source and licence are at its
+  repository.
+- Millennium (https://github.com/SteamClientHomebrew/Millennium), MIT: used as a reference only;
+  any code taken from it keeps its MIT notice where it is used.
+- Platform and brand logos (Epic Games, PlayStation, Xbox, Nintendo, Steam) are trademarks of their
+  owners; the vector paths come from Simple Icons (CC0). weener is not made, endorsed or supported
+  by Valve or Epic Games.

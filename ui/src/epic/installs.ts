@@ -1,0 +1,588 @@
+// Epic installs through Steam's own install dialog and Downloads page.
+//
+// - Steam's INSTALL button calls SteamClient.Installs.OpenInstallWizard([appid]). For Epic games
+//   weener answers it the way the Steam client would: it sends Steam's dialog the same
+//   InstallMgrInfo payloads (state 5 WaitAppInfo, then 7 ShowConfig) with Epic sizes, so Steam
+//   draws its real dialog with the user's library drives. The dialog's SetInstallFolder /
+//   SetCreateShortcuts / ContinueInstall / CancelInstall calls come back here.
+// - One Steam library only: no dialog, the install starts straight away.
+// - epicd's download jobs are turned into Steam's DownloadItem / DownloadOverview data, so
+//   Steam's Downloads page, footer and graph show Epic downloads; Steam's pause / resume /
+//   remove / reorder buttons are routed to epicd.
+
+import { call, on } from '../ipc';
+import { openWeenerSettings } from '../patches/settingsPage';
+import { setEpicActions, setEpicAppResolver, setEpicDownloads, showInstallWizard, emitDownloadComplete, setRunGameGuard } from '../steam/clienthooks';
+import { allEpicGames, epicGame, epicGameByName, isEpicApp, setJobs, setLibrary } from './state';
+import { dlcAppId, epicDlcById } from './dlc';
+import { navigate } from '../steam/router';
+import { autoUpdates, nextWindowStart, pendingUpdates, startEpicUpdates } from './updates';
+
+declare const SteamClient: any;
+
+const S = { WaitAppInfo: 5, ShowConfig: 7, Complete: 14, Failed: 15, None: 0 };
+
+interface Session {
+  appId: number;
+  appName: string;
+  folders: any[];
+  index: number;
+  size: number;
+  available: number;
+  desktop: boolean;
+  menu: boolean;
+}
+let session: Session | null = null;
+
+function wizardInfo(state: number, extra: Partial<any> = {}) {
+  const s = session!;
+  return {
+    rgApps: [{ nAppID: s.appId, lDiskSpaceRequiredBytes: s.size }],
+    eInstallState: state,
+    nDiskSpaceRequired: s.size,
+    nDiskSpaceAvailable: s.available,
+    nCurrentDisk: 0,
+    nTotalDisks: 0,
+    bCanChangeInstallFolder: true,
+    iInstallFolder: s.index,
+    iUnmountedFolder: -1,
+    currentAppID: s.appId,
+    eAppError: 0,
+    errorDetail: '',
+    bSystemMenuShortcut: s.menu,
+    bDesktopShortcut: s.desktop,
+    bIsBackupInstall: false,
+    strPeerContentServer: '',
+    bPeerContentServerOnline: false,
+    bPeerContentServerAvailable: false,
+    ...extra,
+  };
+}
+
+function folderPath(f: any) {
+  return String(f.strFolderPath || '').replace(/[\\/]+$/, '');
+}
+
+async function freeSpace(f: any): Promise<number> {
+  try {
+    return (await call('disk.free', { path: folderPath(f) })).free || 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function startInstall(appId: number, appName: string, folder: any) {
+  await call('downloads.install', { appName, appId, basePath: `${folderPath(folder)}\\steamapps\\epic` });
+}
+
+async function openInstallWizard(appids: number[]) {
+  const appId = appids[0];
+  const game = epicGame(appId);
+  if (!game) return;
+  const folders: any[] = (await SteamClient.InstallFolder.GetInstallFolders()).filter((f: any) => f.bIsMounted !== false);
+  const def = folders.find((f) => f.bIsDefaultFolder) || folders[0];
+  session = { appId, appName: game.appName, folders, index: def ? def.nFolderIndex : 0, size: 0, available: 0, desktop: false, menu: true };
+  showInstallWizard(wizardInfo(S.WaitAppInfo));
+  try {
+    const info = await call('games.installInfo', { appName: game.appName }, 120000);
+    session.size = info.installSize || info.downloadSize || 0;
+  } catch (e: any) {
+    const msg = String(e.message || e);
+    if (/sign in/i.test(msg)) {
+      // Not signed in to an Epic account that owns it: go straight to sign-in.
+      cancelInstall();
+      openWeenerSettings();
+      return;
+    }
+    // Steam words the failure from EAppUpdateError: 6 NoConnection, 1 Unspecified.
+    const code = /connect|network|timed? ?out|resolve/i.test(msg) ? 6 : 1;
+    showInstallWizard(wizardInfo(S.Failed, { eAppError: code, errorDetail: msg }));
+    return;
+  }
+  // Steam's behaviour asked for by the user: one library, no dialog.
+  if (folders.length === 1) {
+    const s = session;
+    session = null;
+    showInstallWizard({ ...wizardInfoFor(s, S.None) });
+    await startInstall(s.appId, s.appName, folders[0]);
+    return;
+  }
+  const folder = folders.find((f) => f.nFolderIndex === session!.index) || folders[0];
+  session.available = await freeSpace(folder);
+  showInstallWizard(wizardInfo(S.ShowConfig));
+}
+
+function wizardInfoFor(s: Session, state: number) {
+  const prev = session;
+  session = s;
+  const out = wizardInfo(state);
+  session = prev;
+  return out;
+}
+
+async function setInstallFolder(index: number) {
+  if (!session) return;
+  session.index = index;
+  const folder = session.folders.find((f) => f.nFolderIndex === index);
+  session.available = folder ? await freeSpace(folder) : 0;
+  showInstallWizard(wizardInfo(S.ShowConfig));
+}
+
+async function continueInstall() {
+  if (!session) return;
+  const s = session;
+  const folder = s.folders.find((f) => f.nFolderIndex === s.index) || s.folders[0];
+  showInstallWizard(wizardInfo(S.Complete));
+  session = null;
+  showInstallWizard(wizardInfoFor(s, S.None));
+  await startInstall(s.appId, s.appName, folder);
+}
+
+function cancelInstall() {
+  if (!session) return;
+  const s = session;
+  session = null;
+  showInstallWizard(wizardInfoFor(s, S.None));
+}
+
+// ---- Downloads: epicd jobs -> Steam's download data -------------------------------------------
+
+// Steam's download data (captured from the real client, late 2026):
+//  item:     { appid, active, paused, completed, deferred_time, queue_index, update_result,
+//              update_error, completed_time, buildid, target_buildid, launch_on_completion,
+//              update_type_info: [ { has_update, completed, progress: Stage[7],
+//              overall_percent_complete, overall_estimated_time_remaining_sec } ×3 ] }
+//  overview: { remote_client_id, update_state, update_state_flags, update_appid, …bytes/s,
+//              progress: Stage[7], overall_percent_complete, overall_estimated_time_remaining_sec,
+//              update_start_time, update_is_install, …, history: Sample[] (graph) }
+//  Stage = { bytes_in_progress, bytes_total, estimated_time_remaining_sec }; Steam puts the
+//  download bytes in stage 2.
+const DOWNLOAD_STAGE = 2;
+const history: any[] = [];
+/** Another PC copying a game from this one (Steam's "Hosting Network Transfer", lan.rs). */
+let uploads: any[] = [];
+
+function stages(done: number, total: number, eta: number) {
+  return Array.from({ length: 7 }, (_, i) =>
+    i === DOWNLOAD_STAGE ? { bytes_in_progress: done, bytes_total: total, estimated_time_remaining_sec: eta || -1 } : { bytes_in_progress: 0, bytes_total: 0, estimated_time_remaining_sec: -1 },
+  );
+}
+
+function emptyTypeInfo() {
+  return { has_update: false, completed: false, progress: stages(0, 0, -1), overall_percent_complete: 0, overall_estimated_time_remaining_sec: -1 };
+}
+
+/**
+ * The app Steam's Downloads page shows a job under: an add-on's job under its game (as Steam lists
+ * its own DLC downloads), and 0 for an app Steam doesn't know (e.g. a job saved under a game's id
+ * from before its fixed id): Steam's Downloads page reads every listed app and fails on a missing one.
+ */
+function steamAppFor(j: any): number {
+  const dlc = epicDlcById(j.appId);
+  const id = dlc ? dlc.baseAppId : Number(j.appId) || 0;
+  try {
+    return id && (window as any).appStore.GetAppOverviewByAppID(id) ? id : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * epicd jobs in Steam's download shape. `remote`: another PC's jobs (Downloads → Change Device):
+ * their games are matched to this PC's shortcuts by Epic AppName, and its uploads are its
+ * "Hosting Network Transfer".
+ */
+function toSteam(jobs: any[], remote?: { history: any[]; uploads: any[] }) {
+  const hist = remote ? remote.history : history;
+  const ups = remote ? remote.uploads : uploads;
+  const seen = new Set<number>();
+  const visible = jobs
+    .filter((j) => j.kind === 'install' || j.kind === 'update' || j.kind === 'repair')
+    // A failed update that is still needed is shown as that pending update (Scheduled, or Up Next
+    // once moved there), not as a queued download with the failed job's old bytes.
+    .filter((j) => remote || !(j.kind === 'update' && j.state === 'error' && pendingUpdates().some((p) => p.appName === j.appName)))
+    // ...and a failed update from before the installed build last changed is history, not a download.
+    .filter((j) => remote || !(j.kind === 'update' && j.state === 'error' && !failedOnCurrentBuild(j)))
+    // Unfinished jobs first, so a game with a running job and an old finished one shows the running one.
+    .sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done'))
+    .map((j) => ({ ...j, appId: remote ? appIdOnThisPc(j) : steamAppFor(j) }))
+    .filter((j) => j.appId && !seen.has(j.appId) && (seen.add(j.appId), true));
+  let queue = 0;
+  const items = visible.map((j) => {
+    const done = j.state === 'done';
+    const eta = j.state === 'running' ? j.etaSecs : -1;
+    return {
+      appid: j.appId,
+      active: j.state === 'running',
+      paused: j.state === 'paused',
+      completed: done,
+      deferred_time: 0,
+      queue_index: done ? -1 : queue++,
+      update_result: j.state === 'error' ? 2 : 0,
+      update_error: j.error || '',
+      completed_time: j.finishedAt || 0,
+      buildid: 0,
+      target_buildid: 1,
+      launch_on_completion: false,
+      update_type_info: [
+        {
+          has_update: true,
+          completed: done,
+          progress: stages(done ? j.totalBytes : j.downloadedBytes, j.totalBytes, eta),
+          overall_percent_complete: done ? 100 : Math.floor(j.percent),
+          overall_estimated_time_remaining_sec: eta,
+        },
+        emptyTypeInfo(),
+        emptyTypeInfo(),
+      ],
+    };
+  });
+  // Pending Epic updates without a job: Steam's Scheduled list (when the update window opens;
+  // "update on launch" games have no time, like Steam's).
+  const active = new Set(jobs.filter((j) => j.state !== 'done' && j.state !== 'error').map((j) => j.appName));
+  const at = nextWindowStart();
+  for (const g of remote ? [] : pendingUpdates()) {
+    if (active.has(g.appName)) continue;
+    items.push({
+      appid: g.appId,
+      active: false,
+      paused: false,
+      completed: false,
+      deferred_time: autoUpdates(g) ? at : 0,
+      queue_index: -1,
+      update_result: 0,
+      update_error: '',
+      completed_time: 0,
+      buildid: 0,
+      target_buildid: 1,
+      launch_on_completion: false,
+      update_type_info: [{ has_update: true, completed: false, progress: stages(0, 0, -1), overall_percent_complete: 0, overall_estimated_time_remaining_sec: -1 }, emptyTypeInfo(), emptyTypeInfo()],
+    } as any);
+  }
+  const run = visible.find((j) => j.state === 'running');
+  // Sending a game to another PC while nothing downloads here: Steam's "Hosting Network Transfer".
+  const up = !run && ups.length ? ups[0] : null;
+  const upApp = up ? appIdForName(up.appName) : 0;
+  if (up && upApp) {
+    hist.push({ appid: upApp, rt_sample_time: Math.floor(Date.now() / 1000), disc_bytes_per_second: up.bps, network_bytes_per_second: up.bps, is_upload: true });
+    if (hist.length > 130) hist.splice(0, hist.length - 130);
+    return {
+      items,
+      active: true,
+      overview: {
+        remote_client_id: '0',
+        update_state: 'Hosting',
+        update_state_flags: 0,
+        update_appid: upApp,
+        update_is_upload: true,
+        update_network_bytes_per_second: up.bps,
+        update_peak_network_bytes_per_second: up.bps,
+        update_disc_bytes_per_second: up.bps,
+        progress: stages(up.bytes, up.bytes, -1),
+        overall_percent_complete: 0,
+        overall_estimated_time_remaining_sec: -1,
+        update_start_time: Math.floor(Date.now() / 1000),
+        update_is_install: false,
+        update_is_workshop: false,
+        update_is_shader: false,
+        update_is_prefetch_estimate: false,
+        paused: false,
+        throttling_suspended: false,
+        lan_peer_hostname: up.to || '',
+        history: [...hist],
+      },
+    };
+  }
+  if (run) {
+    hist.push({ appid: run.appId, rt_sample_time: Math.floor(Date.now() / 1000), disc_bytes_per_second: run.diskBps, network_bytes_per_second: run.netBps, is_upload: false });
+    if (hist.length > 130) hist.splice(0, hist.length - 130);
+  }
+  const overview = run
+    ? {
+        remote_client_id: '0',
+        // Steam's own states: a new install downloads ('Downloading' → "Downloading" /
+        // "Installing" on disk, footer "Downloading x of y"); an update is 'Updating'.
+        update_state: phaseOf(run),
+        update_state_flags: 0,
+        update_appid: run.appId,
+        update_is_upload: false,
+        update_network_bytes_per_second: run.netBps,
+        update_peak_network_bytes_per_second: run.peakNetBps,
+        update_disc_bytes_per_second: run.diskBps,
+        progress: stages(run.downloadedBytes, run.totalBytes, run.etaSecs),
+        overall_percent_complete: Math.floor(run.percent),
+        overall_estimated_time_remaining_sec: run.etaSecs,
+        update_start_time: run.startedAt,
+        update_is_install: freshInstall(run),
+        update_is_workshop: false,
+        update_is_shader: false,
+        update_is_prefetch_estimate: false,
+        paused: false,
+        throttling_suspended: false,
+        // Copying the build from another PC first: Steam's "Transferring game files on local
+        // network from device" line, with Stop Transfer (lan.rs).
+        lan_peer_hostname: run.lanPeer || '',
+        history: [...hist],
+      }
+    : null;
+  return { items, overview, active: !!run };
+}
+/** A failed update job that started from the build installed now (so it still applies). */
+export function failedOnCurrentBuild(j: any): boolean {
+  const g = epicGameByName(j.appName);
+  const now = g && g.lib && g.lib.installed && g.lib.installed.version;
+  return !!j.fromVersion && !!now && String(now) === String(j.fromVersion);
+}
+
+/** This PC's shortcut for a game named by Epic AppName (another PC's job or upload), else 0. */
+function appIdForName(appName: string): number {
+  const g = appName ? epicGameByName(appName) : undefined;
+  return g ? g.appId : 0;
+}
+function appIdOnThisPc(j: any): number {
+  const id = appIdForName(j.appName);
+  try {
+    return id && (window as any).appStore.GetAppOverviewByAppID(id) ? id : 0;
+  } catch {
+    return 0;
+  }
+}
+/** Another PC's downloads in Steam's shape, for that device in Steam's Downloads. */
+const remoteHistories = new Map<string, any[]>();
+export function epicDownloadsOf(device: string, jobs: any[], ups: any[]) {
+  let h = remoteHistories.get(device);
+  if (!h) remoteHistories.set(device, (h = []));
+  return toSteam(jobs, { history: h, uploads: ups || [] });
+}
+/** Uploads to other PCs (epicd "lan.uploads"): Steam's Hosting line here. */
+export function setUploads(list: any[]) {
+  uploads = list || [];
+  applyJobs(lastJobs);
+}
+/**
+ * Install requested from another of the user's PCs ("Install on <this PC>"): into Steam's default
+ * library, without a dialog, as a remote install in Steam does.
+ */
+export async function installHere(appName: string) {
+  const g = epicGameByName(appName);
+  if (!g || g.installed) return;
+  const folders: any[] = (await SteamClient.InstallFolder.GetInstallFolders()).filter((f: any) => f.bIsMounted !== false);
+  const def = folders.find((f) => f.bIsDefaultFolder) || folders[0];
+  if (def) await startInstall(g.appId, g.appName, def);
+}
+/** Steam's pause / resume of all downloads, for this PC's Epic jobs. */
+export function enableAllEpic(enable: boolean) {
+  for (const j of lastJobs) {
+    if (!enable && (j.state === 'running' || j.state === 'queued')) void call('downloads.pause', { appId: j.appId }).catch(() => {});
+    if (enable && j.state === 'paused') void call('downloads.resume', { appId: j.appId }).catch(() => {});
+  }
+}
+/** Downloads' Stop Transfer: true when an Epic download is copying from another PC now. */
+export function stopEpicTransfer(): boolean {
+  if (!lastJobs.some((j) => j.state === 'running' && j.lanPeer)) return false;
+  void call('lan.stopTransfer').catch(() => {});
+  return true;
+}
+
+/** A job for one of the game's DLC (its AppName isn't the game's). */
+function isDlcJob(j: any): boolean {
+  const g = epicGame(j.appId);
+  return !!g && j.appName !== g.appName;
+}
+/**
+ * Steam's download phase for a running job (user, 2026-12-09: "like a steam native game"): Starting
+ * Download until legendary knows the size; Downloading (a new install) or Updating while data comes
+ * in; then Installing / Patching while legendary writes the files (Steam's "Downloading complete"
+ * with "Installing files" / "Patching files"). The game page, Downloads and the footer all read it.
+ */
+function phaseOf(run: any): string {
+  // Steam's Verify (a repair) reading the files first: Steam's "Validating".
+  if (run.phase === 'validating' || ((run.kind === 'repair' || run.kind === 'verify') && !run.totalBytes)) return 'Validating';
+  const fresh = freshInstall(run);
+  if (!run.totalBytes && !run.lanPeer) return 'Starting';
+  if (run.totalBytes && run.downloadedBytes >= run.totalBytes && !run.lanPeer) return fresh ? 'Installing' : 'Patching';
+  return fresh ? 'Downloading' : 'Updating';
+}
+
+/** A new game install (Steam: "Downloading"); a DLC or an update is Steam's "Updating". */
+function freshInstall(j: any): boolean {
+  return j.kind === 'install' && !isDlcJob(j);
+}
+let lastJobs: any[] = [];
+/** WEENER → Settings "Choose the Epic account when launching" (loaded from epicd's settings). */
+let askAccountOnLaunch = false;
+let skipAskFor = 0;
+let accountChooser: { applies: (appId: number) => boolean; open: (appId: number, launch: () => void) => void } | null = null;
+export function setAskAccountOnLaunch(v: boolean) {
+  askAccountOnLaunch = v;
+}
+/** What the launch account choice depends on (debugging: __weener.launchGuard). */
+export function launchGuardState(appId: number) {
+  return { ask: askAccountOnLaunch, chooser: !!accountChooser, applies: !!accountChooser && accountChooser.applies(appId), skipAskFor };
+}
+export function askAccountOnLaunchEnabled(): boolean {
+  return askAccountOnLaunch;
+}
+export function setLaunchAccountChooser(applies: (appId: number) => boolean, open: (appId: number, launch: () => void) => void) {
+  accountChooser = { applies, open };
+}
+function loadLaunchSettings() {
+  call('settings.get')
+    .then((s: any) => (askAccountOnLaunch = !!(s && s.askAccountOnLaunch)))
+    .catch(() => setTimeout(loadLaunchSettings, 3000));
+}
+
+/** Games waiting for Steam's install dialog (several bought at once: one dialog each). */
+const installQueue: number[] = [];
+/** Launches waiting for an update to finish (app id -> Steam's own RunGame call). */
+const launchAfter = new Map<number, () => any>();
+/** A shortcut's Steam game id -> its app id ((appid << 32) | 0x02000000). */
+function appIdOfGameId(gameid: any): number {
+  try {
+    const n = BigInt(String(gameid));
+    return (n & 0xffffffffn) === 0x02000000n ? Number(n >> 32n) : 0;
+  } catch {
+    return 0;
+  }
+}
+function applyJobs(raw: any[]) {
+  // A job started without the Steam app id (any caller but Steam's own buttons) still belongs to
+  // the game's shortcut: without it Steam's toast read "unknown is ready to play" (2026-12-09).
+  const jobs = raw.map((j) => {
+    if (j && !j.appId && j.appName) {
+      const g = epicGameByName(j.appName);
+      if (g) return { ...j, appId: g.appId };
+    }
+    return j;
+  });
+  // A download that just finished: Steam's own "Download Complete" toast.
+  for (const j of jobs) {
+    const was = lastJobs.find((x) => x.id === j.id);
+    // Like Steam: only a new install (or a DLC) toasts; an update finishing doesn't (user, 2026-12-09).
+    if (j.state === 'done' && was && was.state !== 'done' && j.kind === 'install') {
+      // A DLC: Steam's toast names it (dlc_appid), like a Steam DLC download.
+      const dlc = isDlcJob(j) ? dlcAppId(j.appName) : 0;
+      setTimeout(() => emitDownloadComplete(j.appId, dlc), 500);
+    }
+  }
+  // Play pressed while the game had to update first: launch it now, like Steam's
+  // "launch on completion".
+  for (const j of jobs) {
+    const was = lastJobs.find((x) => x.id === j.id);
+    const run = launchAfter.get(j.appId);
+    if (!run || !was || was.state === j.state) continue;
+    if (j.state === 'done' && j.kind === 'update') launchAfter.delete(j.appId), setTimeout(run, 1500);
+    else if (j.state === 'error') launchAfter.delete(j.appId);
+  }
+  lastJobs = jobs;
+  setJobs(jobs.map((j) => ({ appId: j.appId, appName: j.appName, kind: j.kind, state: j.state, percent: j.percent, fromVersion: j.fromVersion })));
+  setEpicDownloads(toSteam(jobs));
+}
+
+async function loadLibrary() {
+  const [lib, shortcuts] = await Promise.all([call('library.list'), call('shortcuts.get')]);
+  setLibrary(lib, shortcuts);
+  // Pending updates come from the library: Steam's Scheduled list is built again with it (after a UI
+  // reload the downloads arrived first and Fortnite's update showed nowhere; 2026-12-09).
+  applyJobs(lastJobs);
+}
+
+export function startEpicInstalls() {
+  loadLaunchSettings();
+  setEpicAppResolver(isEpicApp);
+  setEpicActions({
+    pause: (appId) => call('downloads.pause', { appId }),
+    // Steam's resume / "download now": a paused job continues; a scheduled update starts now.
+    resume: (appId) => {
+      const g = epicGame(appId);
+      const job = lastJobs.find((j) => j.appId === appId && j.state !== 'done' && j.state !== 'error');
+      if (!job && g && pendingUpdates().some((p) => p.appId === appId)) return call('games.update', { appName: g.appName, appId });
+      return call('downloads.resume', { appId });
+    },
+    remove: (appId) => call('downloads.remove', { appId }),
+    moveUp: (appId) => call('downloads.move', { appId, delta: -1 }),
+    moveDown: (appId) => call('downloads.move', { appId, delta: 1 }),
+    // Steam's drag and drop in Downloads: a scheduled update moved into Up Next is queued (and, first
+    // in line with nothing downloading, starts at once, like a Steam game; user, 2026-12-09); a queued
+    // download moves to its new place.
+    setQueueIndex: (appId, index) => {
+      const queued = lastJobs.filter((j) => j.state === 'queued' || j.state === 'running' || j.state === 'paused');
+      const job = queued.find((j) => j.appId === appId);
+      if (job) {
+        const from = queued.indexOf(job);
+        if (index !== from && index >= 0) return void call('downloads.move', { appId, delta: index - from }).catch(() => {});
+        return;
+      }
+      const g = epicGame(appId);
+      if (g && index >= 0 && pendingUpdates().some((p) => p.appId === appId)) return void call('games.update', { appName: g.appName, appId }).catch((e) => console.error('[weener] update', e));
+    },
+    openInstallWizard: (appids) => void openInstallWizard(appids).catch((e) => console.error('[weener] install', e)),
+    setInstallFolder: (i) => void setInstallFolder(i),
+    setCreateShortcuts: (desktop, menu) => {
+      if (session) (session.desktop = desktop), (session.menu = menu);
+    },
+    continueInstall: () => void continueInstall(),
+    cancelInstall,
+    inInstallSession: () => !!session,
+    uninstall: (appids) => {
+      for (const appId of appids) {
+        const g = epicGame(appId);
+        if (g && g.installed && !g.launcherOnly) call('games.uninstall', { appName: g.appName, appId }).catch((e) => console.error('[weener] uninstall', e));
+      }
+    },
+  });
+  // Play on an Epic game with an update waiting: Epic refuses to start an out-of-date game, so,
+  // as Steam does for its own games, the update runs first and the game starts when it's done.
+  setRunGameGuard((args, run) => {
+    const appId = appIdOfGameId(args[0]);
+    const g = appId ? epicGame(appId) : undefined;
+    if (!g) return false;
+    // "Choose the Epic account when launching": ask first, then this launch again (with the
+    // update check below) once the chosen account is active.
+    if (askAccountOnLaunch && accountChooser && skipAskFor !== appId && accountChooser.applies(appId)) {
+      accountChooser.open(appId, () => {
+        skipAskFor = appId;
+        try {
+          (window as any).SteamClient.Apps.RunGame(...args);
+        } finally {
+          skipAskFor = 0;
+        }
+      });
+      return true;
+    }
+    if (!pendingUpdates().some((p) => p.appId === appId)) return false;
+    launchAfter.set(appId, run);
+    const job = lastJobs.find((j) => j.appId === appId && j.kind === 'update' && j.state !== 'done' && j.state !== 'error');
+    if (job) {
+      if (job.state === 'paused') void call('downloads.resume', { appId }).catch(() => {});
+    } else void call('games.update', { appName: g.appName, appId }).catch((e) => (launchAfter.delete(appId), console.error('[weener] update', e)));
+    return true;
+  });
+  // After a purchase or claim on Epic's store in Steam's browser (storepage.rs): Steam's install
+  // dialog for each new game, one after another, once Steam's library has its shortcut.
+  on('store.installPurchased', (e: any) => {
+    const names: string[] = (e && e.appNames) || [];
+    const until = Date.now() + 120000;
+    const wait = setInterval(() => {
+      const ready = names.map((n) => allEpicGames().find((g) => g.appName === n)).filter((g): g is NonNullable<typeof g> => !!g && !!g.appId && !g.installed);
+      if (ready.length < names.length && Date.now() < until) return;
+      clearInterval(wait);
+      for (const g of ready) if (!installQueue.includes(g.appId)) installQueue.push(g.appId);
+    }, 1000);
+  });
+  setInterval(() => {
+    if (session || !installQueue.length) return;
+    const appId = installQueue.shift()!;
+    void openInstallWizard([appId]).catch((err) => console.error('[weener] install', err));
+  }, 1000);
+  on('downloads.state', (s) => applyJobs(s.jobs || []));
+  // Library changes can add pending updates: show them in Steam's Scheduled list.
+  on('library.changed', () => setTimeout(() => applyJobs(lastJobs), 1500));
+  startEpicUpdates((appName) => lastJobs.some((j) => j.appName === appName && j.state !== 'done' && j.state !== 'error'));
+  on('library.changed', () => void loadLibrary());
+  on('shortcuts.changed', () => void loadLibrary());
+  void loadLibrary();
+  void call('downloads.state').then((s) => applyJobs(s.jobs || []));
+}
+
+export { loadLibrary };

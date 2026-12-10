@@ -1,0 +1,14 @@
+[package]
+name = "weener-loader"
+description = "weener loader: secur32.dll proxy loaded by Steam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "secur32"
+crate-type = ["cdylib"]
+
+[dependencies]
+retour = "0.3.1"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_System_SystemInformation", "Win32_Networking_WinSock"] }

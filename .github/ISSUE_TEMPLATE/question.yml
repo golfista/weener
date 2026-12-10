@@ -1,0 +1,15 @@
+name: question or something else
+description: not a bug and not an idea
+labels: ["question", "needs triage"]
+body:
+  - type: textarea
+    id: text
+    attributes:
+      label: what's up
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: weener version (if it's about using weener)
+      description: steam settings → weener → about weener

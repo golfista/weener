@@ -1,0 +1,103 @@
+name: bug report
+description: something in weener doesn't work, or broke steam
+title: "[bug] "
+labels: ["bug", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        thanks for reporting. one problem per issue, please.
+        **found a security problem?** don't post it here: use [a private security report](https://github.com/golfista/weener/security/advisories/new).
+  - type: textarea
+    id: what
+    attributes:
+      label: what happened
+      description: what went wrong, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: how to make it happen
+      description: the steps, from the start. "open the library, click install on fortnite, …"
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: where
+      options:
+        - library, game page or artwork
+        - installing, downloads, updates or storage
+        - launching or playing a game, cloud saves
+        - epic accounts or sign-in
+        - epic friends, status or chat
+        - party invites
+        - big picture or steam deck
+        - the installer or uninstaller
+        - weener's settings page or the first-start guide
+        - steam itself broke (won't start, crashes, blank window)
+        - something else
+    validations:
+      required: true
+  - type: dropdown
+    id: often
+    attributes:
+      label: how often
+      options:
+        - every time
+        - sometimes
+        - happened once
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: weener version
+      description: steam settings → weener → about weener (for example alpha0.10.00)
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: windows version
+      placeholder: windows 11 24h2
+  - type: dropdown
+    id: mode
+    attributes:
+      label: steam mode
+      options:
+        - desktop
+        - big picture
+        - both
+  - type: checkboxes
+    id: extras
+    attributes:
+      label: anything else installed
+      options:
+        - label: millennium
+        - label: decky loader
+        - label: steam runs as administrator
+  - type: textarea
+    id: logs
+    attributes:
+      label: logs
+      description: |
+        the end of `<Steam>\weener\logs\epicd.log` (and `launch.log` for launching problems). weener's logs never contain passwords or tokens, but have a quick look before pasting.
+      render: text
+  - type: textarea
+    id: pictures
+    attributes:
+      label: screenshots or video
+      description: drag them in here. hide anything personal (emails, account names) first.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: before posting
+      options:
+        - label: i searched the existing issues and this isn't one of them
+          required: true

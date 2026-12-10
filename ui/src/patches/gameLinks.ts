@@ -1,0 +1,158 @@
+// The links row under an Epic game's play bar, with Epic's equivalents of Steam's links.
+//
+// Steam builds the row from a list (`{ label, url }` or `{ label, link, appid }`) and renders it
+// with a component that takes `{ links, overview, details, workshopVisible, … }`. Shortcuts get an
+// empty list. Epic games get: Store Page (the game's Epic store page), DLC (its add-ons; for
+// Fortnite "Item Shop", user 2026-12-08) and Support (the publisher's support page). Community
+// Hub, Points Shop, Discussions, Guides and Workshop have no Epic equivalent and stay out.
+// epicd works the links out (games.links, links.rs); Steam's own link component opens them.
+
+import { h, useEffect, useState } from '../h';
+import type { JsxPatch } from '../steam/jsxhook';
+import { epicGame, isEpicApp } from '../epic/state';
+import { call } from '../ipc';
+import { withBoundary } from './boundary';
+import { currentPath, openInSteamBrowser } from '../steam/router';
+import { propertiesScope } from './properties';
+import { epicDlcById } from '../epic/dlc';
+
+interface EpicLinks {
+  dlcPages?: Record<string, string>;
+  store: string | null;
+  dlc: string | null;
+  dlcLabel: string | null;
+  support: string | null;
+}
+
+const answers = new Map<string, Promise<EpicLinks | null>>();
+function linksFor(appName: string): Promise<EpicLinks | null> {
+  let p = answers.get(appName);
+  if (!p) {
+    p = call('games.links', { appName }, 30000).catch(() => null);
+    answers.set(appName, p);
+  }
+  return p;
+}
+const known = new Map<string, EpicLinks | null>();
+
+/** Steam's own wording for its link labels (the user's language), with English fallbacks. */
+function loc(token: string, fallback: string): string {
+  try {
+    const L = (window as any).LocalizationManager;
+    const s = L && typeof L.LocalizeString === 'function' ? L.LocalizeString(token) : null;
+    if (typeof s === 'string' && s && s !== token) return s;
+  } catch {}
+  return fallback;
+}
+
+function steamLinks(l: EpicLinks | null | undefined): any[] {
+  if (!l) return [];
+  const out: any[] = [];
+  if (l.store) out.push({ label: loc('#AppDetails_Links_Store', 'Store Page'), url: l.store });
+  if (l.dlc) out.push({ label: l.dlcLabel || loc('#AppDetails_Links_DLC', 'DLC'), url: l.dlc });
+  // Like Steam's Support link, always there: the publisher's page, else Epic's help site.
+  out.push({ label: loc('#AppDetails_Link_Support', 'Support'), url: l.support || 'https://www.epicgames.com/help/' });
+  return out;
+}
+
+function EpicLinkRow(props: { type: any; steamProps: any; appName: string }) {
+  const [, bump] = useState(0);
+  useEffect(() => {
+    if (known.has(props.appName)) return;
+    let live = true;
+    linksFor(props.appName).then((l) => {
+      known.set(props.appName, l);
+      if (live) bump((n: number) => n + 1);
+    });
+    return () => {
+      live = false;
+    };
+  }, [props.appName]);
+  return h(props.type, { ...props.steamProps, links: steamLinks(known.get(props.appName)) });
+}
+
+export const gameLinksPatch: JsxPatch = {
+  id: 'epic-game-links',
+  apply(type, props, key, create) {
+    if (!props || !Array.isArray(props.links) || !props.overview || !('details' in props)) return;
+    const appId = Number(props.overview.appid);
+    if (!isEpicApp(appId)) return;
+    const g = epicGame(appId);
+    if (!g) return;
+    return withBoundary(create, 'epic-game-links', create(EpicLinkRow, { type, steamProps: props, appName: g.appName }), () => create(type, props), key);
+  },
+};
+
+/** The Epic store's DLC page for an Epic game (all-dlc/<slug>), in Steam's browser. */
+export function openEpicDlcStore(appId: number) {
+  const g = epicGame(appId);
+  if (!g) return;
+  linksFor(g.appName).then((l) => {
+    const slug = l && l.store ? /\/p\/([^/?#]+)/.exec(l.store) : null;
+    openInSteamBrowser(slug ? `https://store.epicgames.com/all-dlc/${slug[1]}?sortBy=relevancy&sortDir=DESC&count=40` : (l && l.store) || `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(g.title)}`);
+  });
+}
+
+/**
+ * Steam's "View DLC In Store" (game page DLC section, its secondary action) and "View more in
+ * Store" (Properties → DLC button) go to Steam's store; for Epic games they open the Epic
+ * store's DLC page. Found by their localized labels; the app is the open game page's, or the
+ * Properties dialog's.
+ */
+export const dlcStorePatch: JsxPatch = {
+  id: 'epic-dlc-store',
+  apply(type, props, key, create) {
+    if (!props) return;
+    const sectionLabel = loc('#AppDetails_SectionTitle_DLC', 'DLC');
+    if (props.secondaryAction && props.primaryAction && props.label === sectionLabel) {
+      const m = /^\/library\/app\/(\d+)/.exec(currentPath());
+      const appId = m ? Number(m[1]) : 0;
+      if (!appId || !isEpicApp(appId)) return;
+      return create(type, { ...props, secondaryAction: { ...props.secondaryAction, action: () => openEpicDlcStore(appId) } }, key);
+    }
+    if (typeof props.onClick === 'function' && props.children === loc('#AppProperties_Dlc_ViewInStore', 'View more in Store')) {
+      const appId = propertiesScope();
+      if (appId === null || !isEpicApp(appId)) return;
+      return create(type, { ...props, onClick: () => openEpicDlcStore(appId) }, key);
+    }
+  },
+};
+
+/**
+ * Properties → DLC: a DLC's name/picture link (`href` = Steam's store page for its id) opens the
+ * DLC's own Epic store page instead (by title from Epic's catalog; else the game's all-DLC page),
+ * through steam://openurl like Steam's own web links.
+ */
+/** A DLC's page from Epic's catalog by title; catalog titles can be shorter ("… Content"). */
+function dlcPage(l: EpicLinks | null | undefined, title: string): string | undefined {
+  const pages = l && l.dlcPages;
+  if (!pages) return undefined;
+  const t = title.toLowerCase();
+  if (pages[t]) return pages[t];
+  let best: string | undefined;
+  for (const k of Object.keys(pages)) if ((t.startsWith(k) || k.startsWith(t)) && (!best || k.length > best.length)) best = k;
+  return best ? pages[best] : undefined;
+}
+
+export const dlcLinkPatch: JsxPatch = {
+  id: 'epic-dlc-link',
+  hosts: true,
+  apply(type, props, key, create) {
+    if (!props || typeof props.href !== 'string' || !props.href.startsWith('steam://')) return;
+    const m = /(\d{9,10})/.exec(props.href);
+    const d = m ? epicDlcById(Number(m[1])) : undefined;
+    if (!d) return;
+    const g = epicGame(d.baseAppId);
+    if (!g) return;
+    const l = known.get(g.appName);
+    if (l === undefined) void linksFor(g.appName).then((x) => known.set(g.appName, x));
+    const page = dlcPage(l, d.dlc.title) || (l && l.store && l.store.replace(/\/en-US\/p\/([^/?#]+).*/,'/all-dlc/$1?sortBy=relevancy&sortDir=DESC&count=40')) || `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(d.dlc.title)}`;
+    // Opened in Steam's own browser (steam://openurl follows the default-browser setting).
+    const open = (e: any) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openInSteamBrowser(page);
+    };
+    return create('span', { style: { display: 'contents' }, onClickCapture: open, children: create(type, { ...props, href: page }) }, key);
+  },
+};

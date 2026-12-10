@@ -1,0 +1,61 @@
+# Builds and tests weener (docs/PLAN.md, Release → CI). Steam isn't on the runners, so this
+# covers the build, unit tests and the stand-in tests; the loader-slot check runs locally after
+# Steam updates (node tools/check-loader-slot.mjs).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: UI bundle (embedded in epicd)
+        working-directory: ui
+        run: |
+          bunx --bun tsc --noEmit -p .
+          bun run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests (loader, epicd)
+        run: cargo test --release -p weener-loader -p epicd
+      - name: Build loader and epicd
+        run: cargo build --release -p weener-loader -p epicd
+      - name: Millennium coexistence stand-in test (M7), all three hook orders
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}\target
+        run: |
+          # test-coexist.ps1 uses %LOCALAPPDATA%\weener-build\target; point it at this build.
+          $env:LOCALAPPDATA = "${{ runner.temp }}\la"
+          New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\weener-build" | Out-Null
+          New-Item -ItemType Junction -Path "$env:LOCALAPPDATA\weener-build\target" -Target "${{ github.workspace }}\target" | Out-Null
+          foreach ($m in @('', '-MillenniumFirst', '-FilesOnly')) {
+            if ($m) { powershell -NoProfile -File tools\test-coexist.ps1 $m } else { powershell -NoProfile -File tools\test-coexist.ps1 }
+            if ($LASTEXITCODE) { throw "coexistence test $m failed" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weener-windows
+          path: |
+            target/release/secur32.dll
+            target/release/epicd.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: UI bundle (embedded in epicd)
+        working-directory: ui
+        run: bun run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests (epicd)
+        run: cargo test --release -p epicd
+      - name: Build epicd and the LD_PRELOAD loader
+        run: cargo build --release -p epicd -p weener-preload

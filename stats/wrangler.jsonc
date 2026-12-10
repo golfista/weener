@@ -1,0 +1,13 @@
+// weener's public usage stats (stats/README.md): a Worker, one Durable Object for the live counts,
+// and the page. Deploy with `npx wrangler deploy` from this folder.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "weener-stats",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [{ "name": "LIVE", "class_name": "Live" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Live"] }]
+}

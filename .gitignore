@@ -1,0 +1,25 @@
+# Upstream sources we study but don't vendor (Millennium, legendary, ...)
+reference/
+
+# Build output
+target/
+build/
+out/
+dist/
+node_modules/
+*.pdb
+*.ilk
+
+# Local debugging captures
+tools/captures/
+
+# local tool config
+.serena/
+
+# Notes passed between sessions (not part of the project)
+.handoff/
+
+
+# Cloudflare stats service build output and local state
+stats/node_modules/
+stats/.wrangler/

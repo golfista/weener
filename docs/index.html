@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>weener: fortnite in steam, because tim won't</title>
+<meta name="description" content="weener puts your whole epic games library inside steam. no launcher besides steam, no 'something went wrong', no tim.">
+<link rel="icon" href="media/weener-icon-white.svg" type="image/svg+xml">
+<style>
+  :root {
+    --bg: #0e141b;
+    --bg2: #171d25;
+    --panel: #1b2838;
+    --panel2: #2a475e;
+    --text: #c7d5e0;
+    --dim: #8f98a0;
+    --blue: #1a9fff;
+    --blue2: #66c0f4;
+    --pee: #f3d23a;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 700px at 70% -10%, #1d3550 0%, transparent 60%), linear-gradient(180deg, #121a24 0%, var(--bg) 40%, #0a0f14 100%);
+    color: var(--text);
+    font: 17px/1.6 "Motiva Sans", "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--blue2); text-decoration: none; }
+  a:hover { color: #fff; }
+  .wrap { width: min(1120px, 92vw); margin: 0 auto; }
+
+  /* top bar */
+  .bar { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+  .brand { display: flex; align-items: center; gap: 12px; color: #fff; font-weight: 800; font-size: 26px; letter-spacing: -0.5px; }
+  .brand img { width: 38px; height: 38px; }
+  .bar nav { display: flex; gap: 26px; font-size: 15px; }
+  .bar nav a { color: var(--dim); }
+  .bar nav a:hover { color: #fff; }
+
+  /* hero */
+  .hero { display: grid; grid-template-columns: 1fr 1.15fr; gap: 40px; align-items: center; padding: 34px 0 70px; }
+  .hero h1 { margin: 0 0 18px; font-size: clamp(36px, 4.6vw, 58px); line-height: 1.02; color: #fff; letter-spacing: -1.5px; font-weight: 900; }
+  .hero h1 .strike { color: var(--dim); text-decoration: line-through; text-decoration-color: #ff4d4d; text-decoration-thickness: 5px; }
+  .hero h1 .blue { color: var(--blue2); }
+  .hero p.lede { font-size: 20px; color: var(--text); margin: 0 0 28px; max-width: 34ch; }
+  .cta { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+  .btn { display: inline-flex; align-items: center; gap: 10px; padding: 15px 26px; border-radius: 10px; font-weight: 700; font-size: 17px; transition: transform .15s ease, filter .15s ease; }
+  .btn:hover { transform: translateY(-2px); filter: brightness(1.08); }
+  .btn.primary { background: linear-gradient(90deg, #47bfff 0%, #1a44c2 100%); color: #fff; box-shadow: 0 10px 30px -10px #1a9fffaa; }
+  .btn.ghost { background: #ffffff10; color: #fff; border: 1px solid #ffffff22; }
+  .small { font-size: 13px; color: var(--dim); }
+  .scene { width: 100%; height: auto; display: block; filter: drop-shadow(0 30px 40px #0008); }
+
+  /* sections */
+  section { padding: 70px 0; }
+  h2 { font-size: clamp(30px, 3.6vw, 44px); color: #fff; margin: 0 0 14px; letter-spacing: -1px; line-height: 1.1; }
+  .kicker { color: var(--blue2); font-weight: 700; font-size: 14px; letter-spacing: 2px; text-transform: uppercase; margin-bottom: 10px; }
+  .lead { color: var(--text); max-width: 70ch; font-size: 18px; }
+
+  .nomore { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; margin-top: 30px; }
+  .nomore div { background: #ffffff08; border: 1px solid #ffffff12; border-radius: var(--radius); padding: 20px 22px; }
+  .nomore b { color: #fff; display: block; margin-bottom: 4px; font-size: 18px; }
+  .nomore b::before { content: "✕ "; color: #ff5a5a; }
+
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 34px; }
+  .card { background: linear-gradient(180deg, #213448 0%, #1a2634 100%); border: 1px solid #ffffff14; border-radius: var(--radius); padding: 24px; }
+  .card h3 { margin: 0 0 8px; color: #fff; font-size: 19px; }
+  .card p { margin: 0; color: var(--text); font-size: 15.5px; }
+  .card .ico { font-size: 26px; margin-bottom: 10px; }
+
+  .rule { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: center; }
+  .shot { border-radius: 12px; overflow: hidden; border: 1px solid #ffffff18; box-shadow: 0 30px 60px -20px #000c; background: #000; }
+  .shot img, .shot video { display: block; width: 100%; height: auto; }
+
+  .gallery { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; margin-top: 30px; }
+  .gallery figure { margin: 0; }
+  .gallery figcaption { color: var(--dim); font-size: 14px; margin-top: 8px; }
+
+  .quote { margin-top: 30px; padding: 26px 30px; border-left: 4px solid var(--blue); background: #ffffff07; border-radius: 0 var(--radius) var(--radius) 0; font-size: 19px; color: #fff; }
+
+  .faq { margin-top: 26px; display: grid; gap: 12px; }
+  details { background: #ffffff08; border: 1px solid #ffffff12; border-radius: 12px; padding: 16px 20px; }
+  summary { cursor: pointer; color: #fff; font-weight: 700; font-size: 17px; }
+  details p { margin: 10px 0 0; }
+
+  .final { text-align: center; padding: 90px 0; }
+  .final h2 { font-size: clamp(34px, 4.4vw, 56px); }
+  .final .cta { justify-content: center; margin-top: 26px; }
+
+  footer { border-top: 1px solid #ffffff12; padding: 30px 0 50px; color: var(--dim); font-size: 14px; }
+  footer .wrap { display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; }
+
+  @media (max-width: 860px) {
+    .hero, .rule { grid-template-columns: 1fr; }
+    .grid { grid-template-columns: 1fr; }
+    .nomore, .gallery { grid-template-columns: 1fr; }
+    .bar nav { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .scene * { animation: none !important; }
+  }
+
+  /* the scene's motion (CSS keyframes; SMIL for the stream's path) */
+  .bob { animation: bob 1.6s ease-in-out infinite; transform-origin: 230px 300px; }
+  @keyframes bob { 0%, 100% { transform: translateY(0) rotate(0deg); } 50% { transform: translateY(-4px) rotate(-1.2deg); } }
+  .flow { stroke-dasharray: 16 12; animation: flow .5s linear infinite; }
+  @keyframes flow { to { stroke-dashoffset: -28; } }
+  .puddle { transform-origin: 600px 440px; animation: puddle 6s ease-out infinite; }
+  @keyframes puddle { 0% { transform: scale(.6); opacity: .8; } 80% { transform: scale(1.1); opacity: 1; } 100% { transform: scale(1.1); opacity: 1; } }
+  .splash circle { animation: splash .7s ease-out infinite; }
+  .splash circle:nth-child(2) { animation-delay: .15s; }
+  .splash circle:nth-child(3) { animation-delay: .3s; }
+  .splash circle:nth-child(4) { animation-delay: .45s; }
+  @keyframes splash { 0% { transform: translate(0, 0); opacity: 1; } 100% { transform: translate(var(--dx), -26px); opacity: 0; } }
+  .sad { animation: shiver .25s linear infinite; transform-origin: 600px 350px; }
+  @keyframes shiver { 0%, 100% { transform: rotate(-71deg) translateX(0); } 50% { transform: rotate(-71deg) translateX(1.5px); } }
+  .blink { animation: blink 4s infinite; transform-origin: center; transform-box: fill-box; }
+  @keyframes blink { 0%, 94%, 100% { transform: scaleY(1); } 96% { transform: scaleY(.1); } }
+</style>
+</head>
+<body>
+
+<header class="wrap bar">
+  <div class="brand"><img src="media/weener-icon-white.svg" alt="">weener</div>
+  <nav>
+    <a href="#why">why</a>
+    <a href="#what">what it does</a>
+    <a href="#see">see it</a>
+    <a href="#faq">faq</a>
+    <a href="https://github.com/golfista/weener">github</a>
+  </nav>
+</header>
+
+<main>
+  <div class="wrap hero">
+    <div>
+      <h1>fortnite on steam?<br><span class="strike">tim said no.</span><br><span class="blue">we said whatever.</span></h1>
+      <p class="lede">weener puts your whole epic games library inside steam, so you never have to open tim's launcher again.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/golfista/weener/releases/latest/download/weener-setup.exe">⬇ download for windows</a>
+        <a class="btn ghost" href="#see">watch it work</a>
+      </div>
+      <p class="small" style="margin-top:14px">free and open source · alpha · windows 10/11 · you don't need the epic launcher</p>
+    </div>
+
+    <!-- The scene: Steam relieving itself on the Epic Games Store, Android-meme style. Both logos are
+         simplified drawings made for this parody, not the companies' artwork. -->
+    <svg class="scene" viewBox="100 70 660 400" role="img" aria-label="the steam logo, as a little guy, peeing on the epic games logo">
+      <defs>
+        <radialGradient id="body" cx="38%" cy="30%" r="75%">
+          <stop offset="0" stop-color="#3f6d92"/>
+          <stop offset=".55" stop-color="#1f3a55"/>
+          <stop offset="1" stop-color="#0f1a26"/>
+        </radialGradient>
+        <linearGradient id="leg" x1="0" x2="0" y1="0" y2="1">
+          <stop offset="0" stop-color="#1f3a55"/>
+          <stop offset="1" stop-color="#132231"/>
+        </linearGradient>
+        <linearGradient id="peeG" x1="0" x2="1">
+          <stop offset="0" stop-color="#ffe866"/>
+          <stop offset="1" stop-color="#e9bf1c"/>
+        </linearGradient>
+        <radialGradient id="puddleG" cx="50%" cy="50%" r="50%">
+          <stop offset="0" stop-color="#ffe45c" stop-opacity="1"/>
+          <stop offset=".7" stop-color="#f0c51e" stop-opacity=".85"/>
+          <stop offset="1" stop-color="#e2b512" stop-opacity="0"/>
+        </radialGradient>
+        <filter id="soft"><feGaussianBlur stdDeviation="6"/></filter>
+      </defs>
+
+      <!-- floor shadow -->
+      <ellipse cx="230" cy="392" rx="120" ry="16" fill="#000" opacity=".35" filter="url(#soft)"/>
+
+      <!-- puddle and the epic shield lying in it -->
+      <ellipse class="puddle" cx="600" cy="440" rx="200" ry="34" fill="url(#puddleG)"/>
+      <ellipse class="puddle" cx="500" cy="436" rx="60" ry="7" fill="#fff8c2" opacity=".55"/>
+      <g class="sad">
+        <path d="M535,300 h130 a12 12 0 0 1 12 12 v118 l-77 30 l-77 -30 v-118 a12 12 0 0 1 12 -12z" fill="#2b2b2b" stroke="#111" stroke-width="3"/>
+        <path d="M545,310 h110 a6 6 0 0 1 6 6 v108 l-61 24 l-61 -24 v-108 a6 6 0 0 1 6 -6z" fill="none" stroke="#ffffff22" stroke-width="2"/>
+        <text x="600" y="380" text-anchor="middle" fill="#fff" font-family="Arial Black, Arial, sans-serif" font-weight="900" font-size="40" letter-spacing="1">EPIC</text>
+        <text x="600" y="408" text-anchor="middle" fill="#fff" font-family="Arial, sans-serif" font-weight="700" font-size="16" letter-spacing="4">GAMES</text>
+      </g>
+
+      <!-- the steam guy -->
+      <g class="bob">
+        <!-- legs -->
+        <rect x="190" y="300" width="30" height="86" rx="15" fill="url(#leg)"/>
+        <rect x="240" y="300" width="30" height="86" rx="15" fill="url(#leg)"/>
+        <!-- body -->
+        <circle cx="230" cy="215" r="112" fill="url(#body)"/>
+        <ellipse cx="190" cy="160" rx="46" ry="26" fill="#fff" opacity=".08"/>
+        <!-- eyes -->
+        <ellipse class="blink" cx="190" cy="150" rx="11" ry="14" fill="#fff"/>
+        <ellipse class="blink" cx="246" cy="144" rx="11" ry="14" fill="#fff"/>
+        <circle cx="194" cy="153" r="5" fill="#0f1a26"/>
+        <circle cx="250" cy="147" r="5" fill="#0f1a26"/>
+        <!-- the steam mark on its belly: big wheel, small wheel, the rod between -->
+        <g stroke="#fff" fill="none">
+          <circle cx="268" cy="228" r="34" stroke-width="13"/>
+          <circle cx="196" cy="262" r="18" stroke-width="9"/>
+        </g>
+        <circle cx="268" cy="228" r="13" fill="#fff"/>
+        <path d="M206,252 L246,236" stroke="#fff" stroke-width="16" stroke-linecap="round"/>
+        <!-- the "arm" doing the work -->
+        <rect x="300" y="250" width="56" height="26" rx="13" fill="#2a4d6e"/>
+      </g>
+
+      <!-- the stream -->
+      <path d="M354,262 C 440,205 520,250 586,336" stroke="url(#peeG)" stroke-width="13" stroke-linecap="round" fill="none" opacity=".35">
+        <animate attributeName="d" dur="1.4s" repeatCount="indefinite"
+          values="M354,262 C 440,205 520,250 586,336;M354,260 C 445,198 528,246 594,334;M354,263 C 436,210 514,254 580,338;M354,262 C 440,205 520,250 586,336"/>
+      </path>
+      <path class="flow" d="M354,262 C 440,205 520,250 586,336" stroke="url(#peeG)" stroke-width="7" stroke-linecap="round" fill="none">
+        <animate attributeName="d" dur="1.4s" repeatCount="indefinite"
+          values="M354,262 C 440,205 520,250 586,336;M354,260 C 445,198 528,246 594,334;M354,263 C 436,210 514,254 580,338;M354,262 C 440,205 520,250 586,336"/>
+      </path>
+      <!-- drops riding the stream -->
+      <g fill="#ffe866">
+        <circle r="4"><animateMotion dur="0.9s" repeatCount="indefinite" path="M354,262 C 440,205 520,250 586,336"/></circle>
+        <circle r="3"><animateMotion dur="0.9s" begin=".3s" repeatCount="indefinite" path="M354,262 C 440,205 520,250 586,336"/></circle>
+        <circle r="3.5"><animateMotion dur="0.9s" begin=".6s" repeatCount="indefinite" path="M354,262 C 440,205 520,250 586,336"/></circle>
+      </g>
+      <!-- splash -->
+      <g class="splash" fill="#ffe866">
+        <circle cx="586" cy="336" r="3.5" style="--dx:-16px"/>
+        <circle cx="586" cy="336" r="3" style="--dx:14px"/>
+        <circle cx="586" cy="336" r="2.5" style="--dx:-7px"/>
+        <circle cx="586" cy="336" r="3" style="--dx:22px"/>
+      </g>
+    </svg>
+  </div>
+
+  <section id="why">
+    <div class="wrap">
+      <div class="kicker">why this exists</div>
+      <h2>tim had one job.</h2>
+      <p class="lead">fortnite is the biggest game on the planet and it still isn't on steam, because tim would rather you open his launcher. so you open his launcher. and then you wait.</p>
+      <div class="nomore">
+        <div><b>waiting a full minute for a glorified web page</b>to load, before it even shows you the game you came for.</div>
+        <div><b>logging in for the 900th time</b>like it forgot who you are. again.</div>
+        <div><b>"something went wrong"</b>with zero explanation. something always went wrong.</div>
+        <div><b>store popups before you can play</b>begging you to claim a free game before you launch the one you actually opened it for.</div>
+      </div>
+      <p class="quote">and yes, every v-buck still goes to epic, the same as always. that's your money funding a company that <a href="https://www.cbsnews.com/news/epic-games-layoffs-1000-workers-fortnite-ai/">laid off over 1000 people in march</a>. weener just means you never have to look at the launcher while you do it.</p>
+    </div>
+  </section>
+
+  <section id="what">
+    <div class="wrap">
+      <div class="kicker">what it does</div>
+      <h2>everything tim's launcher does, minus tim's launcher.</h2>
+      <p class="lead">weener is a mod for steam. it doesn't build janky lookalike screens. it pipes your epic library into the real steam screens, so fortnite and every free epic game behave like steam games, because as far as steam's concerned, they are.</p>
+      <div class="grid">
+        <div class="card"><div class="ico">🎮</div><h3>your whole library</h3><p>every epic game you own, on the desktop and in big picture, with steam's own install button. all those weekly freebies you forgot about are there too.</p></div>
+        <div class="card"><div class="ico">⬇</div><h3>steam's downloads</h3><p>install and update from steam's downloads page. no launcher besides steam in the background eating your ram.</p></div>
+        <div class="card"><div class="ico">▶</div><h3>press play</h3><p>fortnite launches from steam, signed in, with easy anti-cheat working. play time counts, the overlay works.</p></div>
+        <div class="card"><div class="ico">☁</div><h3>cloud saves</h3><p>epic cloud saves sync before and after you play, with steam's own sync dialogs when something fails.</p></div>
+        <div class="card"><div class="ico">👥</div><h3>epic friends in steam</h3><p>your epic friends in steam's own friends list and chat, with fortnite party invites you can join straight from steam.</p></div>
+        <div class="card"><div class="ico">💸</div><h3>purchases work</h3><p>v-bucks, skins, battle passes: all on your epic account like before, epic rewards included. no launcher besides steam required.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="see">
+    <div class="wrap rule">
+      <div>
+        <div class="kicker">see it</div>
+        <h2>an invite in steam's chat. one click. you're in the party.</h2>
+        <p class="lead">a friend invites you from fortnite, the invite shows up in steam's own chat window, you press play game, and fortnite opens straight into their party. no launcher <b>besides steam</b> was opened in the making of this video.</p>
+      </div>
+      <div class="shot">
+        <video src="media/invite.mp4" poster="media/fortnite.jpg" autoplay muted loop playsinline></video>
+      </div>
+    </div>
+    <div class="wrap gallery">
+      <figure><div class="shot"><img src="media/library.jpg" alt="steam's library with the epic games collection" loading="lazy"></div><figcaption>every epic game in steam's library, each with a little epic badge so you remember who you escaped from</figcaption></figure>
+      <figure><div class="shot"><img src="media/downloads.jpg" alt="steam's downloads page with an epic download" loading="lazy"></div><figcaption>steam's downloads page. turns out a downloads page can just work, tim</figcaption></figure>
+      <figure><div class="shot"><img src="media/install-dialog.jpg" alt="steam's install dialog for an epic game" loading="lazy"></div><figcaption>steam's own install dialog, your own steam drives</figcaption></figure>
+      <figure><div class="shot"><img src="media/epic-friends.png" alt="the epic friends window, made from steam's friends list" loading="lazy"></div><figcaption>your epic friends, in steam's friends list</figcaption></figure>
+    </div>
+  </section>
+
+  <section id="faq">
+    <div class="wrap">
+      <div class="kicker">questions</div>
+      <h2>stuff people ask</h2>
+      <div class="faq">
+        <details><summary>do i still need the epic games launcher?</summary><p>no. weener uses <a href="https://github.com/legendary-gl/legendary">legendary</a>, an open-source epic client, for downloads and sign-ins. if you already have the launcher, weener imports its games and leaves it installed, in case you ever miss it. you won't.</p></details>
+        <details><summary>does fortnite actually work? anti-cheat and all?</summary><p>yes, on windows. fortnite starts signed in, with easy anti-cheat, from steam's play button.</p></details>
+        <details><summary>is it safe?</summary><p>weener adds two things to your steam folder and runs everything else in its own process, so a weener crash can't take steam down. your sign-ins are encrypted for your windows user. it's open source, so you can read every line. it's also unofficial and talks to epic in ways epic doesn't document for other apps, so it's at your own risk.</p></details>
+        <details><summary>does it cost anything?</summary><p>no. it's free and open source (gpl-3.0).</p></details>
+        <details><summary>mac? linux? steam deck?</summary><p>windows only for now. linux is planned through decky loader.</p></details>
+        <details><summary>is this made by valve or epic?</summary><p>no. weener is an independent project, not affiliated with valve or epic games. tim sweeney had nothing to do with it, and it shows.</p></details>
+      </div>
+    </div>
+  </section>
+
+  <section class="final">
+    <div class="wrap">
+      <h2>close the launcher. forever.</h2>
+      <p class="lead" style="margin:0 auto">it's literally steam, and everything works as if it was a steam game.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/golfista/weener/releases/latest/download/weener-setup.exe">⬇ download weener</a>
+        <a class="btn ghost" href="https://github.com/golfista/weener">view the source</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div>weener by <a href="https://golfista.zip">golfista.zip</a> · gpl-3.0 · not affiliated with valve or epic games</div>
+    <div>steam and epic games are trademarks of their owners, drawn here as cartoons for a joke.</div>
+  </div>
+</footer>
+
+</body>
+</html>

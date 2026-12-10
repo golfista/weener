@@ -1,0 +1,67 @@
+# Publishes a signed weener release that installed copies update to (epicd/src/update.rs).
+# Runs on a version tag only (vX.Y.Z, equal to the version in Cargo.toml). Needs the repository
+# secret WEENER_UPDATE_KEY (Ed25519 private key, PKCS#8 PEM); without it the run fails, so nothing
+# unsigned is ever published.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} doesn't match Cargo.toml version $v" }
+          "VERSION=$v" >> $env:GITHUB_ENV
+      - uses: oven-sh/setup-bun@v2
+      - name: UI bundle
+        working-directory: ui
+        run: bun run build
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and build
+        run: |
+          cargo test --release -p weener-loader -p epicd
+          cargo build --release -p weener-loader -p epicd
+      - name: Sign
+        env:
+          WEENER_UPDATE_KEY: ${{ secrets.WEENER_UPDATE_KEY }}
+        run: node tools/sign-update.mjs ${{ env.VERSION }} dist target/release/secur32.dll target/release/epicd.exe
+      # The zip: everything to install by double-clicking "Install weener.cmd", plus the signed
+      # update.json and its signature, which weener's updater reads from it (update.rs; user, 2026-12-10:
+      # a release has three files). legendary is fetched by the installer and checked by SHA-256.
+      - name: Package
+        shell: pwsh
+        run: |
+          $pkg = "dist/weener-${{ env.VERSION }}-windows"
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item target/release/secur32.dll, target/release/epicd.exe, dist/update.json, dist/update.json.sig, tools/install.ps1, tools/uninstall.ps1, LICENSE, NOTICE, README.md $pkg
+          Copy-Item "tools/release/Install weener.cmd", "tools/release/Uninstall weener.cmd" $pkg
+          Set-Content -Encoding ascii "$pkg/version.txt" "${{ env.VERSION }}"
+          Compress-Archive -Path "$pkg/*" -DestinationPath "dist/weener-${{ env.VERSION }}-windows.zip"
+      # The installer people download, always under the same name so releases/latest/download/weener-setup.exe
+      # is the newest one (setup/: weener-setup).
+      - name: Installer
+        shell: pwsh
+        run: |
+          # weener's one-click setup (setup/): it carries the epicd.exe and secur32.dll built above.
+          # One program, two names: weener-setup.exe installs the newest signed release;
+          # weener-<version>-setup.exe (a version in its name) installs exactly this one.
+          $env:WEENER_BIN_DIR = (Resolve-Path target/release).Path
+          cargo build --release -p weener-setup
+          if ($LASTEXITCODE) { throw 'setup build failed' }
+          Copy-Item target/release/weener-setup.exe dist/weener-setup.exe
+          Copy-Item target/release/weener-setup.exe "dist/weener-${{ env.VERSION }}-setup.exe"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create ${{ github.ref_name }} --title "weener ${{ env.VERSION }}" --notes "weener ${{ env.VERSION }}. Download weener-setup.exe and run it: it always installs the newest weener. weener-${{ env.VERSION }}-setup.exe installs exactly this version." dist/weener-setup.exe dist/weener-${{ env.VERSION }}-setup.exe dist/weener-${{ env.VERSION }}-windows.zip

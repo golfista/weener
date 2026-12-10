@@ -1,0 +1,35 @@
+name: feature request
+description: an idea for weener
+title: "[idea] "
+labels: ["feature request", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        the rule behind every feature: **steam's screens, epic's games.** weener reuses the steam screen that already does the job and only changes the data underneath. ideas that fit that rule have the best chance.
+  - type: textarea
+    id: idea
+    attributes:
+      label: the idea
+      description: what should weener do?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: why
+      description: what does it fix for you, or what can't you do today?
+    validations:
+      required: true
+  - type: textarea
+    id: steam
+    attributes:
+      label: where would it live in steam
+      description: which steam screen already does something like this? (a screenshot of the steam version helps a lot)
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: before posting
+      options:
+        - label: i searched the existing issues and the "coming later" list in the readme
+          required: true

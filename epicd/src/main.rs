@@ -1,0 +1,597 @@
+//! epicd — weener's out-of-process daemon.
+//!
+//! Started by the loader inside steam.exe with the parent ends of a private CDP pipe to
+//! Steam's UI process (steamwebhelper). It attaches to the `SharedJSContext` target (the
+//! hidden page that runs Steam's whole React UI, desktop and Big Picture), injects the UI
+//! bundle at document start, and serves the UI's requests over the `__weener_ipc` binding.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod accounts;
+mod avatar;
+mod art;
+mod cdp;
+mod dev;
+mod eac;
+mod eos;
+mod egl;
+mod hidden;
+mod jobs;
+mod lan;
+mod launch;
+mod legendary;
+mod libscan;
+mod links;
+mod news;
+mod played;
+mod prereqs;
+mod prices;
+mod presetid;
+mod sdl;
+mod secret;
+mod seed;
+mod stats;
+#[allow(dead_code)]
+mod shortcutsvdf;
+mod login;
+mod rpc;
+mod state;
+mod social;
+mod storepage;
+mod update;
+mod wallet;
+mod uri;
+mod sac;
+mod sgdb;
+mod sys;
+
+use std::fs::File;
+use std::io::Write;
+#[cfg(windows)]
+use std::os::windows::io::FromRawHandle;
+#[cfg(unix)]
+use std::os::unix::io::FromRawFd;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use cdp::Cdp;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version as weener shows it: "alpha0.10.00" for 0.10.0-alpha (user, 2026-12-09).
+pub fn version_label() -> String {
+    let (num, pre) = VERSION.split_once('-').unwrap_or((VERSION, ""));
+    let mut p = num.split('.');
+    let (a, b, c) = (p.next().unwrap_or("0"), p.next().unwrap_or("0"), p.next().unwrap_or("0"));
+    format!("{pre}{a}.{b}.{:0>2}", c)
+}
+const UI_BUNDLE: &str = include_str!("../../ui/dist/weener.js");
+const IPC_BINDING: &str = "__weener_ipc";
+const SHARED_JS_CONTEXT: &str = "SharedJSContext";
+
+pub static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+struct Args {
+    cdp_read: usize,
+    cdp_write: usize,
+    steam_dir: PathBuf,
+    webhelper_pid: u32,
+    /// Millennium's end of the debugging pipe, when both mods are installed (M7).
+    guest: Option<(usize, usize)>,
+    /// The local network sockets steam.exe opened for weener (loader/src/lan.rs).
+    lan: Option<(usize, usize)>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut it = std::env::args().skip(1);
+    let (mut r, mut w, mut dir, mut pid) = (None, None, None, 0);
+    let (mut gr, mut gw): (Option<usize>, Option<usize>) = (None, None);
+    let (mut lt, mut lu): (Option<usize>, Option<usize>) = (None, None);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--cdp-read" => r = it.next().and_then(|v| v.parse().ok()),
+            "--cdp-write" => w = it.next().and_then(|v| v.parse().ok()),
+            "--steam-dir" => dir = it.next().map(PathBuf::from),
+            "--webhelper-pid" => pid = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--guest-read" => gr = it.next().and_then(|v| v.parse().ok()),
+            "--guest-write" => gw = it.next().and_then(|v| v.parse().ok()),
+            "--lan-tcp" => lt = it.next().and_then(|v| v.parse().ok()),
+            "--lan-udp" => lu = it.next().and_then(|v| v.parse().ok()),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    Ok(Args { cdp_read: r.ok_or("--cdp-read missing")?, cdp_write: w.ok_or("--cdp-write missing")?, steam_dir: dir.ok_or("--steam-dir missing")?, webhelper_pid: pid, guest: gr.zip(gw), lan: lt.zip(lu) })
+}
+
+pub fn log(msg: &str) {
+    let Some(path) = LOG_PATH.get() else { return };
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        // One write per line: writeln! on an unbuffered file issues a write per piece, and lines
+        // from different threads interleaved (found by the second-PC tester, 2026-12-09).
+        let line = format!("[{secs}] {msg}\n");
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn main() {
+    // `epicd.exe launch <AppName>`: Steam's Play button for an Epic game.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("launch") {
+        let app = argv.get(2).cloned().unwrap_or_default();
+        std::process::exit(launch::main(&app));
+    }
+    // `epicd uri <link>`: an Epic launcher link (com.epicgames.launcher://…), see uri.rs.
+    // Apply preset ids to one account folder + data folder (for copies; the real run needs Steam
+    // closed): epicd preset-ids-apply <userdataacct> <weenerdata> <backup dir>
+    if argv.get(1).map(String::as_str) == Some("preset-ids-apply") {
+        let (Some(acct), Some(data), Some(backup)) = (argv.get(2), argv.get(3), argv.get(4)) else {
+            eprintln!("usage: epicd preset-ids-apply <acct dir> <data dir> <backup dir>");
+            return;
+        };
+        let (acct, data) = (std::path::Path::new(acct), std::path::Path::new(data));
+        let lib: serde_json::Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let sc: serde_json::Value = std::fs::read_to_string(data.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let weener: Vec<(String, u32)> = sc.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v["appId"].as_u64()? as u32))).collect();
+        let ids: Vec<u32> = std::fs::read(acct.join("config").join("shortcuts.vdf")).ok().and_then(|b| shortcutsvdf::parse(&b).ok()).map(|t| shortcutsvdf::entries(&t).iter().map(|e| e.0).collect()).unwrap_or_default();
+        let plan = presetid::plan(&ids, &weener, &lib);
+        match presetid::apply(acct, data, std::path::Path::new(backup), &plan) {
+            Ok(s) => println!("{s}"),
+            Err(e) => eprintln!("failed: {e}"),
+        }
+        return;
+    }
+    // After Steam exits: Epic shortcuts added since (new purchases) get their preset ids, with the
+    // same backed-up carry-over (CLAUDE.md §10). Changes nothing when nothing needs moving.
+    if argv.get(1).map(String::as_str) == Some("preset-ids-on-exit") {
+        let steam = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
+        let data = steam.join("weener").join("data");
+        let _ = LOG_PATH.set(steam.join("weener").join("logs").join("launch.log"));
+        // Wait for Steam to exit fully (it writes shortcuts.vdf as it closes).
+        let started = std::time::Instant::now();
+        while steam_running() && started.elapsed() < std::time::Duration::from_secs(180) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        if steam_running() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let lib: serde_json::Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let sc: serde_json::Value = std::fs::read_to_string(data.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let weener: Vec<(String, u32)> = sc.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v["appId"].as_u64()? as u32))).collect();
+        for dir in std::fs::read_dir(steam.join("userdata")).into_iter().flatten().flatten() {
+            let Ok(b) = std::fs::read(dir.path().join("config").join("shortcuts.vdf")) else { continue };
+            let Ok(top) = shortcutsvdf::parse(&b) else { continue };
+            let ids: Vec<u32> = shortcutsvdf::entries(&top).iter().map(|e| e.0).collect();
+            let plan = presetid::plan(&ids, &weener, &lib);
+            if !plan.iter().any(|c| c.2 != c.3) {
+                continue;
+            }
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let backup = data.join(format!("backup-presetids-{stamp}"));
+            let r = presetid::apply(&dir.path(), &data, &backup, &plan);
+            log(&format!("preset ids after Steam exit ({}): {}", dir.path().display(), r.unwrap_or_else(|e| e)));
+        }
+        // weener's Restart Steam (the button by Steam's announcements, or Restart Now in its prompt):
+        // Steam was closed so the ids could be applied first; now it starts again. Only for a
+        // restart asked for in the last 10 minutes: an ordinary exit stays an exit.
+        let flag = data.join("restart-steam.json");
+        let asked = std::fs::read_to_string(&flag).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["at"].as_u64()).unwrap_or(0);
+        let _ = std::fs::remove_file(&flag);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        if asked > 0 && now.saturating_sub(asked) < 600 {
+            let exe = steam.join("steam.exe");
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.current_dir(&steam);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0000_0008 | 0x0100_0000);
+            }
+            match cmd.spawn() {
+                Ok(_) => log("Steam restarted (weener's Restart Steam)"),
+                Err(e) => log(&format!("couldn't start Steam again: {e}")),
+            }
+        }
+        return;
+    }
+    // At install, Steam closed: Fortnite, Unreal Editor for Fortnite, Rocket League and Fall Guys
+    // in Steam's shortcuts with their shared ids (seed.rs).
+    // The installer, with Steam closed: the newest signed release replaces the setup's own files.
+    if argv.get(1).map(String::as_str) == Some("install-latest") {
+        let steam = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
+        let paths = update::Paths { weener: steam.join("weener"), steam };
+        println!("{}", update::install_latest(&paths, VERSION));
+        return;
+    }
+    if argv.get(1).map(String::as_str) == Some("seed-shortcuts") {
+        let steam = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
+        println!("{}", seed::seed(&steam));
+        return;
+    }
+    // Dry run of preset shortcut ids (CLAUDE.md §10): prints the plan, changes nothing.
+    if argv.get(1).map(String::as_str) == Some("preset-ids") {
+        let steam = argv.get(2).map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().and_then(|w| w.parent()).map(|p| p.to_path_buf()))).unwrap_or_default();
+        let data = steam.join("weener").join("data");
+        let lib: serde_json::Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let sc: serde_json::Value = std::fs::read_to_string(data.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let weener: Vec<(String, u32)> = sc.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v["appId"].as_u64()? as u32))).collect();
+        for dir in std::fs::read_dir(steam.join("userdata")).into_iter().flatten().flatten() {
+            let Ok(b) = std::fs::read(dir.path().join("config").join("shortcuts.vdf")) else { continue };
+            let Ok(top) = shortcutsvdf::parse(&b) else { continue };
+            let ids: Vec<u32> = shortcutsvdf::entries(&top).iter().map(|e| e.0).collect();
+            let plan = presetid::plan(&ids, &weener, &lib);
+            let moving = plan.iter().filter(|c| c.2 != c.3).count();
+            println!("{}: {} shortcuts, {} weener games, {} would move", dir.path().display(), ids.len(), plan.len(), moving);
+            // The ones that would move, then a few that stay as they are.
+            for (app, title, old, new) in plan.iter().filter(|c| c.2 != c.3).chain(plan.iter().filter(|c| c.2 == c.3).take(3)) {
+                println!("  {title} ({app}): {old} -> {new}");
+            }
+        }
+        return;
+    }
+    if argv.get(1).map(String::as_str) == Some("uri") {
+        std::process::exit(uri::main(argv.get(2).map(String::as_str).unwrap_or_default()));
+    }
+    // `epicd eos-launcher-test <account folder> [friend id]` (user-approved test, 2026-12-09):
+    // the launcher's own EOS sign-in; status codes go to <weener>\logs\eos-launcher-test.log.
+    if argv.get(1).map(String::as_str) == Some("eos-launcher-test") {
+        let cfg = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
+        if let Some(logs) = cfg.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|w| w.join("logs").join("eos-launcher-test.log")) {
+            let _ = LOG_PATH.set(logs);
+        }
+        let r = eos::launcher_test(&cfg, argv.get(3).map(String::as_str));
+        log(&format!("eos launcher test: {}", match &r { Ok(()) => "done".to_string(), Err(e) => format!("failed: {e}") }));
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
+    // `epicd eac-check`: prints which Easy Anti-Cheat for Linux requirements this PC is missing.
+    if argv.get(1).map(String::as_str) == Some("eac-check") {
+        match eac::check_before_launch("Fortnite", "Fortnite") {
+            Ok(()) if cfg!(target_os = "linux") => println!("All Easy Anti-Cheat for Linux requirements are met."),
+            Ok(()) => println!("Only needed on Linux."),
+            Err(m) => println!("{m}"),
+        }
+        std::process::exit(0);
+    }
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("epicd: {e}");
+            std::process::exit(2);
+        }
+    };
+    let weener_dir = args.steam_dir.join("weener");
+    let _ = std::fs::create_dir_all(weener_dir.join("logs"));
+    let _ = LOG_PATH.set(weener_dir.join("logs").join("epicd.log"));
+    log(&format!("epicd {} ({VERSION}) started (pid {}, webhelper pid {})", version_label(), std::process::id(), args.webhelper_pid));
+
+    // Self-update (update.rs): roll back a new version that keeps failing, put a downloaded
+    // update in place. Replacing epicd.exe means exiting: the loader starts the new one.
+    let dev_mode = weener_dir.join("dev").exists();
+    let update_paths = || update::Paths { steam: args.steam_dir.clone(), weener: weener_dir.clone() };
+    if !dev_mode {
+        if update::guard_start(&update_paths(), VERSION) {
+            std::process::exit(0);
+        }
+        match update::apply_staged(&update_paths(), VERSION) {
+            Ok(update::Outcome::Applied { version, restart }) => {
+                log(&format!("applied weener {version}{}", if restart { "; restarting epicd" } else { " (new loader from the next Steam start)" }));
+                if restart {
+                    std::process::exit(0);
+                }
+            }
+            Ok(update::Outcome::Nothing) => {}
+            Err(e) => log(&format!("update not applied: {e}")),
+        }
+    }
+
+    // The CDP pipe ends the loader handed over (Windows handles / Unix file descriptors).
+    // Kept to epicd: nothing it starts inherits the loader's pipes or sockets.
+    #[cfg(windows)]
+    for h in [Some(args.cdp_read), Some(args.cdp_write), args.guest.map(|g| g.0), args.guest.map(|g| g.1), args.lan.map(|l| l.0), args.lan.map(|l| l.1)].into_iter().flatten() {
+        sys::no_inherit(h);
+    }
+    #[cfg(windows)]
+    let (read, write) = unsafe { (File::from_raw_handle(args.cdp_read as _), File::from_raw_handle(args.cdp_write as _)) };
+    #[cfg(unix)]
+    let (read, write) = unsafe { (File::from_raw_fd(args.cdp_read as _), File::from_raw_fd(args.cdp_write as _)) };
+    let (cdp, events) = Cdp::start(read, write);
+    // Millennium shares the pipe: relay its messages (the loader keeps its ends open, so a
+    // restarted epicd picks the relay up again).
+    if let Some((gr, gw)) = args.guest {
+        #[cfg(windows)]
+        let (gread, gwrite) = unsafe { (File::from_raw_handle(gr as _), File::from_raw_handle(gw as _)) };
+        #[cfg(unix)]
+        let (gread, gwrite) = unsafe { (File::from_raw_fd(gr as _), File::from_raw_fd(gw as _)) };
+        cdp.start_guest(gread, gwrite);
+        log("relaying Millennium's CDP client");
+    }
+
+    update::start_checker(update_paths(), VERSION, dev_mode);
+    if dev_mode {
+        dev::serve(cdp.clone());
+        log("dev control pipe enabled: \\\\.\\pipe\\weener-dev");
+    }
+    let mut ui = UiSource::new(&weener_dir, dev_mode);
+    let state = Arc::new(state::State::new(cdp.clone(), weener_dir.clone(), args.webhelper_pid));
+    egl::init(&state.data_dir);
+    // The pipe outlives epicd (steam.exe holds it), so a previous epicd's session is still
+    // attached on this connection, with its injected script. Detach it first.
+    let session_file = weener_dir.join("data").join("cdp-session.txt");
+    if let Ok(old) = std::fs::read_to_string(&session_file) {
+        for s in old.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = cdp.call("Target.detachFromTarget", json!({ "sessionId": s }), None);
+        }
+    }
+    log(&format!("legendary {}", if state.legendary.available() { "found" } else { "missing" }));
+    jobs::start_worker(state.clone());
+    // Steam's local network game transfer and remote downloads for Epic games (lan.rs).
+    match args.lan {
+        Some((tcp, udp)) => lan::start(state.clone(), tcp, udp),
+        None => log("local network: no sockets from the loader (an older loader); local transfers are off"),
+    }
+    rpc::start_launch_watch(state.clone());
+    sac::start_daily(state.clone());
+    stats::start(state.clone());
+    // Epic launcher links open through weener (user, 2026-12-08).
+    uri::register();
+    storepage::start(state.clone());
+    // Epic friends: the friends list and launcher presence (social.rs, XMPP), and friends'
+    // presence and chat from Epic Online Services (eos.rs; the user approved its sign-in chain).
+    social::start(state.clone());
+    // What Epic friends play, for "Friends who play" (played.rs).
+    played::start();
+    eos::start(state.clone());
+
+    loop {
+        let Some(session) = attach_shared_js_context(&cdp) else {
+            log("CDP pipe closed; exiting");
+            spawn_preset_ids_on_exit();
+            return;
+        };
+        *state.session.lock().unwrap() = Some(session.clone());
+        update::mark_healthy(&update_paths(), VERSION);
+        let _ = std::fs::write(&session_file, &session);
+        let mut script_id = inject(&cdp, &session, &ui.source);
+        // Bring the library up to date on every attach (owned games, installs, launcher installs).
+        rpc::refresh_library_async(state.clone());
+        rpc::start_refresh_timer(state.clone());
+
+        // Stay attached until Steam tears the target down (UI restart) or the pipe closes.
+        loop {
+            // Dev: toolsdev-epicd.ps1 asks for a restart with a file (it can't stop an epicd that
+            // runs as administrator, when Steam does; user runs Steam elevated often, 2026-12-09).
+            // The loader starts the new epicd.exe right away.
+            if dev_mode {
+                let flag = weener_dir.join("dev-restart");
+                if flag.exists() {
+                    let _ = std::fs::remove_file(&flag);
+                    log("dev: restart requested; exiting (the loader starts the new epicd)");
+                    std::process::exit(0);
+                }
+            }
+            if ui.changed() {
+                log("dev: UI bundle changed on disk; reloading Steam's UI");
+                if let Some(id) = script_id.take() {
+                    let _ = cdp.call("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": id }), Some(&session));
+                }
+                script_id = cdp
+                    .call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": ui.source }), Some(&session))
+                    .ok()
+                    .and_then(|r| r["identifier"].as_str().map(str::to_string));
+                let _ = cdp.call("Page.reload", json!({}), Some(&session));
+            }
+            match events.recv_timeout(Duration::from_secs(if dev_mode { 1 } else { 5 })) {
+                Ok(ev) => {
+                    let method = ev.get("method").and_then(Value::as_str).unwrap_or("");
+                    let ev_session = ev.pointer("/params/sessionId").and_then(Value::as_str);
+                    if method == "Target.detachedFromTarget" && ev_session == Some(session.as_str()) {
+                        log("SharedJSContext detached; re-attaching");
+                        break;
+                    }
+                    // Session events carry `sessionId` at the top level (flatten mode);
+                    // Target.* events name the session inside `params`.
+                    let from_session = ev.get("sessionId").and_then(Value::as_str);
+                    if method == "Runtime.bindingCalled" && from_session == Some(session.as_str()) && ev.pointer("/params/name").and_then(Value::as_str) == Some(IPC_BINDING) {
+                        let payload = ev.pointer("/params/payload").and_then(Value::as_str).unwrap_or("").to_string();
+                        rpc::handle(state.clone(), payload);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if cdp.is_closed() {
+                        log("CDP pipe closed; exiting");
+            spawn_preset_ids_on_exit();
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    log("CDP pipe closed; exiting");
+            spawn_preset_ids_on_exit();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Waits for the SharedJSContext target and attaches to it (flattened session).
+fn attach_shared_js_context(cdp: &Cdp) -> Option<String> {
+    // Dev testing only: `<weener>\dev-noattach` keeps epicd away from Steam's UI (tells weener's
+    // loader apart from its UI when a Steam problem is traced).
+    if LOG_PATH.get().and_then(|p| p.parent()).and_then(|p| p.parent()).is_some_and(|w| w.join("dev-noattach").exists()) {
+        log("dev-noattach: not attaching to Steam's UI");
+        while !cdp.is_closed() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        return None;
+    }
+    let mut announced = false;
+    loop {
+        if cdp.is_closed() {
+            return None;
+        }
+        match cdp.call("Target.getTargets", json!({}), None) {
+            Ok(res) => {
+                let target = res["targetInfos"].as_array().and_then(|ts| ts.iter().find(|t| t["title"] == SHARED_JS_CONTEXT)).cloned();
+                if let Some(t) = target {
+                    let id = t["targetId"].as_str().unwrap_or_default().to_string();
+                    match cdp.call("Target.attachToTarget", json!({ "targetId": id, "flatten": true }), None) {
+                        Ok(r) => {
+                            if let Some(s) = r["sessionId"].as_str() {
+                                log(&format!("attached to SharedJSContext (session {s})"));
+                                return Some(s.to_string());
+                            }
+                        }
+                        Err(e) => log(&format!("attach failed: {e}")),
+                    }
+                } else if !announced {
+                    log("waiting for SharedJSContext");
+                    announced = true;
+                }
+            }
+            Err(e) => {
+                if cdp.is_closed() {
+                    return None;
+                }
+                log(&format!("Target.getTargets failed: {e}"));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Sets up the IPC binding, registers the UI bundle to run at document start of every future
+/// load, and makes sure it runs in the current document.
+///
+/// The bundle hooks Steam's element creation, so it must run before Steam renders its main
+/// window. If epicd attaches after that (late attach), Steam's UI is reloaded once so the
+/// bundle runs at document start; otherwise it is evaluated right away.
+fn inject(cdp: &Cdp, session: &str, bundle: &str) -> Option<String> {
+    // Dev testing only: `<weener>\dev-nobundle` attaches as usual but injects no UI bundle.
+    let bundle = if LOG_PATH.get().and_then(|p| p.parent()).and_then(|p| p.parent()).is_some_and(|w| w.join("dev-nobundle").exists()) {
+        log("dev-nobundle: attached without the UI bundle");
+        "0"
+    } else {
+        bundle
+    };
+    for (method, params) in [("Runtime.enable", json!({})), ("Page.enable", json!({})), ("Runtime.addBinding", json!({ "name": IPC_BINDING }))] {
+        if let Err(e) = cdp.call(method, params, Some(session)) {
+            log(&format!("{method} failed: {e}"));
+        }
+    }
+    let script_id = match cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": bundle }), Some(session)) {
+        Ok(r) => r["identifier"].as_str().map(str::to_string),
+        Err(e) => {
+            log(&format!("addScriptToEvaluateOnNewDocument failed: {e}"));
+            None
+        }
+    };
+
+    let probe = "JSON.stringify({ ui: !!(window.__weener && window.__weener.readyAt), main: !!(window.g_PopupManager && g_PopupManager.GetExistingPopup('SP Desktop_uid0')) })";
+    let state = cdp
+        .call("Runtime.evaluate", json!({ "expression": probe, "returnByValue": true }), Some(session))
+        .ok()
+        .and_then(|r| r["result"]["value"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()))
+        .unwrap_or(Value::Null);
+    let (ui_loaded, main_window) = (state["ui"] == json!(true), state["main"] == json!(true));
+
+    if ui_loaded {
+        log("UI bundle already running in this document");
+    } else if main_window {
+        log("Steam's main window already exists: reloading Steam's UI once so weener loads first");
+        if let Err(e) = cdp.call("Page.reload", json!({}), Some(session)) {
+            log(&format!("Page.reload failed: {e}"));
+        }
+    } else {
+        match cdp.call("Runtime.evaluate", json!({ "expression": bundle }), Some(session)) {
+            Ok(r) if r.get("exceptionDetails").is_some() => log(&format!("UI bundle threw: {}", r["exceptionDetails"])),
+            Ok(_) => log("UI bundle injected before Steam's main window"),
+            Err(e) => log(&format!("Runtime.evaluate failed: {e}")),
+        }
+    }
+    script_id
+}
+
+/// The UI bundle: embedded at build time, or in dev mode `weener\ui\weener.js` when present
+/// (watched for changes, so a UI rebuild reloads Steam's UI without restarting Steam).
+struct UiSource {
+    source: String,
+    dev_file: Option<PathBuf>,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl UiSource {
+    fn new(weener_dir: &std::path::Path, dev_mode: bool) -> Self {
+        let dev_file = dev_mode.then(|| weener_dir.join("ui").join("weener.js")).filter(|p| p.exists());
+        let mut s = UiSource { source: UI_BUNDLE.to_string(), dev_file, modified: None };
+        if let Some(p) = &s.dev_file {
+            if let Ok(src) = std::fs::read_to_string(p) {
+                s.source = src;
+                s.modified = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                log(&format!("dev: using UI bundle from {}", p.display()));
+            }
+        }
+        s
+    }
+
+    fn changed(&mut self) -> bool {
+        let Some(p) = &self.dev_file else { return false };
+        let Ok(m) = std::fs::metadata(p).and_then(|m| m.modified()) else { return false };
+        if Some(m) == self.modified {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200)); // let the writer finish
+        match std::fs::read_to_string(p) {
+            Ok(src) if !src.is_empty() => {
+                self.source = src;
+                self.modified = Some(m);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Steam is still running (steam.exe).
+fn steam_running() -> bool {
+    let mut cmd = std::process::Command::new("tasklist");
+    cmd.args(["/FI", "IMAGENAME eq steam.exe", "/NH"]);
+    sys::hide_window(&mut cmd);
+    cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("steam.exe")).unwrap_or(false)
+}
+
+/// Starts the after-exit preset-id pass, detached so it outlives Steam (and this process).
+fn spawn_preset_ids_on_exit() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(steam) = exe.parent().and_then(|w| w.parent()).map(|p| p.to_path_buf()) else { return };
+    // (Dev installs too: an epicd swap kills epicd, so it never gets here, and the helper below
+    // only acts once Steam itself has exited.)
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("preset-ids-on-exit").arg(&steam);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // detached, no window, outside Steam's job
+        cmd.creation_flags(0x0000_0008 | 0x0800_0000 | 0x0100_0000);
+    }
+    if cmd.spawn().is_err() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut c2 = std::process::Command::new(std::env::current_exe().unwrap_or_default());
+            c2.arg("preset-ids-on-exit").arg(&steam).creation_flags(0x0000_0008 | 0x0800_0000);
+            let _ = c2.spawn();
+        }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn label_matches_the_shown_version() {
+        assert_eq!(super::version_label(), "alpha0.10.00");
+    }
+}

@@ -1,0 +1,617 @@
+//! weener's one-click installer (user, 2026-12-10: "a nice 1 click installer that looks nice and
+//! smooth"): one window in weener's look, one Install button, one progress bar, then Steam starts.
+//! The same program uninstalls (`--uninstall`, registered in Windows' Installed apps).
+//!
+//! It does what tools/install.ps1 does: finds Steam (HKCU\Software\Valve\Steam), refuses a
+//! secur32.dll that isn't weener's, downloads legendary from its own release and checks its pinned
+//! SHA-256, closes Steam, writes secur32.dll and the weener folder (weener's settings and sign-ins in
+//! weener\data are kept), and adds the starter games (`epicd seed-shortcuts`). weener's own files are
+//! inside this program. `weener-setup.exe` then asks `epicd install-latest` for a newer signed
+//! release (Ed25519 signature, then each file's SHA-256: epicd/src/update.rs); a setup named for a
+//! version (`weener-0.10.0-alpha-setup.exe`) installs exactly that version.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::window::WindowBuilder;
+use wry::WebViewBuilder;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const LEGENDARY_URL: &str = "https://github.com/legendary-gl/legendary/releases/download/0.21.1/legendary_windows_x64.exe";
+const LEGENDARY_SHA256: &str = "6be77857dc0a6dd33ea7442ce8b5291944ec6da53757f81ca95b57ce794baf5b";
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\weener";
+/// The Inno Setup installer's entry (installs made with it before this one).
+const OLD_INNO_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F4E2C1B-7A3D-4C8E-9B1F-2D5A8E3C7F90}_is1";
+
+static EPICD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/epicd.exe"));
+static LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/secur32.dll"));
+static LICENSE: &[u8] = include_bytes!("../../LICENSE");
+static NOTICE: &[u8] = include_bytes!("../../NOTICE");
+static ICON: &[u8] = include_bytes!("../../installer/weener.ico");
+static UI: &str = include_str!("ui.html");
+
+#[derive(Debug)]
+enum Ui {
+    Js(String),
+    Drag,
+    Minimize,
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// weener-setup.exe: this version, or a newer signed release if there is one.
+    Latest,
+    /// weener-<version>-setup.exe: exactly this version.
+    Pinned,
+    Uninstall,
+}
+
+fn mode() -> Mode {
+    if std::env::args().any(|a| a == "--uninstall") {
+        return Mode::Uninstall;
+    }
+    let name = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default();
+    // "weener-0.10.0-alpha-setup.exe": a version right after "weener-". Browsers rename repeats to
+    // "weener-setup (1).exe", which is still the latest one.
+    let pinned = name.strip_prefix("weener-").is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+    if pinned { Mode::Pinned } else { Mode::Latest }
+}
+
+fn main() {
+    let mode = mode();
+    // The uninstaller lives in the folder it deletes: it runs from a copy in %TEMP%.
+    if mode == Mode::Uninstall && relaunch_from_temp() {
+        return;
+    }
+    let steam = sys::steam_dir();
+    // Steam's folder is normally writable by its user; when it isn't, ask Windows for admin once.
+    if let Some(dir) = &steam {
+        if !writable(dir) && !std::env::args().any(|a| a == "--elevated") {
+            let mut args: Vec<String> = std::env::args().skip(1).collect();
+            args.push("--elevated".into());
+            if sys::run_as_admin(&std::env::current_exe().unwrap_or_default(), &args) {
+                return;
+            }
+        }
+    }
+
+    let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+    let window = WindowBuilder::new()
+        .with_title(if mode == Mode::Uninstall { "uninstall weener" } else { "weener setup" })
+        .with_inner_size(LogicalSize::new(520.0, 430.0))
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_window_icon(None)
+        // Always in front: Big Picture's full-screen window covered it (second-PC tester, 2026-12-10).
+        // --demo also presses its own button (screenshots without clicking anything).
+        .with_always_on_top(true)
+        .build(&event_loop)
+        .expect("window");
+    sys::round_corners(&window);
+
+    // WebView2's working folder in %TEMP% (by default it lands next to the .exe, in Downloads), removed
+    // with the uninstaller's own copy a moment after the window closes.
+    let web_data = std::env::temp_dir().join(format!("weener-setup-{}-webview", std::process::id()));
+    let mut web_context = wry::WebContext::new(Some(web_data.clone()));
+    let ipc_proxy = proxy.clone();
+    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_html(UI)
+        .with_ipc_handler(move |req| {
+            let msg = req.body().to_string();
+            let p = ipc_proxy.clone();
+            match msg.as_str() {
+                "drag" => {
+                    let _ = p.send_event(Ui::Drag);
+                }
+                "min" => {
+                    let _ = p.send_event(Ui::Minimize);
+                }
+                "close" => {
+                    let _ = p.send_event(Ui::Close);
+                }
+                "ready" => {
+                    let note = match (&mode, &steam) {
+                        (_, None) => "steam isn't installed for this windows user. <a data-url=\"https://store.steampowered.com/about/\">get steam</a>, start it once, then run this again.".to_string(),
+                        (Mode::Pinned, _) => format!("installs weener {VERSION} into your steam folder. steam closes for a moment.<br>free and open source: <a data-url=\"https://github.com/golfista/weener/blob/main/LICENSE\">gpl-3.0</a> · not affiliated with valve or epic games"),
+                        _ => "installs the newest weener into your steam folder. steam closes for a moment.<br>free and open source: <a data-url=\"https://github.com/golfista/weener/blob/main/LICENSE\">gpl-3.0</a> · not affiliated with valve or epic games".to_string(),
+                    };
+                    let m = if mode == Mode::Uninstall { "uninstall" } else { "install" };
+                    let _ = p.send_event(Ui::Js(format!("weener.setup({})", serde_json::json!({ "mode": m, "note": note }))));
+                    if demo() {
+                        let _ = p.send_event(Ui::Js("setTimeout(() => { const b = document.querySelector('.panel.on .go'); if (b) b.click(); }, 5000)".into()));
+                    }
+                    if steam.is_none() && mode != Mode::Uninstall {
+                        let _ = p.send_event(Ui::Js("document.getElementById('go').disabled = true; document.getElementById('go').style.opacity = .4".into()));
+                    }
+                }
+                "install" | "retry" if mode != Mode::Uninstall => {
+                    if let Some(dir) = steam.clone() {
+                        std::thread::spawn(move || {
+                            let js = |s: String| {
+                                let _ = p.send_event(Ui::Js(s));
+                            };
+                            if demo() {
+                                return demo_run(&js, &[("downloading legendary", 18.0), ("checking legendary", 29.0), ("closing steam", 33.0), ("installing weener", 55.0), ("getting the newest weener", 66.0), ("adding your games", 80.0), ("finishing up", 90.0), ("starting steam", 100.0)], "weener is installed", "steam is starting. a short guide opens to sign in to epic.");
+                            }
+                            match install(&dir, mode, &js) {
+                                Ok(note) => js(format!("weener.done('weener is installed', {})", serde_json::json!(note))),
+                                Err(e) => js(format!("weener.fail({})", serde_json::json!(e))),
+                            }
+                        });
+                    }
+                }
+                "uninstall:keep" | "uninstall:all" | "retry" => {
+                    let dir = steam.clone();
+                    // "retry" repeats the last choice.
+                    static KEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if msg != "retry" {
+                        KEEP.store(msg == "uninstall:keep", std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let keep = KEEP.load(std::sync::atomic::Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        let js = |s: String| {
+                            let _ = p.send_event(Ui::Js(s));
+                        };
+                        if demo() {
+                            return demo_run(&js, &[("closing steam", 10.0), ("removing weener", 45.0), ("handing epic's links back", 80.0), ("starting steam", 100.0)], "weener is uninstalled", "steam is starting without it. your epic games are still on disk.");
+                        }
+                        match uninstall(dir.as_deref(), keep, &js) {
+                            Ok(()) => js("weener.done('weener is uninstalled', 'steam is starting without it. your epic games are still on disk.')".into()),
+                            Err(e) => js(format!("weener.fail({})", serde_json::json!(e))),
+                        }
+                    });
+                }
+                m if m.starts_with("open:") => {
+                    let url = &m[5..];
+                    if url.starts_with("https://") {
+                        sys::open(url);
+                    }
+                }
+                _ => {}
+            }
+        })
+        .build(&window);
+    let webview = match webview {
+        Ok(w) => w,
+        Err(e) => {
+            // No WebView2 runtime (old Windows 10): say so and open Microsoft's download page.
+            sys::message(&format!("weener's setup needs Microsoft Edge WebView2, which this PC doesn't have yet ({e}).\n\nIts download page opens now: install it, then run weener's setup again."));
+            sys::open("https://developer.microsoft.com/microsoft-edge/webview2/");
+            return;
+        }
+    };
+
+    event_loop.run(move |event, _, flow| {
+        *flow = ControlFlow::Wait;
+        match event {
+            Event::UserEvent(Ui::Js(s)) => {
+                let _ = webview.evaluate_script(&s);
+            }
+            Event::UserEvent(Ui::Drag) => {
+                let _ = window.drag_window();
+            }
+            Event::UserEvent(Ui::Minimize) => window.set_minimized(true),
+            Event::UserEvent(Ui::Close) | Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                clean_up_later(&web_data);
+                *flow = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    });
+}
+
+/// The uninstaller can't delete the folder it runs from: copy it to %TEMP% and run that copy.
+fn relaunch_from_temp() -> bool {
+    let Ok(me) = std::env::current_exe() else { return false };
+    let temp = std::env::temp_dir();
+    if me.starts_with(&temp) {
+        return false;
+    }
+    let copy = temp.join(format!("weener-uninstall-{}.exe", std::process::id()));
+    if std::fs::copy(&me, &copy).is_err() {
+        return false;
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    Command::new(&copy).args(&args).spawn().is_ok()
+}
+
+fn writable(dir: &Path) -> bool {
+    let probe = dir.join(".weener-write-test");
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// One step of the progress bar (label, overall percent, small detail line).
+fn step(js: &dyn Fn(String), label: &str, pct: f64, detail: &str) {
+    js(format!("weener.step({}, {pct:.1}, {})", serde_json::json!(label), serde_json::json!(detail)));
+}
+
+fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, String> {
+    if EPICD.is_empty() || LOADER.is_empty() {
+        return Err("this setup was built without weener's files. download it again from github.".into());
+    }
+    let weener = steam.join("weener");
+    let dll = steam.join("secur32.dll");
+    if dll.exists() && !is_weeners_loader(&dll) {
+        return Err("your steam folder has a secur32.dll that isn't weener's. setup won't replace another program's file.".into());
+    }
+
+    // 1. legendary (an open-source Epic client weener drives), checked against its pinned SHA-256.
+    let legendary = weener.join("legendary").join("legendary.exe");
+    if std::fs::read(&legendary).map(|b| sha256_hex(&b) == LEGENDARY_SHA256).unwrap_or(false) {
+        step(js, "legendary is already here", 30.0, "");
+    } else {
+        step(js, "downloading legendary", 2.0, "the open-source epic client weener uses for downloads");
+        let bytes = download(LEGENDARY_URL, &|got, total| {
+            let pct = if total > 0 { got as f64 / total as f64 } else { 0.0 };
+            step(js, "downloading legendary", 2.0 + pct * 26.0, &format!("{:.1} of {:.1} mb", got as f64 / 1048576.0, total as f64 / 1048576.0));
+        })?;
+        step(js, "checking legendary", 29.0, "sha-256");
+        if sha256_hex(&bytes) != LEGENDARY_SHA256 {
+            return Err("legendary's download didn't match its known sha-256, so it wasn't used. try again later.".into());
+        }
+        std::fs::create_dir_all(legendary.parent().unwrap()).map_err(|e| e.to_string())?;
+        // Written after Steam closes (epicd may be using the old one); kept here until then.
+        std::fs::write(weener_tmp(&weener).join("legendary.exe"), &bytes).map_err(|e| format!("couldn't save legendary: {e}"))?;
+    }
+
+    // 2. Steam closes (its own way), and with it epicd.
+    step(js, "closing steam", 33.0, "it comes back at the end");
+    close_steam(steam)?;
+
+    // 3. weener's files.
+    step(js, "installing weener", 45.0, &steam.display().to_string().to_lowercase());
+    std::fs::create_dir_all(weener.join("logs")).map_err(|e| e.to_string())?;
+    let staged_legendary = weener_tmp(&weener).join("legendary.exe");
+    if staged_legendary.exists() {
+        std::fs::rename(&staged_legendary, &legendary).or_else(|_| std::fs::copy(&staged_legendary, &legendary).map(|_| ())).map_err(|e| format!("couldn't install legendary: {e}"))?;
+    }
+    write(&dll, LOADER)?;
+    write(&weener.join("epicd.exe"), EPICD)?;
+    write(&weener.join("LICENSE"), LICENSE)?;
+    write(&weener.join("NOTICE"), NOTICE)?;
+    write(&weener.join("weener.ico"), ICON)?;
+    // A developer install's switches and leftovers, and the old Inno Setup uninstaller.
+    let _ = std::fs::remove_file(weener.join("dev"));
+    let _ = std::fs::remove_dir_all(weener.join("ui"));
+    let _ = std::fs::remove_file(weener.join("epicd.old.exe"));
+    let _ = std::fs::remove_file(weener.join("unins000.exe"));
+    let _ = std::fs::remove_file(weener.join("unins000.dat"));
+    sys::delete_key(OLD_INNO_KEY);
+    let _ = std::fs::remove_dir_all(weener_tmp(&weener));
+    step(js, "installing weener", 60.0, "");
+
+    // 4. A newer signed release, for weener-setup.exe (epicd checks the signature and every file).
+    let mut version = VERSION.to_string();
+    if mode == Mode::Latest {
+        step(js, "getting the newest weener", 66.0, "signed release, sha-256 checked");
+        let out = run_hidden(&weener.join("epicd.exe"), &["install-latest", &steam.to_string_lossy()]);
+        if let Some(v) = out.strip_prefix("installed ") {
+            version = v.trim().to_string();
+        }
+    }
+
+    // 5. Starter games (Fortnite, UEFN, Rocket League, Fall Guys) with their shared ids.
+    step(js, "adding your games", 80.0, "fortnite, rocket league, fall guys");
+    let _ = run_hidden(&weener.join("epicd.exe"), &["seed-shortcuts", &steam.to_string_lossy()]);
+
+    // 6. Windows' Installed apps entry, with this program as the uninstaller.
+    step(js, "finishing up", 90.0, "");
+    let uninstaller = weener.join("weener-uninstall.exe");
+    if let Ok(me) = std::env::current_exe() {
+        let _ = std::fs::copy(me, &uninstaller);
+    }
+    let dll_hash = sha256_hex(LOADER);
+    let record = serde_json::json!({ "version": version, "installedAt": iso_now(), "installer": "weener-setup", "dllSha256": dll_hash });
+    let _ = std::fs::write(weener.join("install.json"), serde_json::to_vec_pretty(&record).unwrap());
+    let size_kb = (EPICD.len() + LOADER.len() + std::fs::metadata(&legendary).map(|m| m.len() as usize).unwrap_or(0)) / 1024;
+    sys::write_uninstall_entry(UNINSTALL_KEY, &version, &weener, &uninstaller, size_kb as u32);
+
+    // 7. Steam again.
+    step(js, "starting steam", 100.0, "");
+    let _ = Command::new(steam.join("steam.exe")).spawn();
+    Ok(if version != VERSION { format!("weener {version} (the newest). steam is starting: a short guide opens to sign in to epic.") } else { "steam is starting. a short guide opens to sign in to epic.".into() })
+}
+
+fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Result<(), String> {
+    let steam = steam.ok_or("steam wasn't found, so there's nothing to remove from it.")?;
+    let weener = steam.join("weener");
+    step(js, "closing steam", 10.0, "it comes back at the end");
+    close_steam(steam)?;
+    step(js, "removing weener", 45.0, "");
+    let dll = steam.join("secur32.dll");
+    if dll.exists() && is_weeners_loader(&dll) {
+        std::fs::remove_file(&dll).map_err(|e| format!("couldn't remove secur32.dll: {e}"))?;
+    }
+    if weener.exists() {
+        if keep_data {
+            // Everything but data\ (settings, Epic sign-ins, art cache): a reinstall picks it up.
+            for e in std::fs::read_dir(&weener).into_iter().flatten().flatten() {
+                // data\ (settings, sign-ins) and legendary\ (so a reinstall doesn't download it again).
+                if e.file_name() == "data" || e.file_name() == "legendary" {
+                    continue;
+                }
+                let path = e.path();
+                let r = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+                r.map_err(|err| format!("couldn't remove {}: {err}", path.display()))?;
+            }
+        } else {
+            std::fs::remove_dir_all(&weener).map_err(|e| format!("couldn't remove the weener folder: {e}"))?;
+        }
+    }
+    step(js, "handing epic's links back", 80.0, "com.epicgames.launcher:// goes back to the epic games launcher");
+    sys::remove_link_handler_if_weeners();
+    sys::delete_key(UNINSTALL_KEY);
+    sys::delete_key(OLD_INNO_KEY);
+    step(js, "starting steam", 100.0, "");
+    let _ = Command::new(steam.join("steam.exe")).spawn();
+    Ok(())
+}
+
+/// Deletes WebView2's temporary folder, and this program when it's the uninstaller's copy in
+/// %TEMP%, a few seconds after it exits (a hidden cmd waits for that).
+fn clean_up_later(web_data: &Path) {
+    let mut cmd = format!("ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"", web_data.display());
+    if let Ok(me) = std::env::current_exe() {
+        let name = me.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if name.starts_with("weener-uninstall-") && me.starts_with(std::env::temp_dir()) {
+            cmd.push_str(&format!(" & del /f /q \"{}\"", me.display()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // raw_arg: cmd reads its /c line as written (quoted paths with spaces).
+        let _ = Command::new("cmd").arg("/c").raw_arg(&cmd).creation_flags(0x0800_0000).spawn();
+    }
+}
+
+/// `--demo`: plays the steps without touching anything (screenshots, trying the window).
+fn demo() -> bool {
+    std::env::args().any(|a| a == "--demo")
+}
+
+fn demo_run(js: &dyn Fn(String), steps: &[(&str, f64)], title: &str, note: &str) {
+    for (label, pct) in steps {
+        step(js, label, *pct, "demo: nothing is changed");
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    js(format!("weener.done({}, {})", serde_json::json!(title), serde_json::json!(note)));
+}
+
+fn weener_tmp(weener: &Path) -> PathBuf {
+    let t = weener.join("setup-tmp");
+    let _ = std::fs::create_dir_all(&t);
+    t
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+}
+
+fn is_weeners_loader(dll: &Path) -> bool {
+    std::fs::read(dll).map(|b| b.windows(21).any(|w| w == b"weener_loader_version")).unwrap_or(false)
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The current time as "2026-12-10T06:15:07Z" (install.json, as install.ps1 writes it).
+fn iso_now() -> String {
+    iso_of(unix_now() as i64)
+}
+
+fn iso_of(t: i64) -> String {
+    let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A download with progress callbacks (bytes so far, total).
+fn download(url: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(300))).user_agent(format!("weener-setup/{VERSION}")).build().new_agent();
+    let mut res = agent.get(url).call().map_err(|e| format!("download failed: {e}"))?;
+    let total = res.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let mut reader = res.body_mut().as_reader();
+    let mut out = Vec::with_capacity(total as usize);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut last = Instant::now() - Duration::from_secs(1);
+    loop {
+        let n = std::io::Read::read(&mut reader, &mut buf).map_err(|e| format!("download failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if last.elapsed() > Duration::from_millis(120) {
+            progress(out.len() as u64, total);
+            last = Instant::now();
+        }
+    }
+    progress(out.len() as u64, total.max(out.len() as u64));
+    Ok(out)
+}
+
+fn running(names: &[&str]) -> bool {
+    let out = run_hidden(Path::new("tasklist"), &["/FO", "CSV", "/NH"]).to_lowercase();
+    names.iter().any(|n| out.contains(&format!("\"{n}\"")))
+}
+
+/// Closes Steam its own way (`steam.exe -shutdown`) and waits for it and epicd to exit.
+fn close_steam(steam: &Path) -> Result<(), String> {
+    if !running(&["steam.exe", "steamwebhelper.exe", "epicd.exe"]) {
+        return Ok(());
+    }
+    if running(&["steam.exe"]) {
+        let _ = Command::new(steam.join("steam.exe")).arg("-shutdown").spawn();
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(90) {
+        std::thread::sleep(Duration::from_millis(500));
+        if !running(&["steam.exe", "steamwebhelper.exe"]) {
+            // epicd exits when Steam's pipe closes; give it a moment, then end it.
+            std::thread::sleep(Duration::from_millis(800));
+            if running(&["epicd.exe"]) {
+                let _ = run_hidden(Path::new("taskkill"), &["/IM", "epicd.exe", "/F"]);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            return Ok(());
+        }
+    }
+    Err("steam didn't close within 90 seconds. close it (steam menu → exit) and try again.".into())
+}
+
+/// Runs a program without a console window; its output (stdout).
+fn run_hidden(exe: &Path, args: &[&str]) -> String {
+    let mut c = Command::new(exe);
+    c.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c.output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
+}
+
+#[cfg(windows)]
+mod sys {
+    use std::path::{Path, PathBuf};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Registry::*;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn reg_string(root: HKEY, key: &str, value: &str) -> Option<String> {
+        let (k, v) = (wide(key), wide(value));
+        let mut len: u32 = 0;
+        unsafe {
+            if RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut len) != 0 || len == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+            if RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut len) != 0 {
+                return None;
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..end]))
+        }
+    }
+
+    pub fn steam_dir() -> Option<PathBuf> {
+        let p = reg_string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")?;
+        let p = PathBuf::from(p.replace('/', "\\"));
+        p.join("steam.exe").exists().then_some(p)
+    }
+
+    fn set_string(key: &str, name: &str, value: &str) {
+        let (k, n, v) = (wide(key), wide(name), wide(value));
+        unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32);
+        }
+    }
+
+    fn set_dword(key: &str, name: &str, value: u32) {
+        let (k, n) = (wide(key), wide(name));
+        unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_DWORD, &value as *const u32 as *const _, 4);
+        }
+    }
+
+    pub fn delete_key(key: &str) {
+        let k = wide(key);
+        unsafe {
+            RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr());
+            RegDeleteKeyW(HKEY_CURRENT_USER, k.as_ptr());
+        }
+    }
+
+    pub fn write_uninstall_entry(key: &str, version: &str, dir: &Path, uninstaller: &Path, size_kb: u32) {
+        set_string(key, "DisplayName", "weener");
+        set_string(key, "DisplayVersion", version);
+        set_string(key, "Publisher", "golfista");
+        set_string(key, "URLInfoAbout", "https://github.com/golfista/weener");
+        set_string(key, "HelpLink", "https://github.com/golfista/weener");
+        set_string(key, "DisplayIcon", &dir.join("weener.ico").to_string_lossy());
+        set_string(key, "InstallLocation", &dir.to_string_lossy());
+        set_string(key, "UninstallString", &format!("\"{}\" --uninstall", uninstaller.display()));
+        set_dword(key, "NoModify", 1);
+        set_dword(key, "NoRepair", 1);
+        set_dword(key, "EstimatedSize", size_kb);
+    }
+
+    /// `com.epicgames.launcher://` back to the Epic Games Launcher, if weener has it.
+    pub fn remove_link_handler_if_weeners() {
+        let cmd = reg_string(HKEY_CURRENT_USER, r"Software\Classes\com.epicgames.launcher\shell\open\command", "").unwrap_or_default();
+        if cmd.to_lowercase().contains("epicd.exe") {
+            delete_key(r"Software\Classes\com.epicgames.launcher");
+        }
+    }
+
+    pub fn open(url: &str) {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let (op, u) = (wide("open"), wide(url));
+        unsafe {
+            ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), u.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+        }
+    }
+
+    pub fn run_as_admin(exe: &Path, args: &[String]) -> bool {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let params = args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" ");
+        let (op, e, p) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
+        unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), e.as_ptr(), p.as_ptr(), std::ptr::null(), 1) as isize > 32 }
+    }
+
+    pub fn message(text: &str) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+        let (t, c) = (wide(text), wide("weener setup"));
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONWARNING);
+        }
+    }
+
+    /// Windows 11's rounded corners on the borderless window.
+    pub fn round_corners(window: &tao::window::Window) {
+        use tao::platform::windows::WindowExtWindows;
+        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+        let hwnd = window.hwnd() as HWND;
+        let pref: u32 = 2; // DWMWCP_ROUND
+        unsafe {
+            DwmSetWindowAttribute(hwnd, 33, &pref as *const u32 as *const _, 4);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dates() {
+        assert_eq!(super::iso_of(0), "1970-01-01T00:00:00Z");
+        assert_eq!(super::iso_of(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(super::iso_of(1_796_901_307), "2026-12-10T11:15:07Z");
+    }
+}

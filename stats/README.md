@@ -1,0 +1,14 @@
+# weener stats
+
+The public page showing how many people use weener right now and which Epic games they play through it
+(SteamDB-style): a Cloudflare Worker with one Durable Object holding the live counts.
+
+- `POST /beat` — an install's heartbeat (`epicd/src/stats.rs`): `{ id, v, game?, title? }`. `id` is a random install
+  id that changes every day. No addresses are stored; a few ids per address and hour are counted in memory only.
+- `GET /api/now` — live numbers, 30 days of history, per-game players now / 24-hour peak / all-time peak.
+- `GET /` — the page (`src/page.ts`), refreshed every 15 s.
+
+A game appears on the page once two different installs have reported it. Installs that miss two beats drop out.
+
+Deploy: `npm install`, then `npx wrangler deploy` (needs a Cloudflare account). Then set `STATS_URL` in
+`epicd/src/stats.rs` to `https://<your worker>/beat`; until then weener sends nothing.
