@@ -36,6 +36,10 @@ anything new.
 - ☐ **reuse game files between epic and steam**: own a game on both stores, or buy it on steam later (after realizing
   the epic version sucks), and weener hands the files you already downloaded to the steam version, so steam only
   fetches what's different instead of the whole game again. works the other way too.
+- ☐ **game linking**: own a game on steam and on epic? link them into one entry in your library, automatically or by
+  hand. play uses the steam copy, and when it can't (someone in your steam family is already playing it, or steam
+  won't let you for some other reason), it falls back to the epic copy. so two people can play the same game
+  together while owning it only once on each store.
 - ☐ **news for more games**: epic's own news posts on more game pages (only fortnite has them today; games that are
   also on steam already show steam's news).
 - ☐ **public stats page**: how many people use weener and what they play through it, like steamdb. the code is in
