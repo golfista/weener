@@ -42,8 +42,14 @@ anything new.
   together while owning it only once on each store.
 - ☐ **news for more games**: epic's own news posts on more game pages (only fortnite has them today; games that are
   also on steam already show steam's news).
-- ☐ **public stats page**: how many people use weener and what they play through it, like steamdb. the code is in
+- ☐ **weener stats, like steamdb**: a public site listing every game weener supports (today every epic games store
+  game, later riot, gog and roblox too), with how many people play each one through weener right now, daily peaks
+  and history, plus how many people use weener. anonymous: no accounts, names or addresses. the code is in
   [stats/](stats/); it isn't running yet, so nothing is sent.
+- ☐ **hide the freebies**: weener can tell which epic games you claimed for free from your epic order history. a
+  switch hides the ones you never installed or played with steam's own hide this game, and keeps them in an "epic
+  freebies" collection for when you want one. your library, minus the slop. free-to-play games like fortnite are
+  never counted as freebies.
 
 ## faster
 
