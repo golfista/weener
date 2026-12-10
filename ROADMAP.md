@@ -38,6 +38,20 @@ anything new.
 - ☐ **public stats page**: how many people use weener and what they play through it, like steamdb. the code is in
   [stats/](stats/); it isn't running yet, so nothing is sent.
 
+## faster
+
+- ☐ **performance**: a faster first start, a faster library sync, less memory used inside steam, and a lighter
+  background process. weener should cost you less than tim's launcher did, and that bar is on the floor.
+
+## accounts and steam community
+
+- ☐ **simpler sign-in**: sign in to epic through your steam account, so adding an account takes one click instead of a
+  password, a captcha and a code from your phone.
+- ☐ **linked accounts on your steam profile**: link your epic (and later riot, gog and roblox) accounts to steam and
+  show them on your steam community profile, so friends can find you everywhere.
+- ☐ **steam community support**: epic games on the steam community side too: the community hub, discussions and
+  guides of the game's steam version where it has one, and your epic games on your steam profile.
+
 ## other launchers
 
 the same treatment epic got, for more stores. their games in steam's library, installed and updated through steam
