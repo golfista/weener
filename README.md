@@ -371,7 +371,7 @@ weener is free and always will be. if it saved you from tim's launcher, you can 
 - **[github sponsors](https://github.com/sponsors/golfista)**: monthly or one-time, right here on github.
 - **[ko-fi](https://ko-fi.com/golfista)**: buy me a coffee.
 - **creator code `golfista` in fortnite**: enter it in the item shop (support a creator) and eligible purchases
-  sends me a cut, at no extra cost to you. tim's taking your money anyway, so someone else might as well get some.
+  send me a cut, at no extra cost to you. tim's taking your money anyway, so someone else might as well get some.
   weener's support-a-creator setting can enter it for you and keep it from expiring.
 
 starring the repo and telling your friends helps too.
