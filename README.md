@@ -29,6 +29,17 @@ and yes, **weener is vibecoded**. so are fortnite and the epic launcher, and you
 > document for other apps (see [epic accounts](#epic-accounts-and-sign-in)). use it at your own risk, and check the
 > [status table](#status) before relying on a feature.
 
+<h3 align="center">support weener</h3>
+
+<p align="center">weener is <b>free</b>, but you can always support me by giving me a small cut of your v-bucks by using code <b><code>golfista</code></b> in the item shop #ad, or using the links below:</p>
+
+<p align="center">
+  <a href="https://github.com/sponsors/golfista"><img src="https://img.shields.io/badge/github%20sponsors-golfista-ea4aaa?logo=githubsponsors&logoColor=white" alt="github sponsors"></a>
+  <a href="https://ko-fi.com/golfista"><img src="https://img.shields.io/badge/ko--fi-golfista-ff5e5b?logo=kofi&logoColor=white" alt="ko-fi"></a>
+</p>
+
+<p align="center"><sub>more in <a href="#support-me">support me</a></sub></p>
+
 ---
 
 ## videos
