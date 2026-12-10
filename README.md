@@ -94,7 +94,7 @@ downloads page can just work, tim:
 - [security](#security) · [epic accounts and sign-in](#epic-accounts-and-sign-in) · [privacy](#privacy)
 - [status](#status) · [limits and known issues](#limits-and-known-issues)
 - [how it works](#how-it-works) · [building from source](#building-from-source)
-- [licence](#licence)
+- [support me](#support-me) · [licence](#licence)
 
 ---
 
@@ -363,6 +363,18 @@ steam (`tools\cdp.ps1`), limited to your windows user; don't use dev installs da
 
 releases are built by `.github/workflows/release.yml` from a `vX.Y.Z` tag: the setup, a zip, and a signed update
 manifest.
+
+## support me
+
+weener is free and always will be. if it saved you from tim's launcher, you can say thanks here:
+
+- **[github sponsors](https://github.com/sponsors/golfista)**: monthly or one-time, right here on github.
+- **[ko-fi](https://ko-fi.com/golfista)**: buy me a coffee.
+- **creator code `golfista` in fortnite**: enter it in the item shop (support a creator) and eligible purchases
+  sends me a cut, at no extra cost to you. tim's taking your money anyway, so someone else might as well get some.
+  weener's support-a-creator setting can enter it for you and keep it from expiring.
+
+starring the repo and telling your friends helps too.
 
 ## licence
 
