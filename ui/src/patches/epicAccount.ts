@@ -14,6 +14,9 @@
 //   View My Profile          → the account's Epic profile page (store.epicgames.com/u/<id>)
 
 import { h, useEffect, useState } from '../h';
+import { VERSION_LABEL } from '../version';
+/** The menus' entry for weener's settings page: "weener <version>" (user, 2026-12-10, instead of "weener Settings"). */
+const MENU_LABEL = `weener ${VERSION_LABEL}`;
 import type { JsxPatch } from '../steam/jsxhook';
 import { call, on } from '../ipc';
 import { mainWindow, navigate, openInSteamBrowser } from '../steam/router';
@@ -582,7 +585,7 @@ function makeEpicPill(create: any, type: any, steamProps: any) {
           { name: 'Redeem', onClick: () => openEpicPage(EPIC_REDEEM_URL) },
           { name: 'Separator1' },
           { name: steamFriendsLabel(epicOnlineCount()), onClick: () => openEpicFriends(active) },
-          { name: 'weener Settings', onClick: () => openWeenerSettings() },
+          { name: MENU_LABEL, onClick: () => openWeenerSettings() },
           { name: 'Separator2' },
           { name: 'Change Account...', onClick: () => void openEpicAccountChooser({}).then((ok) => ok || openModal(changeAccountDialog())) },
           { name: 'Sign Out of Account...', onClick: () => openModal(signOutDialog(active)) },
@@ -595,7 +598,7 @@ function makeEpicPill(create: any, type: any, steamProps: any) {
           { name: 'Epic Games Store', onClick: () => openInSteamBrowser('https://store.epicgames.com/') },
           { name: 'Redeem', onClick: () => openEpicPage(EPIC_REDEEM_URL) },
           { name: 'Separator2' },
-          { name: 'weener Settings', onClick: () => openWeenerSettings() },
+          { name: MENU_LABEL, onClick: () => openWeenerSettings() },
         ];
     // Steam's own persona-state classes on the pill: in-game green, online blue, offline grey.
     const presence = epicPresenceClasses(active);

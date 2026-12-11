@@ -10,6 +10,9 @@
 //     Steam's own friends list, as the Epic account menu has it.
 
 import type { JsxPatch } from '../steam/jsxhook';
+import { VERSION_LABEL } from '../version';
+/** The menus' entry for weener's settings page: "weener <version>" (user, 2026-12-10, instead of "weener Settings"). */
+const MENU_LABEL = `weener ${VERSION_LABEL}`;
 import { openInSteamBrowser } from '../steam/router';
 import { openEpicFriends, epicOnlineCount } from '../epic/friendsWindow';
 import { epicAccounts } from './epicAccount';
@@ -66,7 +69,7 @@ export const steamMenusPatch: JsxPatch = {
     if (settingsAt >= 0) {
       if (items.some((i) => i && i.__weenerSettings)) return;
       const next = [...items];
-      next.splice(settingsAt + 1, 0, { name: 'weener Settings', children: 'weener Settings', onClick: () => openWeenerSettings(), visible: items[settingsAt].visible, __weenerSettings: true });
+      next.splice(settingsAt + 1, 0, { name: MENU_LABEL, children: MENU_LABEL, onClick: () => openWeenerSettings(), visible: items[settingsAt].visible, __weenerSettings: true });
       return create(type, { ...props, menuItems: next, __weenerMenus: true }, key);
     }
 
