@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::state::State;
 
 /// The stats service's heartbeat address (its `/beat`). Empty: nothing is sent.
-const STATS_URL: &str = "";
+const STATS_URL: &str = "https://weener-stats.bo-account.workers.dev/beat";
 const EVERY: Duration = Duration::from_secs(5 * 60);
 
 fn enabled(state: &State) -> bool {

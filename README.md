@@ -265,7 +265,8 @@ that changes every day, weener's version, and the epic game running through ween
 friends or anything else. the stats service is run by the author and its code isn't public, so here is exactly what it
 keeps: each install's random id and game for about 20 minutes (to count who's online), which ids played a game on
 which day for 30 days (a game is only listed once two installs have played it), and the counts: players per game
-every 5 minutes for two days, each day's peak forever, and all-time peaks. no addresses, accounts or names.
+every 5 minutes for two days, each day's peak forever, and all-time peaks. no addresses, accounts or names. the stats are public at
+[weener-stats.bo-account.workers.dev](https://weener-stats.bo-account.workers.dev).
 
 apart from that, weener connects to:
 - **epic's services**, with your own login: library, downloads (through legendary), cloud saves, play time,
