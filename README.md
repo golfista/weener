@@ -24,7 +24,7 @@ the only page weener adds is **steam settings → weener**, where your epic acco
 and yes, **weener is vibecoded**. so are fortnite and the epic launcher, and you can tell not much effort went into them either. the difference is weener didn't need much effort, **because steam actually works**.
 
 > [!WARNING]
-> **alpha (alpha0.10.00), windows only.** weener is an unofficial project, not made or endorsed by valve or epic
+> **alpha (alpha0.10.01), windows only.** weener is an unofficial project, not made or endorsed by valve or epic
 > games (tim would never). it changes how the steam client runs and talks to epic's services in ways epic doesn't
 > document for other apps (see [epic accounts](#epic-accounts-and-sign-in)). use it at your own risk, and check the
 > [status table](#status) before relying on a feature.
@@ -103,7 +103,7 @@ downloads page can just work, tim:
 - [videos](#videos) · [screenshots](#screenshots) · [what it does](#what-it-does)
 - [install](#install) · [uninstall](#uninstall) · [first start](#first-start)
 - [security](#security) · [epic accounts and sign-in](#epic-accounts-and-sign-in) · [privacy](#privacy)
-- [status](#status) · [roadmap](ROADMAP.md) · [limits and known issues](#limits-and-known-issues)
+- [status](#status) · [roadmap](ROADMAP.md) · [changelog](CHANGELOG.md) · [limits and known issues](#limits-and-known-issues)
 - [how it works](#how-it-works) · [building from source](#building-from-source)
 - [support me](#support-me) · [licence](#licence)
 

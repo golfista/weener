@@ -1,7 +1,7 @@
 {
   "name": "weener-ui",
   "private": true,
-  "version": "0.10.0-alpha",
+  "version": "0.10.1-alpha",
   "license": "GPL-3.0-only",
   "description": "weener's UI bundle, injected into Steam's SharedJSContext",
   "scripts": {

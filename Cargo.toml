@@ -3,8 +3,8 @@ members = ["loader", "loader/linux", "loader/coexist-test", "epicd", "setup"]
 resolver = "3"
 
 [workspace.package]
-# weener alpha0.10.00 (the label shown to people; the same version in semver form).
-version = "0.10.0-alpha"
+# weener alpha0.10.01 (the label shown to people; the same version in semver form).
+version = "0.10.1-alpha"
 edition = "2024"
 license = "GPL-3.0-only"
 
