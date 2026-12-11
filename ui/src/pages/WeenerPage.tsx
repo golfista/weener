@@ -20,6 +20,7 @@ import { EpicAvatar } from '../epic/avatars';
 import { setAskAccountOnLaunch } from '../epic/installs';
 import { DEFAULT_CREATOR_CODE, KOFI_URL, SUPPORT_URL, openGuide } from './Onboarding';
 import { openInSteamBrowser } from '../steam/router';
+import { loadWeenerUpdate, restartSteam } from '../steam/restart';
 import { SETTINGS_BUTTON_FALLBACK, loadSettingsParts, onSettingsButtonClass, settingsButtonClass, settingsParts, settingsPartsComplete } from '../steam/settingsParts';
 
 interface Account {
@@ -257,6 +258,11 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
     <div style={S.page} ref={(el: any) => el && el !== rootEl && setRootEl(el)}>
       {/* One column group: the controller goes down row by row (Big Picture). */}
       <Group>
+      {/* weener's update comes first (user, 2026-12-10: "update should be the very first option at the
+          top in weener settings"): Check for updates, or Restart Steam once one is ready. */}
+      <div style={{ marginBottom: 14 }}>
+        <Updates />
+      </div>
       <div style={{ ...S.muted, fontSize: 14 }}>Your Epic Games accounts, inside Steam. Games from every signed-in account are in your library; installs and play use the active account.</div>
 
       {!legendaryOk && (
@@ -557,6 +563,51 @@ const CREDIT_URL = 'https://golfista.zip';
  * About weener: the author attribution and the GPL's Appropriate Legal Notices (NOTICE, LICENSE).
  * The attribution line must stay visible here in every version (licence term, user 2026-12-09).
  */
+/**
+ * Check for updates (user, 2026-12-10): weener checks at Steam start, every 6 hours and whenever Steam
+ * checks for its own updates; this checks now. A downloaded update is put in place when Steam starts,
+ * so the row offers Restart Steam then (the header's Restart Steam button is orange meanwhile).
+ */
+function Updates() {
+  const [s, setS] = useState<any>(null);
+  const [asked, setAsked] = useState(false);
+  const load = () => call('update.status').then((v: any) => (setS(v), v)).catch(() => null);
+  useEffect(() => void load(), []);
+  // while a check runs, follow it
+  useEffect(() => {
+    if (!s || !s.checking) return;
+    const t = setTimeout(() => void load().then(() => loadWeenerUpdate()), 2000);
+    return () => clearTimeout(t);
+  }, [s]);
+  const check = async () => {
+    setAsked(true);
+    await call('update.check').catch(() => {});
+    setTimeout(() => void load(), 500);
+  };
+  const when = (at: number) => new Date(at * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  if (!s) return null;
+  if (s.dev || !s.enabled) return <Field label="Updates" description="This is a developer install: weener doesn't update itself." />;
+  if (s.staged)
+    return (
+      <ButtonRow label={`weener ${s.staged.label} is ready`} description="Restart Steam to update. Nothing restarts until you do." onClick={() => void restartSteam()}>
+        Restart Steam
+      </ButtonRow>
+    );
+  const last = s.lastCheck;
+  const line = s.checking
+    ? 'Checking for updates…'
+    : last && last.error
+      ? `Couldn't check (${last.error}). weener tries again on its own.`
+      : last
+        ? `weener is up to date (checked ${when(last.at)}).`
+        : 'weener checks when Steam starts, every 6 hours, and when Steam checks for its own updates.';
+  return (
+    <ButtonRow label="Updates" description={asked || last ? line : 'weener checks when Steam starts, every 6 hours, and when Steam checks for its own updates. Updates are put in place when Steam starts.'} disabled={!!s.checking} onClick={() => void check()}>
+      Check for updates
+    </ButtonRow>
+  );
+}
+
 function About() {
   return (
     <div style={{ ...S.section, marginBottom: 48 }}>

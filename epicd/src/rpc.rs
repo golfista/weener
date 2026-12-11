@@ -660,7 +660,8 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let removed = map[app].is_object();
             if removed {
                 let art = map[app]["artApplied"].take();
-                map[app] = json!({ "removed": true, "artApplied": art });
+                let by = map[app]["artAppliedBy"].take();
+                map[app] = json!({ "removed": true, "artApplied": art, "artAppliedBy": by });
             }
             std::fs::write(&file, map.to_string()).map_err(|e| e.to_string())?;
             Ok(json!(removed))
@@ -685,6 +686,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let app = p["appName"].as_str().ok_or("appName missing")?;
             let app_id = p["appId"].as_u64().ok_or("appId missing")?;
             let grid = grid_dir(state, &p)?;
+            let acct = p["steamAccount"].as_str().unwrap_or_default();
             let lib = read_library(state);
             let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).cloned().ok_or("unknown game")?;
             let art = art::resolve(&game, &state.data_dir.join("art"), sgdb_key(state).as_deref())?;
@@ -692,15 +694,16 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let mut map: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
             // Older weener versions applied art once and only noted `art: true`. Those files
             // are weener's: adopt them (as the current source) so they're kept up to date.
-            if map[app]["art"] == json!(true) && !map[app]["artApplied"].is_object() {
+            if map[app]["art"] == json!(true) && !map[app]["artApplied"].is_object() && !map[app]["artAppliedBy"][acct].is_object() {
                 let _guard = state.library_lock.lock().unwrap();
                 let kinds: serde_json::Map<String, Value> = art["assets"].as_object().into_iter().flatten().filter(|(k, _)| k.as_str() != "icon").map(|(k, a)| (k.clone(), a["fp"].clone())).collect();
                 let mut applied = Value::Null;
                 art::record_applied(&grid, app_id, &Value::Object(kinds), &mut applied, false);
-                map[app]["artApplied"] = applied;
+                map[app]["artAppliedBy"][acct] = applied;
                 let _ = std::fs::write(&file, map.to_string());
             }
-            Ok(art::pending(&art, &map[app]["artApplied"], &grid, app_id))
+            // Per Steam account: each has its own grid folder (art::applied_for).
+            Ok(art::pending(&art, &art::applied_for(&map[app], acct, &grid, app_id), &grid, app_id))
         }
         // Per-game settings Steam's Properties pages edit for Epic games
         // (data\gamesettings.json: { AppName: { launchOptions, cloudSync, autoUpdate, … } }).
@@ -784,9 +787,12 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             if !map[app].is_object() {
                 map[app] = json!({ "appId": app_id });
             }
-            let mut applied = map[app]["artApplied"].take();
+            // Kept per Steam account (art::applied_for); the old shared `artApplied` is left as
+            // it is for accounts that haven't had art applied since.
+            let acct = p["steamAccount"].as_str().unwrap_or_default();
+            let mut applied = art::applied_for(&map[app], acct, &grid, app_id);
             art::record_applied(&grid, app_id, &p["kinds"], &mut applied, true);
-            map[app]["artApplied"] = applied.clone();
+            map[app]["artAppliedBy"][acct] = applied.clone();
             std::fs::write(&file, map.to_string()).map_err(|e| e.to_string())?;
             Ok(applied)
         }
@@ -917,6 +923,28 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // The current Steam account's Epic shortcuts still waiting for their shared id (§10): ids as
         // Steam has them now (it writes shortcuts.vdf after every change). An action that would keep
         // such an id (a desktop shortcut, a controller layout) asks to restart Steam first.
+        // weener's own update (user, 2026-12-10): what's waiting for the next Steam start, and a
+        // check when Steam checks for its own updates
+        "update.status" => {
+            let steam = state.weener_dir.parent().ok_or("no Steam folder")?.to_path_buf();
+            let paths = crate::update::Paths { steam, weener: state.weener_dir.clone() };
+            let staged = crate::update::staged_version(&paths);
+            let (checking, last) = crate::update::check_state();
+            Ok(json!({
+                "current": crate::VERSION,
+                "label": crate::version_label(),
+                "staged": staged.as_ref().map(|v| json!({ "version": v, "label": crate::label_of(v) })),
+                "checking": checking,
+                "lastCheck": last.map(|(at, err)| json!({ "at": at, "error": err })),
+                "dev": state.weener_dir.join("dev").exists(),
+                "enabled": crate::update::ENABLED,
+            }))
+        }
+        "update.check" => {
+            let steam = state.weener_dir.parent().ok_or("no Steam folder")?.to_path_buf();
+            let paths = crate::update::Paths { steam, weener: state.weener_dir.clone() };
+            Ok(json!({ "started": crate::update::check_now(paths, crate::VERSION, state.weener_dir.join("dev").exists()) }))
+        }
         "presetIds.pending" => {
             let acct = p["accountId"].as_u64().ok_or("accountId missing")?;
             let steam = state.weener_dir.parent().ok_or("no Steam folder")?.to_path_buf();

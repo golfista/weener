@@ -248,6 +248,57 @@ pub fn mark_healthy(paths: &Paths, current: &str) {
     }
 }
 
+/// True once per Steam session (user, 2026-12-10: "make it so it updates with steam", "not restart
+/// steam automatically"): a downloaded update is put in place only at the first epicd start after
+/// Steam starts (Steam's web helper pid is new), never when epicd restarts during a session.
+pub fn new_steam_session(paths: &Paths, webhelper_pid: u32) -> bool {
+    let file = paths.dir().join("session.json");
+    let last = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["webhelper"].as_u64());
+    let _ = std::fs::create_dir_all(paths.dir());
+    let _ = std::fs::write(&file, serde_json::json!({ "webhelper": webhelper_pid }).to_string());
+    last != Some(webhelper_pid as u64)
+}
+
+/// The version downloaded and waiting for the next Steam start, if any.
+pub fn staged_version(paths: &Paths) -> Option<String> {
+    let m: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.dir().join("staged.json")).ok()?).ok()?;
+    m["version"].as_str().map(str::to_string)
+}
+
+static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last check: when (Unix seconds) and its error, if any (weener's settings show it).
+static LAST_CHECK: std::sync::Mutex<Option<(u64, Option<String>)>> = std::sync::Mutex::new(None);
+
+fn note_check(r: &Result<(), String>) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    *LAST_CHECK.lock().unwrap() = Some((now, r.as_ref().err().cloned()));
+}
+
+/// Whether a check is running, and the last one's time and error (for weener's settings).
+pub fn check_state() -> (bool, Option<(u64, Option<String>)>) {
+    (CHECKING.load(std::sync::atomic::Ordering::SeqCst), LAST_CHECK.lock().unwrap().clone())
+}
+
+/// Checks now, in the background (when Steam checks for its own updates). True when it started.
+pub fn check_now(paths: Paths, current: &'static str, dev: bool) -> bool {
+    if !ENABLED || dev || !cfg!(windows) || CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    let Some(key) = PUBLIC_KEY else {
+        CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    };
+    std::thread::spawn(move || {
+        let r = check_once(&paths, current, &key, &getter(current));
+        if let Err(e) = &r {
+            log(&format!("update check (on request): {e}"));
+        }
+        note_check(&r);
+        CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    true
+}
+
 /// Background check: latest release → signed manifest → staged files. Quiet; logs only.
 pub fn start_checker(paths: Paths, current: &'static str, dev: bool) {
     // Windows release files only, for now (the Linux loader is libweener.so).
@@ -258,8 +309,13 @@ pub fn start_checker(paths: Paths, current: &'static str, dev: bool) {
     std::thread::spawn(move || {
         let get = getter(current);
         loop {
-            if let Err(e) = check_once(&paths, current, &key, &get) {
-                log(&format!("update check: {e}"));
+            if !CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let r = check_once(&paths, current, &key, &get);
+                if let Err(e) = &r {
+                    log(&format!("update check: {e}"));
+                }
+                note_check(&r);
+                CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             std::thread::sleep(CHECK_EVERY);
         }

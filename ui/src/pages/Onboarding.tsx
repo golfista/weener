@@ -173,25 +173,10 @@ function Welcome() {
         <Shot src={imgs ? imgs.fortnite : undefined} caption="Fortnite in Steam, with its news, your play time and friends who play" />
         <Shot src={imgs ? imgs.game : undefined} caption="Every Epic game installs and plays through Steam" />
       </div>
-      <StatsTick />
     </div>
   );
 }
 
-/** Usage stats (on by default, user 2026-12-09; Epic proof of sign-in, user 2026-12-10): said here, with its switch. */
-function StatsTick() {
-  const [on, setOn] = useState(true);
-  useEffect(() => {
-    call('settings.get').then((v: any) => setOn(!(v && v.shareStats === false))).catch(() => {});
-  }, []);
-  const set = (v: boolean) => (setOn(v), void call('settings.set', { key: 'shareStats', value: v }).catch(() => {}));
-  return (
-    <div style={{ marginTop: 14, fontSize: 13 }}>
-      <Tick checked={on} label="Share usage stats for weener's public stats page" onChange={set} />
-      <div style={{ fontSize: 12, color: '#8b929a', margin: '2px 0 0 30px' }}>How many people use weener and which Epic games they play through it (stats.cantv.us): a random id that changes daily, weener's version, the game running, and Epic's proof that you're signed in, so only real players count. The stats service sees your Epic account id and name when it checks the proof and keeps only a scrambled fingerprint. Turning it off sends one last message saying so (no id, no account). Change it any time in Steam Settings → weener.</div>
-    </div>
-  );
-}
 
 /**
  * Where weener found the Epic Games Launcher (both layouts, egl.rs): its path with "Found!" or

@@ -169,6 +169,38 @@ export async function loadPendingIds() {
     if (changed) pendingListeners.forEach((cb) => cb());
   } catch {}
 }
+// ---- weener's own update waiting for the next Steam start ----------------------------------------
+// (user, 2026-12-10: "not restart steam automatically but show the restart button to update it",
+// "make it so it updates with steam"): epicd downloads and checks a new version in the background and
+// puts it in place only when Steam starts; meanwhile the Restart Steam button turns orange. weener
+// also checks whenever Steam checks for its own updates (SteamClient.Updates.CheckForUpdates).
+let weenerUpdate: string | null = null;
+export async function loadWeenerUpdate() {
+  try {
+    const r: any = await call('update.status');
+    const next = (r && r.staged && r.staged.label) || null;
+    if (next !== weenerUpdate) {
+      weenerUpdate = next;
+      pendingListeners.forEach((cb) => cb());
+    }
+  } catch {}
+}
+setTimeout(loadWeenerUpdate, 5000);
+setInterval(loadWeenerUpdate, 10 * 60 * 1000);
+try {
+  const U = (window as any).SteamClient && (window as any).SteamClient.Updates;
+  if (U && typeof U.CheckForUpdates === 'function' && !U.__weenerChecks) {
+    const steamCheck = U.CheckForUpdates.bind(U);
+    U.CheckForUpdates = (...a: any[]) => {
+      try {
+        void call('update.check').then(() => setTimeout(loadWeenerUpdate, 60_000)).catch(() => {});
+      } catch {}
+      return steamCheck(...a);
+    };
+    U.__weenerChecks = true;
+  }
+} catch {}
+
 /** True when this Epic game's shortcut doesn't have its shared id yet (until Steam restarts). */
 export function waitsForSharedId(appId: number): boolean {
   return pending.has(Number(appId) >>> 0);
@@ -227,16 +259,19 @@ function RestartButton(p: { type: any; create: any; btnCls: string; iconCls: str
   const [, bump] = useState(0);
   useEffect(() => onPendingChanged(() => bump((n: number) => n + 1)), []);
   // weener's setting "Hide the Restart Steam button when no restart is needed" (user, 2026-12-09).
-  if (hideWhenNotNeeded && pending.size === 0) return null;
+  if (hideWhenNotNeeded && pending.size === 0 && !weenerUpdate) return null;
   const waiting = [...pending].map((id) => epicGame(id)).filter(Boolean).map((g: any) => g.title || g.appName);
   const label = loc('RestartSteam', 'Restart Steam');
-  // While games wait (user, 2026-12-09: "just say restart to finish syncing your game libraries").
-  const tip = waiting.length ? 'Restart to finish syncing your game libraries' : label;
+  // While games wait (user, 2026-12-09: "just say restart to finish syncing your game libraries"),
+  // or a weener update waits (user, 2026-12-10).
+  const tips = [weenerUpdate ? `Restart Steam to update weener to ${weenerUpdate}` : '', waiting.length ? 'Restart to finish syncing your game libraries' : ''].filter(Boolean);
+  const tip = tips.length ? tips.join('. ') : label;
+  const orange = waiting.length > 0 || !!weenerUpdate;
   return p.create(p.type, {
     __weenerRestart: true,
     toolTipContent: tip,
     direction: 'bottom',
-    children: p.create('div', { className: p.btnCls, style: waiting.length ? PENDING_STYLE : undefined, onClick: () => void restartSteam(), children: restartIcon(p.create, p.iconCls) }),
+    children: p.create('div', { className: p.btnCls, style: orange ? PENDING_STYLE : undefined, onClick: () => void restartSteam(), children: restartIcon(p.create, p.iconCls) }),
   });
 }
 

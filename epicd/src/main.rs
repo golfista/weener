@@ -63,7 +63,12 @@ use cdp::Cdp;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The version as weener shows it: "alpha0.10.00" for 0.10.0-alpha (user, 2026-12-09).
 pub fn version_label() -> String {
-    let (num, pre) = VERSION.split_once('-').unwrap_or((VERSION, ""));
+    label_of(VERSION)
+}
+
+/// "0.10.1-alpha" → "alpha0.10.01" (the label people see).
+pub fn label_of(version: &str) -> String {
+    let (num, pre) = version.split_once('-').unwrap_or((version, ""));
     let mut p = num.split('.');
     let (a, b, c) = (p.next().unwrap_or("0"), p.next().unwrap_or("0"), p.next().unwrap_or("0"));
     format!("{pre}{a}.{b}.{:0>2}", c)
@@ -308,7 +313,10 @@ fn main() {
         if update::guard_start(&update_paths(), VERSION) {
             std::process::exit(0);
         }
-        match update::apply_staged(&update_paths(), VERSION) {
+        // only when Steam starts: an epicd restart during a session never swaps versions; the
+        // Restart Steam button turns orange while an update waits (ui/src/steam/restart.ts)
+        let fresh = update::new_steam_session(&update_paths(), args.webhelper_pid);
+        match if fresh { update::apply_staged(&update_paths(), VERSION) } else { Ok(update::Outcome::Nothing) } {
             Ok(update::Outcome::Applied { version, restart }) => {
                 log(&format!("applied weener {version}{}", if restart { "; restarting epicd" } else { " (new loader from the next Steam start)" }));
                 if restart {

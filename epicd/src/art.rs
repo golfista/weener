@@ -361,6 +361,25 @@ pub fn pending(art: &Value, applied: &Value, grid: &Path, app_id: u64) -> Value 
     json!({ "source": art["source"], "assets": out })
 }
 
+/// What weener applied for one Steam account: a shortcuts.json entry's `artAppliedBy[account]`.
+/// Each Steam account has its own grid folder, but until 2026-12-10 one record (`artApplied`)
+/// was shared by every Steam account on the PC: art applied while one account was signed in
+/// counted as applied for all of them, and on another account the missing file read as "the
+/// user cleared it", so that account never got it (Fortnite, Rocket League and Fall Guys on the
+/// second test PC). An old shared record is trusted only for kinds whose file is in this
+/// account's grid (and the list icon, which is weener's own file).
+pub fn applied_for(entry: &Value, account: &str, grid: &Path, app_id: u64) -> Value {
+    let own = &entry["artAppliedBy"][account];
+    if own.is_object() {
+        return own.clone();
+    }
+    let mut shared = entry["artApplied"].clone();
+    if let Some(m) = shared.as_object_mut() {
+        m.retain(|kind, _| kind == "icon" || grid_file(grid, app_id, kind).is_some());
+    }
+    shared
+}
+
 /// After Steam saved the art: remembers, per kind, the source fingerprint and the file's own.
 pub fn record_applied(grid: &Path, app_id: u64, kinds: &Value, applied: &mut Value, wait: bool) {
     if !applied.is_object() {
@@ -434,5 +453,27 @@ mod tests {
         // The user cleared it: also left alone.
         std::fs::remove_file(g.join("7p.jpg")).unwrap();
         assert!(kinds(&pending(&art("b"), &applied, &g, 7)).is_empty());
+    }
+
+    #[test]
+    fn art_applied_on_another_steam_account_is_applied_here_too() {
+        let (a, b) = (grid(), grid().join("b"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("7p.jpg"), b"weener's art").unwrap();
+        // Account A got it; an old weener kept that as the one shared record.
+        let mut rec = Value::Null;
+        record_applied(&a, 7, &json!({ "capsule": "a", "icon": "i" }), &mut rec, true);
+        let entry = json!({ "artApplied": rec });
+        // Account B has no file: the shared record doesn't count there, so B gets the art.
+        assert_eq!(kinds(&pending(&art("a"), &applied_for(&entry, "2", &b, 7), &b, 7)), ["capsule"]);
+        // Account A keeps it as weener's (unchanged source: nothing to do).
+        assert!(kinds(&pending(&art("a"), &applied_for(&entry, "1", &a, 7), &a, 7)).is_empty());
+        // A per-account record wins over the shared one: cleared on B by the user stays cleared.
+        let mut own = Value::Null;
+        std::fs::write(b.join("7p.jpg"), b"weener's art").unwrap();
+        record_applied(&b, 7, &json!({ "capsule": "a" }), &mut own, true);
+        std::fs::remove_file(b.join("7p.jpg")).unwrap();
+        let entry = json!({ "artApplied": rec, "artAppliedBy": { "2": own } });
+        assert!(kinds(&pending(&art("b"), &applied_for(&entry, "2", &b, 7), &b, 7)).is_empty());
     }
 }
