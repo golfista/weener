@@ -11,6 +11,7 @@ import { h, useEffect, useState } from '../h';
 import { call } from '../ipc';
 import { findSteamParts } from '../pages/Onboarding';
 import { mainWindow } from '../steam/router';
+import { openSteamSettingsPage } from '../patches/settingsPage';
 import { epicGame } from './state';
 import { trackEpicMove } from './appCalls';
 
@@ -116,16 +117,28 @@ function MoveContent(props: Props) {
   });
 }
 
-/** Shows Steam's Move Content dialog for these Epic games' moves (already started or queued). */
+/**
+ * Shows Steam's Move Content dialog for these Epic games' moves (already started or queued), in
+ * Steam's Settings window on Storage, where Steam's own moves show it, so the main Steam window stays
+ * free to use while games move (user, 2026-12-11: "show here when moving so steam client does not
+ * stay locked"). Falls back to the main window if Settings doesn't open.
+ */
 export function showMoveContent(appIds: number[]): boolean {
   const parts = findSteamParts();
-  const w = mainWindow();
-  if (!parts || !w || !appIds.length) return false;
+  if (!parts || !appIds.length) return false;
   appIds.forEach((id) => trackEpicMove(id));
-  try {
-    void Promise.resolve(parts.show(<MoveContent apps={appIds} />, w, { strTitle: steamText('ContentManagement_MoveApps_Title', 'Move Content'), bNeverPopOut: true })).catch(() => {});
-    return true;
-  } catch {
-    return false;
-  }
+  const show = (w: Window) => {
+    try {
+      void Promise.resolve(parts.show(<MoveContent apps={appIds} />, w, { strTitle: steamText('ContentManagement_MoveApps_Title', 'Move Content'), bNeverPopOut: true })).catch(() => {});
+    } catch {}
+  };
+  void openSteamSettingsPage('/storage').then((w) => {
+    const target = w || mainWindow();
+    if (!target) return;
+    try {
+      target.focus();
+    } catch {}
+    show(target);
+  });
+  return true;
 }

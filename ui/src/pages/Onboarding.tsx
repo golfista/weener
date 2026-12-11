@@ -544,7 +544,11 @@ function Finished() {
         add(e.moves ? `${e.moves} game(s) moving to Steam's folders.` : 'Your Epic Games Launcher games are in Steam.');
         // Steam's own Move Content dialog with its progress bar (user, 2026-12-10)
         const ids: number[] = (e && Array.isArray(e.movedAppIds) ? e.movedAppIds : []).map(Number).filter(Boolean);
-        if (ids.length) showMoveContent(ids);
+        if (ids.length) {
+          showMoveContent(ids);
+          // the guide has nothing left to do: out of the way of Settings → Storage
+          setTimeout(() => closeGuide(true), 600);
+        }
       }),
     ];
     void finishUp(add);

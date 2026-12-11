@@ -102,6 +102,34 @@ export const settingsPagePatch: JsxPatch = {
   },
 };
 
+/**
+ * Opens Steam's Settings window on one of its pages by the route's ending (e.g. '/storage'), and
+ * resolves with that window once it shows (null if it didn't within 8 s).
+ */
+export function openSteamSettingsPage(ending: string): Promise<Window | null> {
+  try {
+    (window as any).SteamClient.URL.ExecuteSteamURL('steam://settings');
+  } catch {}
+  const start = Date.now();
+  return new Promise((resolve) => {
+    const go = () => {
+      const pm = (window as any).g_PopupManager;
+      const w: Window | undefined = pm && [...pm.m_mapPopups.values()].map((p: any) => p && p.m_popup && p.m_popup.window).find((x: any) => x && x.document && x.document.title === 'Steam Settings');
+      if (desktopNavigate && w) {
+        try {
+          desktopNavigate(settingsRoot + ending);
+        } catch (e) {
+          console.warn('[weener] open settings page', e);
+        }
+        return resolve(w);
+      }
+      if (Date.now() - start < 8000) setTimeout(go, 150);
+      else resolve(null);
+    };
+    setTimeout(go, 150);
+  });
+}
+
 /** Opens Steam's Settings window on weener's page (the menus' "weener Settings"). */
 export function openWeenerSettings() {
   try {
