@@ -578,7 +578,7 @@ function steamText(token: string, fallback: string): string {
 function ago(at: number): string {
   const s = Math.round(Date.now() / 1000 - at);
   const f = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
-  if (s < 60) return f.format(0, 'second');
+  if (s < 60) return 'just now';
   if (s < 3600) return f.format(-Math.round(s / 60), 'minute');
   if (s < 86400) return f.format(-Math.round(s / 3600), 'hour');
   return f.format(-Math.round(s / 86400), 'day');
@@ -590,6 +590,30 @@ function ago(at: number): string {
  */
 export function SteamUpdatesRow() {
   return <Updates steam />;
+}
+
+/**
+ * Big Picture's System → Updates rows are Steam's Field with a fixed-width button area and Steam's
+ * plain DialogButton (its "Software Updates" row); weener's row is built the same way so its Check
+ * For Updates button is as wide as Steam's (user, 2026-12-10: "just make it the check for updates
+ * button that steam has"). Falls back to weener's button row.
+ */
+function SteamUpdateRow(props: { label: any; description?: any; disabled?: boolean; onClick: () => void; children?: any }) {
+  const P = settingsParts();
+  if (P.Field && P.Button)
+    return h(P.Field, {
+      label: props.label,
+      description: props.description,
+      childrenContainerWidth: 'fixed',
+      bottomSeparator: 'standard',
+      focusableIfEmpty: true,
+      children: h(P.Button, { onClick: props.onClick, disabled: props.disabled, children: props.children }),
+    });
+  return (
+    <ButtonRow label={props.label} description={props.description} disabled={props.disabled} onClick={props.onClick}>
+      {props.children}
+    </ButtonRow>
+  );
 }
 
 export function Updates(props: { steam?: boolean } = {}) {
@@ -611,6 +635,7 @@ export function Updates(props: { steam?: boolean } = {}) {
   const when = (at: number) => new Date(at * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   if (!s) return null;
   const title = props.steam ? 'weener Updates' : 'Updates';
+  const Row = props.steam ? SteamUpdateRow : ButtonRow;
   if (!s.enabled) return <Field label={title} description="weener's own updates are off in this build." />;
   // a developer install checks too, but only tells: it's updated by reinstalling
   if (s.dev) {
@@ -620,29 +645,29 @@ export function Updates(props: { steam?: boolean } = {}) {
       : s.available
         ? `weener ${s.available.label} is out. This is a developer install: update it by reinstalling.`
         : l && !l.error
-          ? (props.steam ? steamText('Settings_Updates_UpToDate', 'Up to date: last checked %1$s').replace('%1$s', ago(l.at)) : `weener is up to date (checked ${when(l.at)}).`) + ' Developer install.'
+          ? (props.steam ? steamText('Settings_Updates_UpToDate', 'Up to date: last checked %1$s').replace('%1$s', ago(l.at)) + '.' : `weener is up to date (checked ${when(l.at)}).`) + ' Developer install.'
           : l && l.error
             ? "Couldn't check. Developer install: it doesn't update itself."
             : "This is a developer install: weener doesn't update itself.";
     return (
-      <ButtonRow label={title} description={text} disabled={!!s.checking} onClick={() => void check()}>
+      <Row label={title} description={text} disabled={!!s.checking} onClick={() => void check()}>
         {steamText('Settings_Updates_CheckForUpdates', 'Check For Updates')}
-      </ButtonRow>
+      </Row>
     );
   }
   if (s.staged)
     return (
-      <ButtonRow label={`weener ${s.staged.label} is ready`} description="Restart Steam to update. Nothing restarts until you do." onClick={() => void restartSteam()}>
+      <Row label={`weener ${s.staged.label} is ready`} description="Restart Steam to update. Nothing restarts until you do." onClick={() => void restartSteam()}>
         {steamText('RestartSteam', 'Restart Steam')}
-      </ButtonRow>
+      </Row>
     );
   if (props.steam) {
     const l = s.lastCheck;
     const text = s.checking ? 'Checking for updates…' : l && l.error ? "Couldn't check. weener tries again on its own." : l ? steamText('Settings_Updates_UpToDate', 'Up to date: last checked %1$s').replace('%1$s', ago(l.at)) : `weener ${s.label}`;
     return (
-      <ButtonRow label={title} description={text} disabled={!!s.checking} onClick={() => void check()}>
+      <Row label={title} description={text} disabled={!!s.checking} onClick={() => void check()}>
         {steamText('Settings_Updates_CheckForUpdates', 'Check For Updates')}
-      </ButtonRow>
+      </Row>
     );
   }
   const last = s.lastCheck;
