@@ -17,7 +17,7 @@ git fetch -q public main 2>/dev/null || true
 parent="$(git rev-parse -q --verify refs/remotes/public/main || true)"
 # Folders that stay private (user, 2026-12-10: "code for the server will be closed sourced"):
 # the stats service lives only in weener-dev.
-PRIVATE=(stats site-proxy)
+PRIVATE=(stats site)
 tmpindex="$(mktemp)"
 trap 'rm -f "$tmpindex"' EXIT
 GIT_INDEX_FILE="$tmpindex" git read-tree HEAD
@@ -32,3 +32,6 @@ export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EM
 commit="$(git commit-tree "$tree" ${parent:+-p "$parent"} -m "$msg")"
 git push -q public "$commit:refs/heads/main"
 echo "published $(git rev-parse --short "$commit") to $url"
+
+# the landing page on weener.cantv.us follows the publish
+bash "$(dirname "$0")/deploy-site.sh" || echo "site deploy failed (run tools/deploy-site.sh)"
