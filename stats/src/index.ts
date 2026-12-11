@@ -2,10 +2,11 @@
 // play through it, shown like SteamDB (user, 2026-12-09).
 //
 // Each weener install sends a heartbeat every 5 minutes while Steam runs (epicd/src/stats.rs):
-//   POST /beat  { id, v, game?, title? }
+//   POST /beat  { id, v, game?, title?, art? }
 //   id     a random install id that changes every day (nobody can be followed over days)
 //   v      weener's version
-//   game   the Epic game running through weener (its AppName), title its name
+//   game   the Epic game running through weener (its AppName), title its name, art its Epic store
+//          image (a public Epic CDN address, for the page's list)
 // Nothing else: no account ids, names or IP addresses are stored. The request's address is only
 // counted in memory (a few ids per address and hour) to keep the numbers honest.
 //
@@ -34,14 +35,19 @@ interface Beat {
   v: string;
   game: string | null;
   title: string | null;
+  art: string | null;
 }
+
+/** Epic's public image CDNs only. */
+const ART = /^https:\/\/(cdn1\.epicgames\.com|cdn2\.unrealengine\.com|cdn1\.unrealengine\.com)\/[^\s"'<>()\\]{1,400}$/;
 
 function cleanBeat(b: any): Beat | null {
   if (!b || typeof b.id !== 'string' || !/^[0-9a-f]{32}$/.test(b.id)) return null;
   const v = typeof b.v === 'string' && /^[0-9A-Za-z.+-]{1,32}$/.test(b.v) ? b.v : 'unknown';
   const game = typeof b.game === 'string' && /^[0-9A-Za-z_.:-]{1,64}$/.test(b.game) ? b.game : null;
   const title = game && typeof b.title === 'string' ? b.title.replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 80) || null : null;
-  return { id: b.id, v, game, title };
+  const art = game && typeof b.art === 'string' && ART.test(b.art) ? b.art : null;
+  return { id: b.id, v, game, title, art };
 }
 
 export class Live extends DurableObject<Env> {
@@ -53,11 +59,11 @@ export class Live extends DurableObject<Env> {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       const sql = this.ctx.storage.sql;
-      sql.exec(`CREATE TABLE IF NOT EXISTS beats (id TEXT PRIMARY KEY, v TEXT, game TEXT, title TEXT, last INTEGER)`);
-      sql.exec(`CREATE TABLE IF NOT EXISTS history (at INTEGER PRIMARY KEY, online INTEGER, games TEXT)`);
-      sql.exec(`CREATE TABLE IF NOT EXISTS peaks (key TEXT PRIMARY KEY, title TEXT, peak INTEGER, at INTEGER)`);
+      sql.exec(`CREATE TABLE IF NOT EXISTS beats (id TEXT PRIMARY KEY, v TEXT, game TEXT, title TEXT, art TEXT, last INTEGER)`);
+      sql.exec(`CREATE TABLE IF NOT EXISTS history (at INTEGER PRIMARY KEY, online INTEGER, playing INTEGER, games TEXT)`);
+      sql.exec(`CREATE TABLE IF NOT EXISTS peaks (key TEXT PRIMARY KEY, title TEXT, art TEXT, peak INTEGER, at INTEGER)`);
       sql.exec(`CREATE TABLE IF NOT EXISTS seen (game TEXT, id TEXT, day INTEGER, PRIMARY KEY (game, id))`);
-      sql.exec(`CREATE TABLE IF NOT EXISTS daily (day INTEGER PRIMARY KEY, peak INTEGER, games TEXT)`);
+      sql.exec(`CREATE TABLE IF NOT EXISTS daily (day INTEGER PRIMARY KEY, peak INTEGER, playing INTEGER, games TEXT)`);
       sql.exec(`CREATE TABLE IF NOT EXISTS listed (game TEXT PRIMARY KEY, since INTEGER)`);
       if ((await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now() + BEAT_EVERY);
     });
@@ -75,7 +81,7 @@ export class Live extends DurableObject<Env> {
     this.perAddress.set(address, ids);
     const now = Date.now();
     const sql = this.ctx.storage.sql;
-    sql.exec(`INSERT OR REPLACE INTO beats (id, v, game, title, last) VALUES (?, ?, ?, ?, ?)`, b.id, b.v, b.game, b.title, now);
+    sql.exec(`INSERT OR REPLACE INTO beats (id, v, game, title, art, last) VALUES (?, ?, ?, ?, ?, ?)`, b.id, b.v, b.game, b.title, b.art, now);
     if (b.game) sql.exec(`INSERT OR REPLACE INTO seen (game, id, day) VALUES (?, ?, ?)`, b.game, b.id, Math.floor(now / DAY));
     return true;
   }
@@ -87,13 +93,13 @@ export class Live extends DurableObject<Env> {
   }
 
   /** Adds today's point to the day's row: the day's peak overall and per game. */
-  private addToDay(now: number, online: number, games: { game: string; n: number }[]) {
+  private addToDay(now: number, online: number, playing: number, games: { game: string; n: number }[]) {
     const sql = this.ctx.storage.sql;
     const day = Math.floor(now / DAY);
-    const row = sql.exec<{ peak: number; games: string }>(`SELECT peak, games FROM daily WHERE day = ?`, day).toArray()[0];
+    const row = sql.exec<{ peak: number; playing: number; games: string }>(`SELECT peak, playing, games FROM daily WHERE day = ?`, day).toArray()[0];
     const per: Record<string, number> = row ? JSON.parse(row.games) : {};
     for (const g of games) per[g.game] = Math.max(per[g.game] || 0, g.n);
-    sql.exec(`INSERT OR REPLACE INTO daily (day, peak, games) VALUES (?, ?, ?)`, day, Math.max(row ? row.peak : 0, online), JSON.stringify(per));
+    sql.exec(`INSERT OR REPLACE INTO daily (day, peak, playing, games) VALUES (?, ?, ?, ?)`, day, Math.max(row ? row.peak : 0, online), Math.max(row ? row.playing : 0, playing), JSON.stringify(per));
   }
 
   private current() {
@@ -102,7 +108,7 @@ export class Live extends DurableObject<Env> {
     const online = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM beats WHERE last > ?`, since).one().n;
     const shown = this.shownGames();
     const games = sql
-      .exec<{ game: string; title: string | null; n: number }>(`SELECT game, MAX(title) AS title, COUNT(*) AS n FROM beats WHERE last > ? AND game IS NOT NULL GROUP BY game ORDER BY n DESC`, since)
+      .exec<{ game: string; title: string | null; art: string | null; n: number }>(`SELECT game, MAX(title) AS title, MAX(art) AS art, COUNT(*) AS n FROM beats WHERE last > ? AND game IS NOT NULL GROUP BY game ORDER BY n DESC`, since)
       .toArray()
       .filter((g) => shown.has(g.game));
     const playing = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM beats WHERE last > ? AND game IS NOT NULL`, since).one().n;
@@ -116,13 +122,16 @@ export class Live extends DurableObject<Env> {
     sql.exec(`DELETE FROM seen WHERE day < ?`, Math.floor(now / DAY) - SEEN_DAYS);
     sql.exec(`INSERT OR IGNORE INTO listed (game, since) SELECT game, ? FROM seen GROUP BY game HAVING COUNT(DISTINCT id) >= ?`, now, MIN_REPORTERS);
     const c = this.current();
-    sql.exec(`INSERT OR REPLACE INTO history (at, online, games) VALUES (?, ?, ?)`, now, c.online, JSON.stringify(Object.fromEntries(c.games.map((g) => [g.game, g.n]))));
-    this.addToDay(now, c.online, c.games);
+    sql.exec(`INSERT OR REPLACE INTO history (at, online, playing, games) VALUES (?, ?, ?, ?)`, now, c.online, c.playing, JSON.stringify(Object.fromEntries(c.games.map((g) => [g.game, g.n]))));
+    this.addToDay(now, c.online, c.playing, c.games);
     sql.exec(`DELETE FROM history WHERE at < ?`, now - DETAIL_DAYS * DAY);
     const peak = (key: string, title: string | null, n: number) =>
       sql.exec(`INSERT INTO peaks (key, title, peak, at) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET peak = excluded.peak, at = excluded.at, title = COALESCE(excluded.title, peaks.title) WHERE excluded.peak > peaks.peak`, key, title, n, now);
     peak('*', null, c.online);
-    for (const g of c.games) peak(g.game, g.title, g.n);
+    for (const g of c.games) {
+      peak(g.game, g.title, g.n);
+      if (g.art || g.title) sql.exec(`UPDATE peaks SET art = COALESCE(?, art), title = COALESCE(?, title) WHERE key = ?`, g.art, g.title, g.game);
+    }
     await this.ctx.storage.setAlarm(now + BEAT_EVERY);
   }
 
@@ -130,7 +139,7 @@ export class Live extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const c = this.current();
     const dayAgo = Date.now() - DAY;
-    const hist = sql.exec<{ at: number; online: number; games: string }>(`SELECT at, online, games FROM history ORDER BY at`).toArray();
+    const hist = sql.exec<{ at: number; online: number; playing: number; games: string }>(`SELECT at, online, playing, games FROM history ORDER BY at`).toArray();
     const peak24: Record<string, number> = {};
     let online24 = c.online;
     for (const h of hist) {
@@ -139,12 +148,12 @@ export class Live extends DurableObject<Env> {
       for (const [g, n] of Object.entries(JSON.parse(h.games) as Record<string, number>)) peak24[g] = Math.max(peak24[g] || 0, n);
     }
     const shown = this.shownGames();
-    const peaks = sql.exec<{ key: string; title: string | null; peak: number; at: number }>(`SELECT key, title, peak, at FROM peaks`).toArray();
+    const peaks = sql.exec<{ key: string; title: string | null; art: string | null; peak: number; at: number }>(`SELECT key, title, art, peak, at FROM peaks`).toArray();
     const allTime = peaks.find((p) => p.key === '*');
-    const games = new Map<string, { game: string; title: string; now: number; peak24: number; peak: number }>();
-    for (const p of peaks) if (p.key !== '*' && shown.has(p.key)) games.set(p.key, { game: p.key, title: p.title || p.key, now: 0, peak24: peak24[p.key] || 0, peak: p.peak });
+    const games = new Map<string, { game: string; title: string; art: string | null; now: number; peak24: number; peak: number }>();
+    for (const p of peaks) if (p.key !== '*' && shown.has(p.key)) games.set(p.key, { game: p.key, title: p.title || p.key, art: p.art, now: 0, peak24: peak24[p.key] || 0, peak: p.peak });
     for (const g of c.games) {
-      const e = games.get(g.game) || { game: g.game, title: g.title || g.game, now: 0, peak24: 0, peak: 0 };
+      const e = games.get(g.game) || { game: g.game, title: g.title || g.game, art: g.art, now: 0, peak24: 0, peak: 0 };
       e.now = g.n;
       e.peak24 = Math.max(e.peak24, g.n);
       e.peak = Math.max(e.peak, g.n);
@@ -157,8 +166,8 @@ export class Live extends DurableObject<Env> {
       peakAllTime: Math.max(allTime ? allTime.peak : 0, c.online),
       peakAllTimeAt: allTime ? allTime.at : null,
       games: [...games.values()].sort((a, b) => b.now - a.now || b.peak24 - a.peak24),
-      history: hist.map((h) => [h.at, h.online]),
-      daily: sql.exec<{ day: number; peak: number }>(`SELECT day, peak FROM daily ORDER BY day`).toArray().map((d) => [d.day * DAY, d.peak]),
+      history: hist.map((h) => [h.at, h.online, h.playing]),
+      daily: sql.exec<{ day: number; peak: number; playing: number }>(`SELECT day, peak, playing FROM daily ORDER BY day`).toArray().map((d) => [d.day * DAY, d.peak, d.playing]),
       at: Date.now(),
     };
   }
@@ -168,10 +177,11 @@ export class Live extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     if (!this.shownGames().has(id)) return null;
     const pick = (json: string) => (JSON.parse(json) as Record<string, number>)[id] || 0;
-    const peak = sql.exec<{ title: string | null; peak: number; at: number }>(`SELECT title, peak, at FROM peaks WHERE key = ?`, id).toArray()[0];
+    const peak = sql.exec<{ title: string | null; art: string | null; peak: number; at: number }>(`SELECT title, art, peak, at FROM peaks WHERE key = ?`, id).toArray()[0];
     return {
       game: id,
       title: (peak && peak.title) || id,
+      art: peak ? peak.art : null,
       peak: peak ? peak.peak : 0,
       peakAt: peak ? peak.at : null,
       history: sql.exec<{ at: number; games: string }>(`SELECT at, games FROM history ORDER BY at`).toArray().map((h) => [h.at, pick(h.games)]),

@@ -261,7 +261,7 @@ found a security problem? please open a private security advisory on this reposi
 
 weener sends **anonymous usage stats** for its public stats page (on by default; turn it off in steam settings →
 weener → share anonymous usage stats, or on the guide's first page). every 5 minutes while steam runs: a random id
-that changes every day, weener's version, and the epic game running through weener, if any. never account ids, names,
+that changes every day, weener's version, and the epic game running through weener, if any (its name and the public link to its epic store picture). never account ids, names,
 friends or anything else, and the stats service stores no addresses. the service's code is in [stats/](stats/).
 
 apart from that, weener connects to:
