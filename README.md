@@ -275,7 +275,9 @@ and its code isn't public, so here is exactly what it keeps:
   listed once two epic accounts have played it).
 - the counts: players per game every 5 minutes for two days, each day's peak forever, and all-time peaks.
 
-never your account id, your name, your friends or your address. turn the switch off and nothing is sent at all.
+never your account id, your name, your friends or your address. turning the switch off sends one last message saying
+so (only weener's version: no id, no proof, no game), so the page can count how many people opted out; after that,
+nothing is sent at all.
 
 apart from that, weener connects to:
 - **epic's services**, with your own login: library, downloads (through legendary), cloud saves, play time,

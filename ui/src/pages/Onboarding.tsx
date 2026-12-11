@@ -188,7 +188,7 @@ function StatsTick() {
   return (
     <div style={{ marginTop: 14, fontSize: 13 }}>
       <Tick checked={on} label="Share usage stats for weener's public stats page" onChange={set} />
-      <div style={{ fontSize: 12, color: '#8b929a', margin: '2px 0 0 30px' }}>How many people use weener and which Epic games they play through it (stats.cantv.us): a random id that changes daily, weener's version, the game running, and Epic's proof that you're signed in, so only real players count. The stats service sees your Epic account id and name when it checks the proof and keeps only a scrambled fingerprint. Change it any time in Steam Settings → weener.</div>
+      <div style={{ fontSize: 12, color: '#8b929a', margin: '2px 0 0 30px' }}>How many people use weener and which Epic games they play through it (stats.cantv.us): a random id that changes daily, weener's version, the game running, and Epic's proof that you're signed in, so only real players count. The stats service sees your Epic account id and name when it checks the proof and keeps only a scrambled fingerprint. Turning it off sends one last message saying so (no id, no account). Change it any time in Steam Settings → weener.</div>
     </div>
   );
 }

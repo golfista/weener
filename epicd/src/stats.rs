@@ -13,6 +13,10 @@
 //! only a keyed fingerprint (user chose this, "option 1", with the opt-out switch). No friends or
 //! anything else. The proof lasts 36 hours; it is kept encrypted (DPAPI) in data\stats-proof.json and
 //! renewed 2 hours before it ends, or when the active account changes.
+//! Turning the switch off sends one last message (user, 2026-12-10: "when opting out it will send it to
+//! the server and store how many people opted out"): `POST /optout { v }`, weener's version only (no id,
+//! no proof, no game), once per switch-off (data\stats-state.json remembers the last state; the switch
+//! is on by default, so off at the first look counts too). Then nothing is sent.
 //! Nothing is sent while STATS_URL is empty.
 
 use std::sync::Arc;
@@ -118,13 +122,34 @@ fn send(state: &State, game: &Option<(String, String, String)>) {
     }
 }
 
+/// Sends the one opt-out message when the switch went from on to off since the last look.
+fn note_opt_out(state: &State, on: bool) {
+    let file = state.data_dir.join("stats-state.json");
+    let was_on = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| v["on"] != json!(false)).unwrap_or(true);
+    if was_on == on {
+        return;
+    }
+    let _ = std::fs::write(&file, json!({ "on": on }).to_string());
+    if on || STATS_URL.is_empty() {
+        return;
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
+    let url = STATS_URL.replace("/beat", "/optout");
+    match agent.post(&url).header("Content-Type", "application/json").send(json!({ "v": env!("CARGO_PKG_VERSION") }).to_string()) {
+        Ok(r) => crate::log(&format!("stats: switched off, told the stats page once (HTTP {})", r.status().as_u16())),
+        Err(_) => crate::log("stats: switched off (the opt-out message didn't go through)"),
+    }
+}
+
 pub fn start(state: Arc<State>) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(30));
         let mut last_sent: Option<Instant> = None;
         let mut last_game: Option<Option<(String, String, String)>> = None;
         loop {
-            if enabled(&state) {
+            let on = enabled(&state);
+            note_opt_out(&state, on);
+            if on {
                 let game = running_game(&state);
                 let changed = last_game.as_ref() != Some(&game);
                 if changed || last_sent.is_none_or(|t| t.elapsed() >= EVERY) {
