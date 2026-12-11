@@ -458,6 +458,9 @@ function SteamGridDb() {
   );
 }
 
+/** Goes to the guide's next page (set by the guide while it shows). */
+let goNext: (() => void) | null = null;
+
 function Creator() {
   const [, bump] = useState(0);
   return (
@@ -468,6 +471,23 @@ function Creator() {
         <input className="DialogInput DialogInputPlaceholder DialogTextInputBase" style={{ width: 240 }} value={choices.creatorCode} placeholder="No creator" onChange={(e: any) => ((choices.creatorCode = e.target.value), bump((n) => n + 1))} />
       </div>
       <div style={{ fontSize: 13, color: '#8b929a', marginLeft: 122 }}>Code "golfista" supports weener directly! #ad</div>
+      {/* No creator code at all (user, 2026-12-10): leaves the code empty and the automatic entry off, then
+          moves on like Next. Next and Later stay as they are. */}
+      <div style={{ ...row, marginLeft: 122 }}>
+        <button
+          type="button"
+          className={btn}
+          style={{ width: 'auto', padding: '0 14px' }}
+          onClick={() => {
+            choices.creatorCode = '';
+            choices.creatorAuto = false;
+            bump((n) => n + 1);
+            goNext && goNext();
+          }}
+        >
+          Don't use a creator code
+        </button>
+      </div>
       <Tick checked={choices.creatorAuto && !!choices.creatorCode.trim()} disabled={!choices.creatorCode.trim()} label="Enter it automatically in the Item Shop and at checkout (refreshed so it doesn't expire)" onChange={(v) => ((choices.creatorAuto = v), bump((n) => n + 1))} />
       <div style={{ fontSize: 12, color: '#8b929a', margin: '2px 0 0 30px' }}>You can turn this off any time in Steam Settings → weener.</div>
       {KOFI_URL || SUPPORT_URL ? (
@@ -549,6 +569,7 @@ function Guide(props: { closeModal?: () => void }) {
   if (!parts) return null;
   const m = META[p];
   const last = p === PAGES - 1;
+  goNext = last ? null : () => setP(p + 1);
   const close = () => {
     if (!last) void call('settings.set', { key: 'onboardingDone', value: true }).catch(() => {});
     props.closeModal && props.closeModal();
