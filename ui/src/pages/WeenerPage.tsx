@@ -372,8 +372,8 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
 
         <div style={S.group}>Privacy</div>
         <ToggleRow
-          label="Share anonymous usage stats"
-          description="Counts how many people use weener and which Epic games they play through it, for weener's public stats page. Every 5 minutes: a random id that changes every day, weener's version and the Epic game running. Never your accounts, names or friends."
+          label="Share usage stats"
+          description="Counts how many people use weener and which Epic games they play through it, for weener's public stats page (stats.cantv.us). Every 5 minutes: a random id that changes every day, weener's version, the Epic game running, and Epic's proof that you're signed in, so only real players count, each account once. The stats service sees your Epic account id and name when it checks the proof and keeps only a scrambled fingerprint, never the id or name. Off: nothing is sent."
           checked={s.shareStats !== false}
           onChange={(v) => void set('shareStats', v)}
         />

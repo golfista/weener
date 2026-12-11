@@ -1,13 +1,18 @@
-//! Anonymous usage stats for weener's public stats page (the stats service, private: weener-dev's
+//! Usage stats for weener's public stats page (the stats service, private: weener-dev's
 //! stats/, user 2026-12-10 "code for the server will be closed sourced"; 2026-12-09): how many people
 //! use weener right now and which Epic games they play through it. On by default; Steam Settings →
-//! weener → "Share anonymous usage stats" turns it off (settings.json `shareStats: false`).
+//! weener → "Share usage stats" turns it off (settings.json `shareStats: false`).
 //!
 //! Every 5 minutes while Steam runs (and at once when an Epic game starts or stops), one small
 //! request: a random install id that changes every day, weener's version, and the Epic game running
 //! through weener (its AppName and its Epic catalog namespace and item id, public identifiers: the
-//! service takes the game's name and picture from Epic's catalog, never from a heartbeat), if any. No
-//! account ids, names, friends or anything else.
+//! service takes the game's name and picture from Epic's catalog, never from a heartbeat), if any, and
+//! Epic's proof that an Epic account is signed in (an ID token, from the launcher's EOS sign-in with
+//! `openid`; user 2026-12-10). The service counts only installs whose proof checks out, each Epic
+//! account once: it sees the account id and display name inside the proof when it checks it and keeps
+//! only a keyed fingerprint (user chose this, "option 1", with the opt-out switch). No friends or
+//! anything else. The proof lasts 36 hours; it is kept encrypted (DPAPI) in data\stats-proof.json and
+//! renewed 2 hours before it ends, or when the active account changes.
 //! Nothing is sent while STATS_URL is empty.
 
 use std::sync::Arc;
@@ -60,8 +65,43 @@ fn running_game(state: &State) -> Option<(String, String, String)> {
     Some((app, ns, item))
 }
 
+/// Epic's proof that the active account is signed in (see the top of this file), or None.
+fn proof(state: &State) -> Option<String> {
+    let (me, cfg) = {
+        let a = state.accounts.lock().unwrap();
+        let act = a.active()?;
+        (act.id.clone(), a.config_dir(&act.id))
+    };
+    let file = state.data_dir.join("stats-proof.json");
+    let now = crate::accounts::now() as i64;
+    if let Some(v) = crate::secret::read_string(&file).and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        if v["account"].as_str() == Some(me.as_str()) && v["exp"].as_i64().unwrap_or(0) > now + 2 * 3600 {
+            return v["token"].as_str().map(str::to_string);
+        }
+        // a failed try is retried after an hour, not every heartbeat
+        if v["account"].as_str() == Some(me.as_str()) && v["token"].is_null() && v["tried"].as_i64().unwrap_or(0) > now - 3600 {
+            return None;
+        }
+    }
+    let user: Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok())?;
+    match crate::eos::stats_id_token(user["access_token"].as_str()?) {
+        Ok((token, exp)) => {
+            let _ = crate::secret::write(&file, json!({ "account": me, "token": token, "exp": exp }).to_string().as_bytes());
+            Some(token)
+        }
+        Err(e) => {
+            crate::log(&format!("stats: proof failed: {e}"));
+            let _ = crate::secret::write(&file, json!({ "account": me, "token": null, "tried": now }).to_string().as_bytes());
+            None
+        }
+    }
+}
+
 fn send(state: &State, game: &Option<(String, String, String)>) {
     let mut body = json!({ "id": daily_id(state), "v": env!("CARGO_PKG_VERSION") });
+    if let Some(p) = proof(state) {
+        body["proof"] = json!(p);
+    }
     if let Some((app, ns, item)) = game {
         body["game"] = json!(app);
         if !ns.is_empty() && !item.is_empty() {

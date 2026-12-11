@@ -259,14 +259,23 @@ found a security problem? please open a private security advisory on this reposi
 
 ## privacy
 
-weener sends **anonymous usage stats** for its public stats page (on by default; turn it off in steam settings →
-weener → share anonymous usage stats, or on the guide's first page). every 5 minutes while steam runs: a random id
-that changes every day, weener's version, and the epic game running through weener, if any (its epic app name and catalog ids, which are public; the stats page takes names and pictures from epic's catalog). never account ids, names,
-friends or anything else. the stats service is run by the author and its code isn't public, so here is exactly what it
-keeps: each install's random id and game for about 20 minutes (to count who's online), which ids played a game on
-which day for 30 days (a game is only listed once two installs have played it), and the counts: players per game
-every 5 minutes for two days, each day's peak forever, and all-time peaks. no addresses, accounts or names. the stats are public at
-[stats.cantv.us](https://stats.cantv.us).
+weener sends **usage stats** for its public stats page, [stats.cantv.us](https://stats.cantv.us) (on by default; turn
+it off in steam settings → weener → share usage stats, or on the guide's first page). every 5 minutes while steam
+runs: a random id that changes every day, weener's version, the epic game running through weener, if any (its epic
+app name and catalog ids, which are public; the page takes names and pictures from epic's catalog), and **epic's
+proof that you're signed in** (an id token, signed by epic).
+
+the proof is how the page counts only real players, each epic account once. **the stats service sees your epic
+account id and display name when it checks the proof.** it doesn't keep them: it keeps a scrambled fingerprint of the
+account instead (made with a secret key, so it can't be turned back into the id). the service is run by the author
+and its code isn't public, so here is exactly what it keeps:
+- while you're online (about 20 minutes after your last heartbeat): the random id, the game, and the account's
+  fingerprint.
+- for 30 days: which games were played on which day, under a fingerprint that changes every day (a game is only
+  listed once two epic accounts have played it).
+- the counts: players per game every 5 minutes for two days, each day's peak forever, and all-time peaks.
+
+never your account id, your name, your friends or your address. turn the switch off and nothing is sent at all.
 
 apart from that, weener connects to:
 - **epic's services**, with your own login: library, downloads (through legendary), cloud saves, play time,

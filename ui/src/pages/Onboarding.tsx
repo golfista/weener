@@ -178,7 +178,7 @@ function Welcome() {
   );
 }
 
-/** Anonymous usage stats (on by default, user 2026-12-09): said here, with its switch. */
+/** Usage stats (on by default, user 2026-12-09; Epic proof of sign-in, user 2026-12-10): said here, with its switch. */
 function StatsTick() {
   const [on, setOn] = useState(true);
   useEffect(() => {
@@ -187,8 +187,8 @@ function StatsTick() {
   const set = (v: boolean) => (setOn(v), void call('settings.set', { key: 'shareStats', value: v }).catch(() => {}));
   return (
     <div style={{ marginTop: 14, fontSize: 13 }}>
-      <Tick checked={on} label="Share anonymous usage stats for weener's public stats page" onChange={set} />
-      <div style={{ fontSize: 12, color: '#8b929a', margin: '2px 0 0 30px' }}>How many people use weener and which Epic games they play through it: a random id that changes daily, weener's version and the game running. Never your accounts or friends. Change it any time in Steam Settings → weener.</div>
+      <Tick checked={on} label="Share usage stats for weener's public stats page" onChange={set} />
+      <div style={{ fontSize: 12, color: '#8b929a', margin: '2px 0 0 30px' }}>How many people use weener and which Epic games they play through it (stats.cantv.us): a random id that changes daily, weener's version, the game running, and Epic's proof that you're signed in, so only real players count. The stats service sees your Epic account id and name when it checks the proof and keeps only a scrambled fingerprint. Change it any time in Steam Settings → weener.</div>
     </div>
   );
 }

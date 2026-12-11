@@ -44,7 +44,7 @@ anything new.
   also on steam already show steam's news).
 - ◐ **[weener stats](https://stats.cantv.us), like steamdb**: a public site listing every game weener supports (today every epic games store
   game, later riot, gog and roblox too), with how many people play each one through weener right now, daily peaks
-  and its whole history since day one (nothing is ever deleted), plus how many people use weener. anonymous: no accounts, names or addresses. the site is up; installs start
+  and its whole history since day one (nothing is ever deleted), plus how many people use weener. only real players count (epic's proof that an account is signed in, each account once); the service keeps no account ids, names or addresses. the site is up; installs start
   reporting with the next weener release.
 - ☐ **hide the freebies**: weener can tell which epic games you claimed for free from your epic order history. a
   switch hides the ones you never installed or played with steam's own hide this game, and keeps them in an "epic

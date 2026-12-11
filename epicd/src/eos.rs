@@ -1089,6 +1089,58 @@ fn launcher_eos_token(legendary: &str) -> Result<(String, u64), String> {
     Ok((v["access_token"].as_str().ok_or("no eos token")?.to_string(), v["expires_in"].as_u64().unwrap_or(7200)))
 }
 
+/// Epic's proof that this account is signed in, for the stats service's player check (user, 2026-12-10:
+/// "use what exists on egs"; option 1, the service sees the account id and name when it checks the
+/// proof and keeps only a keyed fingerprint): the launcher's EOS sign-in, the one epicd uses in game,
+/// with `scope=openid`. Returns the ID token and when it expires (Unix seconds). The EOS access token
+/// that comes with it isn't used. Logs status codes only.
+pub fn stats_id_token(legendary: &str) -> Result<(String, i64), String> {
+    let a = agent();
+    let code = read("exchange (stats proof)", a.get(&format!("{ACCOUNT_API}/exchange")).header("Authorization", &format!("bearer {legendary}")).call())?["code"].as_str().ok_or("no code")?.to_string();
+    let basic = base64::engine::general_purpose::STANDARD.encode(LAUNCHER_CLIENT);
+    let v = read(
+        "id token (stats proof)",
+        a.post(EOS_TOKEN).header("Authorization", &format!("Basic {basic}")).header("Content-Type", "application/x-www-form-urlencoded").send(format!("grant_type=exchange_code&exchange_code={code}&token_type=epic_id&deployment_id={LAUNCHER_DEPLOYMENT}&scope=openid")),
+    )?;
+    let id = v["id_token"].as_str().ok_or("no id token")?.to_string();
+    let claims: Value = id.split('.').nth(1).and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    Ok((id, claims["exp"].as_i64().unwrap_or(0)))
+}
+
+/// Test (user-approved, 2026-12-10): the launcher's EOS sign-in as epicd does it in game, plus
+/// `scope=openid`. Logs whether Epic returned an ID token, its header and claim names, issuer,
+/// audience and lifetime, and whether its key id is in Epic's published key set. Never a token, a
+/// code or the account id.
+pub fn idtoken_test(cfg: &std::path::Path) -> Result<(), String> {
+    let user: Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("no login in that folder")?;
+    let (me, legendary) = (user["account_id"].as_str().ok_or("no account id")?.to_string(), user["access_token"].as_str().ok_or("no token")?.to_string());
+    let a = agent();
+    let code = read("exchange (launcher client)", a.get(&format!("{ACCOUNT_API}/exchange")).header("Authorization", &format!("bearer {legendary}")).call())?["code"].as_str().ok_or("no code")?.to_string();
+    let basic = base64::engine::general_purpose::STANDARD.encode(LAUNCHER_CLIENT);
+    let v = read(
+        "eos token with openid (launcher client, launcher deployment)",
+        a.post(EOS_TOKEN).header("Authorization", &format!("Basic {basic}")).header("Content-Type", "application/x-www-form-urlencoded").send(format!("grant_type=exchange_code&exchange_code={code}&token_type=epic_id&deployment_id={LAUNCHER_DEPLOYMENT}&scope=openid")),
+    )?;
+    let fields: Vec<String> = v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    log(&format!("eos id token test: response fields {fields:?}, scope {}", v["scope"]));
+    let Some(id) = v["id_token"].as_str() else {
+        log("eos id token test: no id_token in the answer");
+        return Ok(());
+    };
+    let part = |i: usize| -> Value { id.split('.').nth(i).and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null) };
+    let (head, claims) = (part(0), part(1));
+    let keys: Vec<String> = claims.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    let life = claims["exp"].as_i64().unwrap_or(0) - claims["iat"].as_i64().unwrap_or(0);
+    log(&format!(
+        "eos id token test: alg {} kid present {}, claim keys {keys:?}, iss {}, aud {}, lifetime {life} s, sub is this account {}",
+        head["alg"], head["kid"].is_string(), claims["iss"], claims["aud"], claims["sub"].as_str() == Some(me.as_str())
+    ));
+    let jwks = read("jwks", a.get("https://api.epicgames.dev/epic/oauth/v2/.well-known/jwks.json").call())?;
+    let listed = jwks["keys"].as_array().into_iter().flatten().any(|k| k["kid"] == head["kid"]);
+    log(&format!("eos id token test: its key id is in Epic's published key set: {listed}"));
+    Ok(())
+}
+
 pub fn launcher_test(cfg: &std::path::Path, friend: Option<&str>) -> Result<(), String> {
     let user: Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("no login in that folder")?;
     let (me, legendary) = (user["account_id"].as_str().ok_or("no account id")?.to_string(), user["access_token"].as_str().ok_or("no token")?.to_string());

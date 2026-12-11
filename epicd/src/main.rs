@@ -247,6 +247,38 @@ fn main() {
         log(&format!("eos launcher test: {}", match &r { Ok(()) => "done".to_string(), Err(e) => format!("failed: {e}") }));
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
+    // `epicd eos-idtoken-test <account folder>` (user-approved test, 2026-12-10): the launcher's EOS
+    // sign-in with `scope=openid` added, to see whether Epic returns an ID token (for the stats
+    // service's player check); status codes and the ID token's claim names go to
+    // <weener>\logs\eos-idtoken-test.log, never a token or the account id.
+    if argv.get(1).map(String::as_str) == Some("eos-idtoken-test") {
+        let cfg = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
+        if let Some(logs) = cfg.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|w| w.join("logs").join("eos-idtoken-test.log")) {
+            let _ = LOG_PATH.set(logs);
+        }
+        let r = eos::idtoken_test(&cfg);
+        log(&format!("eos id token test: {}", match &r { Ok(()) => "done".to_string(), Err(e) => format!("failed: {e}") }));
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
+    // `epicd stats-proof-test <account folder> <test /beat url>` (2026-12-10): gets Epic's proof the way
+    // the stats heartbeat does and sends test heartbeats to a TEST copy of the stats service (two
+    // install ids with the real proof, one with a tampered one). Prints status codes only.
+    if argv.get(1).map(String::as_str) == Some("stats-proof-test") {
+        let cfg = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
+        let url = argv.get(3).cloned().unwrap_or_default();
+        let user: serde_json::Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let Some(legendary) = user["access_token"].as_str() else { println!("no login"); std::process::exit(1) };
+        let (proof, _) = match eos::stats_id_token(legendary) { Ok(p) => p, Err(e) => { println!("proof failed: {e}"); std::process::exit(1) } };
+        println!("proof: got one ({} chars)", proof.len());
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let tampered = { let mut p: Vec<char> = proof.chars().collect(); let i = p.len() - 5; p[i] = if p[i] == 'A' { 'B' } else { 'A' }; p.into_iter().collect::<String>() };
+        for (id, pr, what) in [("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", proof.as_str(), "real proof, install 1"), ("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", proof.as_str(), "real proof, install 2"), ("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", tampered.as_str(), "tampered proof")] {
+            let body = serde_json::json!({ "id": id, "v": "test", "game": "Fortnite", "ns": "fn", "item": "4fe75bbc5a674f4f9b356b5c90567da5", "proof": pr });
+            let st = agent.post(&url).header("Content-Type", "application/json").send(body.to_string()).map(|r| r.status().as_u16()).unwrap_or(0);
+            println!("{what}: HTTP {st}");
+        }
+        std::process::exit(0);
+    }
     // `epicd eac-check`: prints which Easy Anti-Cheat for Linux requirements this PC is missing.
     if argv.get(1).map(String::as_str) == Some("eac-check") {
         match eac::check_before_launch("Fortnite", "Fortnite") {
