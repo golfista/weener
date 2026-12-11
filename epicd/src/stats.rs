@@ -5,8 +5,9 @@
 //!
 //! Every 5 minutes while Steam runs (and at once when an Epic game starts or stops), one small
 //! request: a random install id that changes every day, weener's version, and the Epic game running
-//! through weener (its AppName, title and the public address of its Epic store image, for the stats
-//! page's list), if any. No account ids, names, friends or anything else.
+//! through weener (its AppName and its Epic catalog namespace and item id, public identifiers: the
+//! service takes the game's name and picture from Epic's catalog, never from a heartbeat), if any. No
+//! account ids, names, friends or anything else.
 //! Nothing is sent while STATS_URL is empty.
 
 use std::sync::Arc;
@@ -43,8 +44,8 @@ fn daily_id(state: &State) -> String {
     id
 }
 
-/// The Epic game running through weener here (its launch file), with its title and its wide Epic
-/// store image (a public Epic CDN address, or empty).
+/// The Epic game running through weener here (its launch file), with its Epic catalog namespace and
+/// item id (empty when the library doesn't have them).
 fn running_game(state: &State) -> Option<(String, String, String)> {
     let dir = state.data_dir.join("launch");
     let app = std::fs::read_dir(&dir)
@@ -54,22 +55,18 @@ fn running_game(state: &State) -> Option<(String, String, String)> {
         .find_map(|e| std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["appName"].as_str().map(str::to_string)))?;
     let lib = crate::rpc::read_library(state);
     let game = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app.as_str()));
-    let title = game.and_then(|g| g["title"].as_str()).unwrap_or(&app).to_string();
-    let art = game
-        .and_then(|g| ["DieselGameBox", "OfferImageWide", "DieselStoreFrontWide"].iter().find_map(|k| g["images"][*k].as_str()))
-        .filter(|u| u.starts_with("https://cdn1.epicgames.com/") || u.starts_with("https://cdn2.unrealengine.com/") || u.starts_with("https://cdn1.unrealengine.com/"))
-        .unwrap_or("")
-        .to_string();
-    Some((app, title, art))
+    let ns = game.and_then(|g| g["namespace"].as_str()).unwrap_or("").to_string();
+    let item = game.and_then(|g| g["catalogItemId"].as_str()).unwrap_or("").to_string();
+    Some((app, ns, item))
 }
 
 fn send(state: &State, game: &Option<(String, String, String)>) {
     let mut body = json!({ "id": daily_id(state), "v": env!("CARGO_PKG_VERSION") });
-    if let Some((app, title, art)) = game {
+    if let Some((app, ns, item)) = game {
         body["game"] = json!(app);
-        body["title"] = json!(title);
-        if !art.is_empty() {
-            body["art"] = json!(art);
+        if !ns.is_empty() && !item.is_empty() {
+            body["ns"] = json!(ns);
+            body["item"] = json!(item);
         }
     }
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
