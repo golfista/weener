@@ -452,15 +452,47 @@ const CREATOR_PAGE = 'Support a creator';
 /** Goes to the guide's next page (set by the guide while it shows). */
 let goNext: (() => void) | null = null;
 
+/** A small round mark after the Apply button: ✓ found (green) or ✗ not found (red). */
+function Mark(props: { ok: boolean }) {
+  const c = props.ok ? '#59bf40' : '#d94126';
+  return (
+    <svg viewBox="0 0 20 20" width="22" height="22" role="img" aria-label={props.ok ? 'found' : 'not found'} style={{ flex: 'none' }}>
+      <circle cx="10" cy="10" r="9" fill={c} />
+      <path d={props.ok ? 'M5.5 10.5l3 3 6-7' : 'M6.5 6.5l7 7M13.5 6.5l-7 7'} stroke="#fff" strokeWidth="2.2" fill="none" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 function Creator() {
   const [, bump] = useState(0);
+  // Apply (user, 2026-12-10: "add an apply button … and a checkmark if code was found or x if not
+  // found"): fortnite.com checks the code exists, then sets it on the signed-in Epic account (sac.rs).
+  const [applied, setApplied] = useState<{ state: 'busy' | 'ok' | 'bad' | 'error'; text: string } | null>(null);
+  const apply = async () => {
+    const code = choices.creatorCode.trim();
+    if (!code) return;
+    setApplied({ state: 'busy', text: 'Checking…' });
+    try {
+      const r: any = await call('sac.apply', { code }, 60000);
+      setApplied({ state: 'ok', text: `Found: you now support ${(r && r.creator) || code}.` });
+    } catch (e: any) {
+      const msg = String((e && e.message) || e);
+      if (/isn't a creator code/.test(msg)) setApplied({ state: 'bad', text: `"${code}" isn't a creator code.` });
+      else setApplied({ state: 'error', text: /signed out|no token|isn't signed in/.test(msg) ? 'Sign in to Epic first (previous page), then try again.' : `Couldn't check it right now (${msg}).` });
+    }
+  };
   return (
     <div style={txt}>
       <p style={{ marginTop: 4 }}>Purchases in the Fortnite Item Shop and the Epic Games Store can support a creator. weener can enter the code for you when you open the Item Shop or check out.</p>
       <div style={row}>
         <span style={{ width: 110 }}>Creator code</span>
-        <input className="DialogInput DialogInputPlaceholder DialogTextInputBase" style={{ width: 240 }} value={choices.creatorCode} placeholder="No creator" onChange={(e: any) => ((choices.creatorCode = e.target.value), bump((n) => n + 1))} />
+        <input className="DialogInput DialogInputPlaceholder DialogTextInputBase" style={{ width: 240 }} value={choices.creatorCode} placeholder="No creator" onChange={(e: any) => ((choices.creatorCode = e.target.value), setApplied(null), bump((n) => n + 1))} />
+        <button type="button" className={btn} style={{ width: 'auto', padding: '0 18px' }} disabled={!choices.creatorCode.trim() || (applied !== null && applied.state === 'busy')} onClick={() => void apply()}>
+          Apply
+        </button>
+        {applied && (applied.state === 'ok' || applied.state === 'bad') ? <Mark ok={applied.state === 'ok'} /> : null}
       </div>
+      {applied ? <div style={{ fontSize: 13, marginLeft: 122, color: applied.state === 'ok' ? '#59bf40' : applied.state === 'busy' ? '#8b929a' : '#d94126' }}>{applied.text}</div> : null}
       <div style={{ fontSize: 13, color: '#8b929a', marginLeft: 122 }}>Code "golfista" supports weener directly! #ad</div>
       {/* No creator code at all (user, 2026-12-10): leaves the code empty and the automatic entry off, then
           moves on like Next. Next and Skip stay as they are. */}
@@ -561,6 +593,16 @@ function Guide(props: { closeModal?: () => void }) {
   const parts = findSteamParts();
   const [p, setP] = useState(page);
   useEffect(() => void (page = p), [p]);
+  // Back first, on the left (user, 2026-12-10: "move back to the left"): Steam's dialog always draws
+  // OK, middle, cancel; CSS order moves its middle button (Back) to the front of that button row.
+  const [root, setRoot] = useState<any>(null);
+  useEffect(() => {
+    try {
+      const doc = root && root.ownerDocument;
+      const back = doc && [...doc.querySelectorAll('button, .DialogButton')].find((b: any) => (b.textContent || '').trim() === 'Back');
+      if (back && back.style.order !== '-1') back.style.order = '-1';
+    } catch {}
+  });
   if (!parts) return null;
   const m = META[p];
   const last = p === PAGES - 1;
@@ -580,7 +622,7 @@ function Guide(props: { closeModal?: () => void }) {
     strCancelButtonText: last ? 'Close' : 'Skip',
     onCancel: last ? close : () => (skipped.add(m.title), setP(p + 1)),
     children: (
-      <div key={p}>
+      <div key={p} ref={(el: any) => el && el !== root && setRoot(el)}>
         {m.body()}
         {/* The version, bottom left, level with Steam's buttons (user, 2026-12-09). */}
         <div style={{ position: 'fixed', left: 36, bottom: 30, fontSize: 12, color: '#8b929a', pointerEvents: 'none' }}>weener {VERSION_LABEL}</div>
