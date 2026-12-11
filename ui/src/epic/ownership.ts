@@ -12,12 +12,14 @@ export type Ownership = 'own' | 'switch' | 'purchase';
 
 let active: string | null = null;
 let signedIn = new Set<string>();
+let loaded = false;
 const listeners = new Set<() => void>();
 
 function load(r: any) {
   const list: any[] = (r && r.accounts) || [];
   active = (list.find((a) => a.active) || {}).id || null;
   signedIn = new Set(list.map((a) => a.id));
+  loaded = true;
   listeners.forEach((cb) => cb());
 }
 setTimeout(() => call('accounts.list').then(load).catch(() => {}), 0);
@@ -36,7 +38,9 @@ export function epicOwners(appId: number): string[] {
 }
 
 export function ownership(appId: number): Ownership {
-  if (!active) return 'own'; // accounts not known yet: leave Steam's state alone
+  // Accounts not known yet: leave Steam's state alone. With no Epic account signed in at all, the
+  // games still in the library (installs of a removed account, launcher installs) are nobody's.
+  if (!active) return loaded && signedIn.size === 0 && epicGame(appId) ? 'purchase' : 'own';
   const owners = epicOwners(appId);
   if (owners.includes(active)) return 'own';
   return owners.length ? 'switch' : 'purchase';

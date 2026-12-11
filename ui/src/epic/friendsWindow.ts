@@ -17,7 +17,7 @@ import { epicDnd, setEpicParty, setEpicRequests, setEpicSelfState, setInEpicPart
 import { epicAway, epicOnline, epicPlayingElsewhere, onEpicPresenceChanged } from './social';
 import { anyEpicGameRunning, onLaunchChanged, runningEpicAppId } from './launching';
 import { epicGame, epicGameByName } from './state';
-import { ensureEpicStranger, epicInviteToChat, isEpicWindowActive, resetEpicFriends } from './steamFriendsList';
+import { ensureEpicStranger, epicInviteToChat, isEpicWindowActive, resetEpicFriends, setOverlayChatContext } from './steamFriendsList';
 import { setFortniteFinder } from './steamChat';
 setFortniteFinder(() => epicGameByName('Fortnite'));
 import { epicMessageAlert, isPreparedEpicChat, redrawChatWindows, rescanEpicChats } from './steamChat';
@@ -386,7 +386,7 @@ function showEpicFriends(account: any) {
 // List as a pop-up of the game's overlay browser; the overlay toolbar's Epic Friends button opens
 // the Epic window the same way (target_browser = that overlay's browser), drawn by the same host.
 
-const overlayWindows = new Map<string, { popup: any; target: { win: any; el: any; account: any; container?: any } | null; hidden?: boolean }>();
+const overlayWindows = new Map<string, { popup: any; target: { win: any; el: any; account: any; container?: any } | null; hidden?: boolean; browserInfo?: any }>();
 const overlayListeners = new Set<() => void>();
 /** Redraws the overlay toolbar's Epic Friends button (pressed or not). */
 export function onEpicOverlayChanged(cb: () => void): () => void {
@@ -401,9 +401,53 @@ export function epicFriendsInOverlayOpen(browserInfo: any): boolean {
   const o = browserInfo && overlayWindows.get(overlayKey(browserInfo));
   return !!(o && o.popup && !o.popup.BIsClosed?.() && !o.hidden);
 }
+/** Big Picture is open (its window exists only then). */
+function bigPictureOpen(): boolean {
+  try {
+    const w = (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance;
+    const b = w && (w.BrowserWindow || w.m_BrowserWindow);
+    return !!b && !b.closed;
+  } catch {
+    return false;
+  }
+}
+/**
+ * The desktop overlay's Epic window belongs to the desktop overlay: opened before switching to Big
+ * Picture, it went on showing and hiding with Big Picture's overlay as an empty black box
+ * (second-PC tester, 2026-12-11). Big Picture has its own Epic Friends tab (bigPictureFriends.ts),
+ * so these windows close when Big Picture opens, and the desktop button doesn't open one there.
+ */
+function closeOverlayEpicWindows() {
+  for (const [key, o] of overlayWindows) {
+    try {
+      o.popup.m_popup.SteamClient.Window.SetHideOnClose(false);
+    } catch {}
+    try {
+      o.popup.Close();
+    } catch {}
+    overlayWindows.delete(key);
+  }
+  hostListeners.forEach((cb) => cb());
+  overlayListeners.forEach((cb) => cb());
+}
+setInterval(() => {
+  if (overlayWindows.size && bigPictureOpen()) closeOverlayEpicWindows();
+}, 1500);
+
+// A chat opened from the Epic window inside an overlay opens in that overlay.
+setOverlayChatContext(() => {
+  for (const o of overlayWindows.values()) {
+    try {
+      const w = o.target && o.target.win;
+      if (!o.hidden && w && w.document && w.document.hasFocus() && o.browserInfo) return o.browserInfo;
+    } catch {}
+  }
+  return null;
+});
+
 /** Opens or closes the Epic friends window in a game's overlay. */
 export function toggleEpicFriendsInOverlay(browserInfo: any) {
-  if (!browserInfo) return;
+  if (!browserInfo || bigPictureOpen()) return;
   const key = overlayKey(browserInfo);
   const cur = overlayWindows.get(key);
   // Pressed again: hidden, not closed (like the desktop Epic window), so the next press shows the
@@ -435,7 +479,7 @@ export function toggleEpicFriendsInOverlay(browserInfo: any) {
   ready.finally(() => {
     filledOnce = true;
     const { Base, saved } = found;
-    const entry: { popup: any; target: any; hidden?: boolean } = { popup: null, target: null };
+    const entry: { popup: any; target: any; hidden?: boolean; browserInfo?: any } = { popup: null, target: null, browserInfo };
     class EpicFriendsOverlayPopup extends Base {
       constructor() {
         const params = {

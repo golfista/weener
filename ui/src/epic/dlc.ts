@@ -8,6 +8,7 @@
 
 import { epicGame } from './state';
 import { call } from '../ipc';
+import { nextWindowStart } from './updates';
 import { installSizeByName } from '../patches/installButton';
 import { setEpicDlcToggle } from '../steam/clienthooks';
 
@@ -18,7 +19,10 @@ setEpicDlcToggle((appid, dlcAppid, enabled) => {
   if (d.dlc.installable) {
     // Like Steam: the box keeps the new state at once while the download/removal runs.
     pending.set(dlcAppid, enabled);
-    call('dlc.set', { appName: g.appName, appId: appid, dlc: d.dlc.appName, enable: enabled }).catch((e: any) => {
+    // Like Steam (user, 2026-12-11): it starts at once inside Steam's auto-update hours, otherwise
+    // it waits as UPDATE QUEUED with Steam's UPDATE button.
+    const start = nextWindowStart() <= Math.floor(Date.now() / 1000) + 1;
+    call('dlc.set', { appName: g.appName, appId: appid, dlc: d.dlc.appName, enable: enabled, start }).catch((e: any) => {
       pending.delete(dlcAppid);
       console.warn('[weener] dlc', e);
     });

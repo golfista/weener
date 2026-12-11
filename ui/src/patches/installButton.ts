@@ -90,7 +90,7 @@ export function updateStatus(appId: number): { status: number; percent: number }
   if (job && job.kind === 'update') {
     if (job.state === 'running') return { status: UPDATING, percent: Math.floor(job.percent) };
     if (job.state === 'paused') return { status: UPDATE_PAUSED, percent: Math.floor(job.percent) };
-    if (job.state === 'queued') return { status: UPDATE_QUEUED, percent: Math.floor(job.percent) };
+    if (job.state === 'queued' || job.state === 'scheduled') return { status: UPDATE_QUEUED, percent: Math.floor(job.percent) };
   }
   if (pendingUpdates().some((g) => g.appId === appId)) return { status: UPDATE_REQUIRED, percent: 0 };
   return null;
@@ -258,7 +258,9 @@ function withDevices(overview: any, appId: number): any {
 export const installButtonPatch: JsxPatch = {
   id: 'epic-install-button',
   apply(type, props, key, create) {
-    if (!props || !props.overview || !('bFakeActions' in props) || !('bShowStreamingSelector' in props)) return;
+    // The desktop's button passes both; Big Picture's may pass only one (it kept Steam's Play while
+    // an Epic update ran; user, 2026-12-11).
+    if (!props || !props.overview || !('bFakeActions' in props || 'bShowStreamingSelector' in props) || typeof props.overview.GetPerClientData !== 'function') return;
     const appId = props.overview.appid;
     if (!isEpicApp(appId)) return;
     if (!showsAsInstalled(appId)) prefetchInstallInfo(appId);

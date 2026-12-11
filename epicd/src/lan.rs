@@ -793,7 +793,7 @@ fn send_file(lan: &Lan, state: &State, ch: &mut Channel, level: &Level, p: &Valu
 static UPLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// `root\file` for a manifest file name, refusing anything that would leave the game's folder.
-fn safe_join(root: &Path, file: &str) -> Option<PathBuf> {
+pub(crate) fn safe_join(root: &Path, file: &str) -> Option<PathBuf> {
     let rel = Path::new(file);
     if rel.is_absolute() || file.contains(':') || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
         return None;
@@ -1151,7 +1151,7 @@ mod tests {
 /// files while installing? and updating too"; a damaged Fortnite pak was left by an interrupted
 /// update). legendary checks each downloaded piece but not the finished files. Returns the damaged
 /// files (empty: all good). Progress goes to the job as Steam's Validating.
-pub fn check_written(state: &State, job_id: u64, cfg: &Path, app: &str, since: u64) -> Result<Vec<String>, String> {
+pub fn check_written(state: &State, job_id: u64, cfg: &Path, app: &str, since: u64, pre: Option<&crate::prehash::PreHash>) -> Result<Vec<String>, String> {
     use sha1::Digest;
     use std::io::Read;
     let installed: Value = std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("no install list")?;
@@ -1175,10 +1175,30 @@ pub fn check_written(state: &State, job_id: u64, cfg: &Path, app: &str, since: u
             (m.modified().ok()? >= since).then_some((f, v, p))
         })
         .collect();
+    // Files already hashed while they downloaded (prehash.rs) and unchanged since: only compared.
+    let resume_name = resume_file(cfg, app).file_stem().and_then(|s| s.to_str()).unwrap_or(app).to_string();
+    let mut bad = Vec::new();
+    let (mut early, mut early_bytes) = (0usize, 0u64);
+    let todo: Vec<_> = todo
+        .into_iter()
+        .filter(|(f, (sha, size), p)| match pre.and_then(|pre| pre.hash_of(&resume_name, f, p)) {
+            Some(h) => {
+                if h != *sha {
+                    bad.push((*f).clone());
+                }
+                early += 1;
+                early_bytes += size;
+                false
+            }
+            None => true,
+        })
+        .collect();
+    if early > 0 {
+        crate::log(&format!("{app}: {early} file(s), {} MB, checked while downloading; {} left to check", early_bytes >> 20, todo.len()));
+    }
     let total: u64 = todo.iter().map(|(_, (_, s), _)| *s).sum::<u64>().max(1);
     crate::jobs::with_job(state, job_id, |j| (j.phase = "validating".into(), j.percent = 0.0));
     crate::jobs::publish(state);
-    let mut bad = Vec::new();
     let mut done = 0u64;
     let mut last = std::time::Instant::now();
     let mut buf = vec![0u8; 1 << 20];

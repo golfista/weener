@@ -47,6 +47,9 @@ export interface EpicDownloads {
 }
 
 let steamItems: any[] = [];
+/** Steam's download lists by device, and whether its last call for that device said downloading. */
+const steamGroups = new Map<string, any>();
+const steamGroupBusy = new Map<string, boolean>();
 let steamDownloading = false;
 // Steam's overviews, one per device (remote_client_id "0" = this PC; other ids are the user's
 // other computers, shown in "Managing downloads for"). Epic jobs only touch this PC's.
@@ -514,9 +517,21 @@ export function installClientHooks(): string[] {
     note('Downloads', 'RegisterForDownloadItems', itemListeners.size);
     const reg = orig((isDownloading: boolean, items: any[]) => {
       if (!(window as any).__weenerQuiet) note('Downloads', 'DownloadItems', { isDownloading, n: (items || []).length, sample: (items || [])[0] });
-      steamDownloading = isDownloading;
-      steamItems = items || [];
-      cb(steamDownloading || epic.active, mergedItems());
+      // Steam reports each device in its own call (this PC, then another of the user's devices):
+      // keep every device's list, replacing only the ones in this call. Replacing the whole list
+      // dropped this PC's own download, and Steam's Downloads page then drew no "Downloading data"
+      // or bars for a Steam game (second-PC tester, 2026-12-11).
+      const list: any[] = items || [];
+      if (!list.length) steamGroups.clear();
+      for (const g of list) {
+        const id = String(g && g.remote_client_id != null ? g.remote_client_id : '0');
+        steamGroups.set(id, g);
+        steamGroupBusy.set(id, isDownloading);
+      }
+      steamItems = [...steamGroups.values()];
+      // this PC's own flag (another device downloading doesn't make this PC busy)
+      steamDownloading = steamGroupBusy.get('0') === true;
+      cb(isDownloading || epic.active, mergedItems());
     });
     return { unregister: () => (itemListeners.delete(cb), reg && reg.unregister && reg.unregister()) };
   }));

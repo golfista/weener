@@ -61,7 +61,10 @@ struct Shared {
 /// Steam's offline mode (from the UI): Epic's connections stay down while it is on.
 static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn set_offline(v: bool) {
-    OFFLINE.store(v, std::sync::atomic::Ordering::SeqCst);
+    // (the UI repeats it every minute: logged only when it changes)
+    if OFFLINE.swap(v, std::sync::atomic::Ordering::SeqCst) == v {
+        return;
+    }
     log(&format!("social: Steam is {}", if v { "offline: Epic goes offline too" } else { "online" }));
 }
 /// Steam's away state (from the UI): published as "Away - In Steam".

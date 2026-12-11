@@ -24,7 +24,7 @@ the only page weener adds is **steam settings → weener**, where your epic acco
 and yes, **weener is vibecoded**. so are fortnite and the epic launcher, and you can tell not much effort went into them either. the difference is weener didn't need much effort, **because steam actually works**.
 
 > [!WARNING]
-> **alpha (alpha0.10.02), windows only.** weener is an unofficial project, not made or endorsed by valve or epic
+> **alpha (alpha0.10.03), windows only.** weener is an unofficial project, not made or endorsed by valve or epic
 > games (tim would never). it changes how the steam client runs and talks to epic's services in ways epic doesn't
 > document for other apps (see [epic accounts](#epic-accounts-and-sign-in)). use it at your own risk, and check the
 > [status table](#status) before relying on a feature.

@@ -7,7 +7,7 @@
 // "Wait until I launch the game". Steam's own "download now" button starts one at once.
 
 import { call } from '../ipc';
-import { allEpicGames, type EpicGame } from './state';
+import { allEpicGames, epicJob, type EpicGame } from './state';
 import { gameSettings } from './gameSettings';
 import { steamUpdateWindow } from '../steam/clienthooks';
 
@@ -46,6 +46,11 @@ export function startEpicUpdates(hasJob: (appName: string) => boolean) {
   const started = new Set<string>();
   const tick = () => {
     if (!inWindow(new Date(), steamUpdateWindow())) return;
+    // DLC changes waiting for the update hours start now (like Steam's).
+    for (const g of allEpicGames()) {
+      const j = epicJob(g.appId);
+      if (j && j.state === 'scheduled') call('downloads.resume', { appId: g.appId }).catch(() => {});
+    }
     for (const g of pendingUpdates()) {
       const key = `${g.appName}@${g.lib.latestVersion}`;
       if (started.has(key) || hasJob(g.appName) || !autoUpdates(g)) continue;

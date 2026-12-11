@@ -84,6 +84,27 @@ impl Queue {
         job.id = self.next_id;
         // Replace a finished/failed job for the same game.
         self.jobs.retain(|j| !(j.app_name == job.app_name && (j.state == "done" || j.state == "error")));
+        // Another change of install components: a waiting one takes the new set; while one runs, the
+        // new set waits as a second job after it (a removal made right after another was dropped;
+        // second-PC tester, 2026-12-11).
+        if job.install_tags.is_some() {
+            let same: Vec<usize> = (0..self.jobs.len()).filter(|&i| self.jobs[i].app_name == job.app_name && self.jobs[i].kind == job.kind).collect();
+            if let Some(&i) = same.iter().find(|&&i| self.jobs[i].state != "running") {
+                let e = &mut self.jobs[i];
+                e.install_tags = job.install_tags.clone();
+                // still waiting for the update window unless the new change starts it
+                e.state = if e.state == "scheduled" && job.state == "scheduled" { "scheduled".into() } else { "queued".into() };
+                return e.id;
+            }
+            if let Some(&i) = same.first() {
+                if self.jobs[i].install_tags == job.install_tags {
+                    return self.jobs[i].id;
+                }
+                let id = job.id;
+                self.jobs.push(job);
+                return id;
+            }
+        }
         if let Some(existing) = self.jobs.iter_mut().find(|j| j.app_name == job.app_name && j.kind == job.kind) {
             if existing.state == "paused" {
                 existing.state = "queued".into();
@@ -278,6 +299,20 @@ fn run_job(state: &Arc<State>, id: u64) {
                     return;
                 }
             }
+            // A kept install of a removed account (orphans.rs): no legendary knows it, the files were all.
+            if job.account.is_empty() {
+                crate::orphans::forget(&state.data_dir, &job.app_name);
+                with_job(state, id, |j| {
+                    j.pid = None;
+                    j.finished_at = crate::accounts::now();
+                    j.state = "done".into();
+                    j.percent = 100.0;
+                });
+                log(&format!("job {id} finished: done (kept install removed)"));
+                publish(state);
+                crate::rpc::refresh_library_async(state.clone());
+                return;
+            }
             args.extend(["uninstall".into(), job.app_name.clone(), "--skip-uninstaller".into(), "--keep-files".into()]);
         }
         "move" => {
@@ -311,6 +346,18 @@ fn run_job(state: &Arc<State>, id: u64) {
         }
     }
 
+    // Each file legendary finishes is hashed right away, while the download goes on, so Validating
+    // at the end only reads what's left (prehash.rs).
+    let pre = (job.kind == "install" || job.kind == "update").then(|| crate::prehash::PreHash::start(&cfg, job.base_path.clone()));
+    struct StopPre(Option<std::sync::Arc<crate::prehash::PreHash>>);
+    impl Drop for StopPre {
+        fn drop(&mut self) {
+            if let Some(p) = &self.0 {
+                p.stop();
+            }
+        }
+    }
+    let _stop_pre = StopPre(pre.clone());
     let mut run = match run_legendary(state, id, &args, &cfg, (0, 0)) {
         Ok(r) => r,
         Err(e) => {
@@ -350,7 +397,7 @@ fn run_job(state: &Arc<State>, id: u64) {
     if (job.kind == "install" || job.kind == "update") && run.exit_ok && with_job(state, id, |j| j.state == "running").unwrap_or(false) {
         let since = with_job(state, id, |j| j.started_at).unwrap_or(0);
         for app in &written_apps {
-            match crate::lan::check_written(state, id, &cfg, app, since) {
+            match crate::lan::check_written(state, id, &cfg, app, since, pre.as_deref()) {
                 Ok(bad) if bad.is_empty() => log(&format!("job {id}: {app}: written files checked")),
                 Ok(bad) => {
                     log(&format!("job {id}: {app}: {} damaged file(s) ({}…); repairing", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
@@ -674,7 +721,8 @@ pub fn pause(state: &State, app_id: u64) {
 }
 
 pub fn resume(state: &State, app_id: u64) {
-    if let Some(j) = state.jobs.lock().unwrap().jobs.iter_mut().find(|j| j.app_id == app_id && (j.state == "paused" || j.state == "error")) {
+    // (also a DLC change waiting for Steam's update hours: Steam's UPDATE starts it)
+    if let Some(j) = state.jobs.lock().unwrap().jobs.iter_mut().find(|j| j.app_id == app_id && (j.state == "paused" || j.state == "error" || j.state == "scheduled")) {
         j.state = "queued".into();
         j.error = None;
     }

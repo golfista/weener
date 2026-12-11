@@ -445,25 +445,50 @@ export async function syncLibrary(): Promise<void> {
     const inCollection = new Set((collection.allApps || []).map((a: any) => a.appid));
     const toCollect: any[] = [];
     const ready: { g: any; appId: number }[] = [];
+    // The collection fills as games are added, in batches, not once at the end (second-PC tester,
+    // 2026-12-11: after adding an account with 177 new games, the collection stayed unchanged for 2 min).
+    const target = collection.AsDragDropCollection ? collection.AsDragDropCollection() : collection;
+    let saving: Promise<void> = Promise.resolve();
+    const flush = () => {
+      if (!toCollect.length) return saving;
+      const batch = toCollect.splice(0);
+      saving = saving.then(async () => {
+        try {
+          target.AddApps(batch);
+          await collection.Save();
+        } catch (e) {
+          console.warn('[weener] collection batch', e);
+        }
+      });
+      return saving;
+    };
+    const flushTimer = setInterval(() => void flush(), 1500);
 
     let waitedForSteam = false;
-    // Pass 1: every game in Steam's library and in the collection, right away.
-    for (const g of games) {
+    // Pass 1: every game in Steam's library and in the collection, right away. Games that need a new
+    // shortcut are added several at a time (Steam takes ~200 ms to show each one; one by one, 177 new
+    // games took over two minutes).
+    const fresh: any[] = [];
+    const one = async (g: any, create: boolean) => {
       try {
         // A game needs a name to become a shortcut (second-PC tester, 2026-12-09: launcher games
         // with no title made nameless shortcuts with no id); epicd always sends one now.
-        if (!g.title) continue;
+        if (!g.title) return;
         let entry: ShortcutEntry | undefined = map[g.appName];
         // An entry saved without Steam's app id is no entry.
         if (entry && typeof entry.appId !== 'number') entry = undefined;
         // Steam may still be loading shortcuts (just after a start or a restart): the first known one
         // that's missing gets up to 30 s, later ones 5 s, before it counts as gone and is made again
         // (a second "Fortnite" appeared after a Restart Steam; second-PC tester, 2026-12-09).
-        if (entry && !overview(entry.appId)) {
+        if (!create && entry && !overview(entry.appId)) {
           await waitForOverview(entry.appId, waitedForSteam ? 5000 : 30000);
           waitedForSteam = true;
         }
         if (entry && entry.removed) entry = undefined;
+        if (!create && (!entry || !overview(entry.appId))) {
+          fresh.push(g);
+          return;
+        }
         if (!entry || !overview(entry.appId)) {
           // Steam's AddShortcut(name, exe, arguments, command line): no arguments; the start folder is set after.
           const appId: number = await SteamClient.Apps.AddShortcut(g.title, exe, '', `launch ${g.appName}`);
@@ -485,7 +510,14 @@ export async function syncLibrary(): Promise<void> {
       } catch (e: any) {
         status.errors.push(`${g.title}: ${e && e.message ? e.message : e}`);
       }
+    };
+    try {
+      for (const g of games) await one(g, false);
+      await pool(fresh, 8, (g) => one(g, true));
+    } finally {
+      clearInterval(flushTimer);
     }
+    await flush();
     // Leftover weener shortcuts: same name as an Epic game, pointing at weener's epicd.exe, but not
     // the one weener recorded for it (a sync cut off between AddShortcut and saving its id left one
     // with no launch options). Removed, as only weener makes shortcuts to epicd.exe.
@@ -517,11 +549,6 @@ export async function syncLibrary(): Promise<void> {
         status.errors.push(`${appName}: ${e && e.message ? e.message : e}`);
       }
     }
-    if (toCollect.length) {
-      const target = collection.AsDragDropCollection ? collection.AsDragDropCollection() : collection;
-      target.AddApps(toCollect);
-      await collection.Save();
-    }
 
     // Pass 2: artwork and icons, a few games at a time.
     await pool(ready, 4, async ({ g, appId }) => {
@@ -537,7 +564,7 @@ export async function syncLibrary(): Promise<void> {
     // pages show them at once; others load when their page is opened.
     const played = ready.filter(({ g }) => g.installed || g.epicPlaytime);
     await pool(played, 2, async ({ g }) => loadAchievements(g.appName));
-    status.last = { at: Date.now(), games: games.length, added: toCollect.length };
+    status.last = { at: Date.now(), games: games.length, added: fresh.length };
   } finally {
     status.running = false;
   }

@@ -211,13 +211,15 @@ function toSteam(jobs: any[], remote?: { history: any[]; uploads: any[] }) {
   const items = visible.map((j) => {
     const done = j.state === 'done';
     const eta = j.state === 'running' ? j.etaSecs : -1;
+    // a DLC change waiting for the update hours sits in Scheduled, like Steam's
+    const waiting = j.state === 'scheduled';
     return {
       appid: j.appId,
       active: j.state === 'running',
       paused: j.state === 'paused',
       completed: done,
-      deferred_time: 0,
-      queue_index: done ? -1 : queue++,
+      deferred_time: waiting ? nextWindowStart() : 0,
+      queue_index: done || waiting ? -1 : queue++,
       update_result: j.state === 'error' ? 2 : 0,
       update_error: j.error || '',
       completed_time: j.finishedAt || 0,

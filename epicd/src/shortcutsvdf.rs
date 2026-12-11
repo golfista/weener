@@ -115,6 +115,24 @@ pub fn entries(top: &[(String, Node)]) -> Vec<(u32, String, String)> {
     v
 }
 
+/// A shortcut's list icon path ("icon"), by app id; None when there's no such shortcut.
+pub fn icon_of(top: &[(String, Node)], appid: u32) -> Option<String> {
+    for (_, n) in top {
+        if let Node::Map(list) = n {
+            for (_, e) in list {
+                if let Node::Map(f) = e {
+                    let get = |k: &str| f.iter().find(|(x, _)| x.eq_ignore_ascii_case(k)).map(|(_, v)| v);
+                    if !matches!(get("appid"), Some(Node::Int(n)) if *n == appid) {
+                        continue;
+                    }
+                    return Some(match get("icon") { Some(Node::Str(s)) => String::from_utf8_lossy(s).into_owned(), _ => String::new() });
+                }
+            }
+        }
+    }
+    None
+}
+
 /// weener's own shortcuts in one Steam account's shortcuts.vdf: (AppName, appid), read from what
 /// each shortcut launches (Exe ends in epicd.exe, LaunchOptions "launch <AppName>"). Every Steam
 /// account has its own shortcuts and ids; weener's data\shortcuts.json is shared by all of them, so

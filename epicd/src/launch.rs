@@ -108,6 +108,11 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
             "{title} is still installed by the Epic Games Launcher.\n\nSign in to an Epic account that owns it in the WEENER tab: weener takes it over by itself, or use WEENER → Setup guide to move it into a Steam library. Nothing is downloaded again."
         ));
     }
+    if game["installed"]["source"].as_str() == Some("orphan") {
+        return Err(format!(
+            "{title} belongs to an Epic account that isn't signed in on this PC.\n\nSign in to an Epic account that owns it in Steam Settings → weener (nothing is downloaded again), or buy it on the Epic Games Store."
+        ));
+    }
     let installer = game["installed"]["accountId"].as_str().ok_or_else(|| format!("{title} isn't installed yet. Press Install on its page in Steam."))?;
     // Linux: Easy Anti-Cheat games need EAC Linux v2's requirements; say which one is missing.
     crate::eac::check_before_launch(app, title)?;
@@ -455,7 +460,7 @@ enum Direction {
 }
 
 /// Runs `legendary sync-saves` one way and records the outcome in `data\cloud\<app>.json`
-/// (`{ lastSync, direction, ok, message }`), which the game page reads for Steam's cloud
+/// (`{ lastSync, direction, ok, message, state }`, cloud.rs), which the game page reads for Steam's cloud
 /// status. A failed sync never blocks playing (like Steam Cloud's "play anyway").
 /// Turned off by `"cloudSync": false` in `data\settings.json` (Settings → Epic Games).
 fn cloud_sync(legendary: &Legendary, cfg: &Path, data: &Path, app: &str, dir: Direction) -> bool {
@@ -470,21 +475,24 @@ fn cloud_sync(legendary: &Legendary, cfg: &Path, data: &Path, app: &str, dir: Di
     // (Testing: an empty `data\launch\<AppName>.cloudfail` file makes the next sync fail once,
     // recorded like a real failure.)
     let forced = data.join("launch").join(format!("{}.cloudfail", file_name(app)));
-    let (ok, message) = if std::fs::remove_file(&forced).is_ok() {
-        (false, "(test failure)".to_string())
+    use crate::cloud::Found;
+    let (ok, message, found) = if std::fs::remove_file(&forced).is_ok() {
+        (false, "(test failure)".to_string(), Found::Unknown)
     } else {
-        match legendary.run(cfg, &["sync-saves", flag, app]) {
-            Ok(o) if o.ok => (true, String::new()),
-            Ok(o) => (false, last_error(&o.stderr)),
-            Err(e) => (false, e),
+        // --accept-path: a game whose save folder isn't set yet gets the one legendary computes
+        // (with -y alone legendary skipped every such game and the sync counted as done; cloud.rs).
+        match legendary.run(cfg, &["sync-saves", flag, "--accept-path", app]) {
+            Ok(o) if o.ok => {
+                // The newer side is what this sync moves; a save folder legendary can't work out stays unknown.
+                let unknown = crate::cloud::parse(&o.stderr).into_iter().any(|(a, f)| a == app && f == Found::Unknown);
+                (true, String::new(), if unknown { Found::Unknown } else { Found::Synced })
+            }
+            Ok(o) => (false, last_error(&o.stderr), Found::Unknown),
+            Err(e) => (false, e, Found::Unknown),
         }
     };
     log(&format!("cloud sync {name} for {app}: ok={ok} {message}"));
-    let dirp = data.join("cloud");
-    let _ = std::fs::create_dir_all(&dirp);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let rec = serde_json::json!({ "lastSync": now, "direction": name, "ok": ok, "message": message });
-    let _ = std::fs::write(dirp.join(format!("{app}.json")), rec.to_string());
+    crate::cloud::record_sync(data, app, name, ok, &message, found);
     ok
 }
 

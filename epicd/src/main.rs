@@ -9,6 +9,7 @@
 
 mod accounts;
 mod avatar;
+mod cloud;
 mod art;
 mod cdp;
 mod dev;
@@ -23,7 +24,9 @@ mod legendary;
 mod libscan;
 mod links;
 mod news;
+mod orphans;
 mod played;
+mod prehash;
 mod prereqs;
 mod prices;
 mod presetid;
@@ -61,7 +64,7 @@ use serde_json::{Value, json};
 use cdp::Cdp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The version as weener shows it: "alpha0.10.02" for 0.10.2-alpha (user, 2026-12-09).
+/// The version as weener shows it: "alpha0.10.03" for 0.10.3-alpha (user, 2026-12-09).
 pub fn version_label() -> String {
     label_of(VERSION)
 }
@@ -633,6 +636,6 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "alpha0.10.02");
+        assert_eq!(super::version_label(), "alpha0.10.03");
     }
 }

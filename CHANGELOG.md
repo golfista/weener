@@ -5,6 +5,57 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## alpha0.10.03 (0.10.3-alpha), 11 december 2026
+
+### steam cloud, like a steam game
+- **cloud status no longer says "unknown".** weener now checks every installed game's saves against epic's cloud (when
+  steam starts, every hour, and when you open a game it hasn't checked yet), and the play bar says what a steam game
+  would: **up to date**, **out of sync**, **checking**, or **sync failed**. nothing moves during a check.
+- **steam's retry works on epic games**: click an out of sync or failed cloud status and steam's own dialog syncs the
+  saves for real, newer side wins.
+- **fix: some games' saves were never synced.** a game whose save folder legendary hadn't been told yet was skipped on
+  every sync, while weener counted it as done. legendary now sets the folder it works out from the game's own data,
+  like the epic launcher does. those games show out of sync until their next play or a retry.
+
+### removing an epic account, like steam
+- **installed games stay** when you remove the account that owned them, with steam's **purchase** button (it opens the
+  epic store page). sign in to an account that owns one and it's taken over in place, nothing downloaded. you can
+  still uninstall them without an account.
+
+### downloads and installs
+- **files are checked as each one finishes downloading**, instead of all at the end in steam's validating step.
+- **dlc and install-component changes wait for steam's auto-update hours**, like a steam game's (update queued, steam's
+  update button, scheduled in downloads), and start by themselves inside those hours.
+- a second component change made while one waits or runs is no longer dropped; fortnite's components no longer show
+  twice in properties → dlc when two epic accounts have it.
+- **fix: a steam game's download page showed no "downloading data" or graph** while weener was loaded (steam's
+  download lists are kept per device now).
+- the launcher import's moves show steam's **move content dialog** in settings → storage, so the main window stays
+  usable; one move at a time, like steam (another move answers "busy"); the progress bar fills (it stayed empty, also
+  in storage's own move dialog).
+
+### library
+- **adding an account with lots of games is much faster**: games go into steam 8 at a time and the epic games
+  collection fills as they arrive (177 games took over 2 minutes).
+- library refreshes no longer pile up after a sign-in.
+- **fix: fortnite and some other games showed steam's generic icon** on a pc where their shortcut had no icon set.
+
+### friends and status
+- your epic status ("playing <game> on steam", steam's offline mode) is sent again every minute, so a weener restart
+  no longer leaves only "in steam" until the game changes.
+- an epic chat opened from the epic friends window inside a game's overlay opens in that overlay.
+- big picture: the desktop overlay's epic friends window closes when big picture opens (it showed as a black box).
+
+### big picture
+- the play button follows epic updates (it kept saying play while an epic update ran).
+- the weener updates row is built like steam's software updates row, same button width; "last checked just now."
+
+### first-start guide
+- the creator code page has an **apply** button: fortnite.com checks the code (green check if it's found, red x if
+  not). back is on the left of next and skip.
+
+---
+
 ## alpha0.10.02 (0.10.2-alpha), 10 december 2026
 
 ### updates

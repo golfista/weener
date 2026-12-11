@@ -35,11 +35,14 @@ setInterval(() => {
     const app = (window as any).App;
     off = !!(app && typeof app.BIsOfflineMode === 'function' && app.BIsOfflineMode());
   } catch {}
-  if (off !== steamOffline) {
+  // (told again every minute too: a restarted epicd starts online)
+  if (off !== steamOffline || Date.now() - offlineSentAt > 60_000) {
     steamOffline = off;
+    offlineSentAt = Date.now();
     call('social.offline', { offline: off }).catch(() => {});
   }
 }, 3000);
+let offlineSentAt = 0;
 
 // Steam's state as Steam shows it (Away, Snooze, including Steam's own automatic idle-away; user,
 // 2026-12-09: "it will show idle when steam auto idles") shows as "Away - In Steam" on Epic. epicd
@@ -95,11 +98,15 @@ setInterval(() => {
     const steamGame = running.find((a) => a && Number(a.appid) && !isEpicApp(Number(a.appid)));
     if (steamGame) name = String(steamGame.display_name || '');
   } catch {}
-  if (name !== steamGame) {
+  // Told again every minute too: a restarted epicd (an update, a crash) forgot the game and
+  // published only "In Steam" until the game changed (user, 2026-12-11).
+  if (name !== steamGame || Date.now() - steamGameSentAt > 60_000) {
     steamGame = name;
+    steamGameSentAt = Date.now();
     call('social.steamGame', { name }).catch(() => {});
   }
 }, 5000);
+let steamGameSentAt = 0;
 
 // Our own account playing on another device (Fortnite on a console, phone, another PC): the Epic
 // pill goes green like for an Epic game here.

@@ -6,6 +6,7 @@ import { mobxTrace } from './debug/mobxTrace'; // first: hooks MobX before Steam
 import { mobxRecoveries, startMobxGuard } from './steam/mobxGuard';
 import { openGuide, startOnboarding } from './pages/Onboarding';
 import { showMoveContent } from './epic/moveDialog';
+import { epicCloudStatus } from './epic/cloud';
 import './epic/creatorCode';
 import { startControllerSupport } from './epic/controller';
 import { startFortniteOverlayPosition } from './epic/fortniteOverlay';
@@ -98,6 +99,7 @@ import { VERSION_LABEL as VERSION } from './version';
     mobxRecoveries,
     openGuide,
     showMoveContent,
+    epicCloudStatus,
     openWeenerSettings,
     settingsParts,
     setPatchesOff,
@@ -221,7 +223,27 @@ import { VERSION_LABEL as VERSION } from './version';
       steamLogin();
       startEpicAppCalls();
       startEpicLaunches();
-      const resync = () => syncLibrary().then(loadLibrary).catch((e) => console.error('[weener] sync failed', e));
+      // weener's own view of the library first (downloads, installs, Play), then Steam's shortcuts.
+      // A change that arrives during a sync runs one more sync after it instead of being dropped
+      // (an account added mid-sync left its games out until the next change).
+      let syncing = false;
+      let again = false;
+      const resync = () => {
+        if (syncing) return void (again = true);
+        syncing = true;
+        loadLibrary()
+          .catch(() => {})
+          .then(() => syncLibrary())
+          .then(() => loadLibrary())
+          .catch((e) => console.error('[weener] sync failed', e))
+          .finally(() => {
+            syncing = false;
+            if (again) {
+              again = false;
+              resync();
+            }
+          });
+      };
       on('library.changed', resync);
       // Art can change at the source without any library change (new Steam/SteamGridDB art).
       setInterval(resync, 6 * 3600 * 1000);

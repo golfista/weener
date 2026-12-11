@@ -24,6 +24,7 @@ import { epicInstallSize, epicUninstalling, uninstalledView } from './installBut
 import { steamReact } from '../steam/modules';
 import { openInSteamBrowser } from '../steam/router';
 import { call } from '../ipc';
+import { JobAware } from './jobAware';
 
 declare const appStore: any;
 declare const appDetailsStore: any;
@@ -108,7 +109,7 @@ export function epicDetails(details: any): any {
           case 'bCloudEnabledForApp':
             return !!lib.cloudSaves && s.cloudSync !== false;
           case 'eCloudStatus':
-            return lib.cloudSaves && inst ? (s.cloudSync === false ? 1 : epicCloudStatus(g.appName)) : Reflect.get(target, prop, receiver);
+            return lib.cloudSaves && inst ? (s.cloudSync === false ? 1 : epicCloudStatus(g.appName, true)) : Reflect.get(target, prop, receiver);
           case 'nCloudProgressPercent':
             return undefined;
           case 'eAutoUpdateValue':
@@ -350,6 +351,9 @@ export const propertiesPatch: JsxPatch = {
       const inDialog = (scope !== null && plainFunction(type)) || cloudStatComponent(type);
       if (props.details[DETAILS] && !inDialog) return;
       const next = { ...props, details: epicDetails(props.details) };
+      // The play bar's cloud status redraws when a check or sync ends (Out of sync → Up to date).
+      // (a fresh props object each time: with the same one React skips the redraw)
+      if (cloudStatComponent(type)) return create(JobAware, { render: () => create(scopedComponent(type), { ...next }) }, key);
       return create(inDialog ? scopedComponent(type) : type, next, key);
     }
     if ('appId' in props && isEpicApp(Number(props.appId)) && propertiesComponent(type)) {

@@ -16,7 +16,8 @@ export interface EpicJob {
   appId: number;
   appName: string;
   kind: string;
-  state: 'queued' | 'running' | 'paused' | 'done' | 'error';
+  /** scheduled: a DLC change waiting for Steam's update hours (Steam's UPDATE starts it) */
+  state: 'queued' | 'scheduled' | 'running' | 'paused' | 'done' | 'error';
   percent: number;
   /** An update: the installed build it started from. */
   fromVersion?: string;

@@ -341,6 +341,12 @@ export function isOpeningEpicChat(): boolean {
   return epicChatOpening;
 }
 
+/** The browser context of an in-game overlay whose Epic friends window is in front, if any. */
+let overlayChatContext: () => any = () => null;
+export function setOverlayChatContext(fn: () => any) {
+  overlayChatContext = fn;
+}
+
 /** Opens Steam's own chat window for an Epic friend (prepared so it talks to Epic). */
 export function openEpicChatInSteam(epicId: string, open?: () => void) {
   const aid = fakeAccountId(epicId);
@@ -352,7 +358,9 @@ export function openEpicChatInSteam(epicId: string, open?: () => void) {
   const app = (window as any).g_FriendsUIApp;
   // Steam's own call (as its friend rows make it): the default browser context, so chats open as
   // tabs of Steam's chat window.
-  const ctx = (app.UIStore && app.UIStore.GetAllBrowserContexts && app.UIStore.GetAllBrowserContexts()[0]) || { m_unPID: 0, m_nBrowserID: -1 };
+  // From the Epic friends window inside a game's overlay: that overlay, like Steam's own list does
+  // (the desktop's context opened a second chat window outside the game; user, 2026-12-11).
+  const ctx = overlayChatContext() || (app.UIStore && app.UIStore.GetAllBrowserContexts && app.UIStore.GetAllBrowserContexts()[0]) || { m_unPID: 0, m_nBrowserID: -1 };
   try {
     openingEpic(() => app.ShowFriendChatDialog(ctx, aid, true));
   } catch (e) {

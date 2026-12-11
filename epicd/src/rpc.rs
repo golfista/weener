@@ -265,6 +265,15 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 accts.remove(&id);
                 accts.save()?;
             }
+            // Its installed games stay in the library (Steam's Purchase button until an owner signs in).
+            let others: Vec<std::path::PathBuf> = {
+                let a = state.accounts.lock().unwrap();
+                a.list.iter().map(|x| a.config_dir(&x.id)).collect()
+            };
+            let kept = crate::orphans::keep_from(&state.data_dir, &cfg, &others, &read_library(state));
+            if kept > 0 {
+                log(&format!("account removed: {kept} installed game(s) kept in the library"));
+            }
             let _ = std::fs::remove_dir_all(&cfg);
             state.emit("accounts.changed", accounts_json(state));
             refresh_library_async(state.clone());
@@ -707,7 +716,18 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 let _ = std::fs::write(&file, map.to_string());
             }
             // Per Steam account: each has its own grid folder (art::applied_for).
-            Ok(art::pending(&art, &art::applied_for(&map[app], acct, &grid, app_id), &grid, app_id))
+            let mut applied = art::applied_for(&map[app], acct, &grid, app_id);
+            // The shortcut has no list icon at all (Steam's generic one): weener's goes back on,
+            // even if it was applied before (second-PC tester, 2026-12-11: 11 shortcuts, among them
+            // Fortnite, had an empty icon field; a seeded shortcut has none).
+            let vdf = grid.parent().map(|c| c.join("shortcuts.vdf"));
+            let icon = vdf.and_then(|f| std::fs::read(f).ok()).and_then(|b| crate::shortcutsvdf::parse(&b).ok()).and_then(|top| crate::shortcutsvdf::icon_of(&top, app_id as u32));
+            if icon.is_some_and(|i| i.trim().is_empty()) {
+                if let Some(m) = applied.as_object_mut() {
+                    m.remove("icon");
+                }
+            }
+            Ok(art::pending(&art, &applied, &grid, app_id))
         }
         // Per-game settings Steam's Properties pages edit for Epic games
         // (data\gamesettings.json: { AppName: { launchOptions, cloudSync, autoUpdate, … } }).
@@ -755,7 +775,18 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                     out.insert(app, v);
                 }
             }
-            Ok(Value::Object(out))
+            Ok(json!({ "records": Value::Object(out), "checking": crate::cloud::checking() }))
+        }
+        // Checks every installed game's saves against Epic's cloud (cloud.rs), at most every 2 minutes.
+        "cloud.check" => {
+            crate::cloud::check_async(state.clone(), 120);
+            Ok(json!(crate::cloud::checking()))
+        }
+        // Steam's Retry on an Epic game's cloud status: a real sync.
+        "cloud.sync" => {
+            let app = p["appName"].as_str().ok_or("appName missing")?.to_string();
+            crate::cloud::sync_now(state.clone(), app)?;
+            Ok(json!(true))
         }
         // weener's own settings (WEENER → Settings): datasettings.json.
         "settings.get" => Ok(std::fs::read_to_string(state.data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))),
@@ -853,7 +884,13 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             // An install component (sdl.rs): the game itself is updated to the new set of components.
             if let Some(comp) = dlc["component"].as_str() {
                 let entry = crate::sdl::cached(&state.data_dir, base_app).ok_or("This game's components aren't known yet")?;
-                let mut chosen: std::collections::BTreeSet<String> = game["dlcs"].as_array().into_iter().flatten().filter(|d| d["installed"].as_bool() == Some(true)).filter_map(|d| d["component"].as_str().map(str::to_string)).collect();
+                // Start from the set a waiting or running component change will leave, else from
+                // what's installed (two ticks in a row both count).
+                let pending = state.jobs.lock().unwrap().jobs.iter().rev().find(|j| j.app_name == base_app && j.kind == "update" && j.install_tags.is_some() && j.state != "done" && j.state != "error").and_then(|j| j.install_tags.clone());
+                let mut chosen: std::collections::BTreeSet<String> = match pending {
+                    Some(t) => crate::sdl::installed(&entry, &t),
+                    None => game["dlcs"].as_array().into_iter().flatten().filter(|d| d["installed"].as_bool() == Some(true)).filter_map(|d| d["component"].as_str().map(str::to_string)).collect(),
+                };
                 if enable {
                     chosen.insert(comp.to_string());
                 } else {
@@ -863,6 +900,11 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 let title = game["title"].as_str().unwrap_or(base_app).to_string();
                 let mut job = jobs::new_job(base_app, &title, app_id, &account, "update", None);
                 job.install_tags = Some(tags);
+                // Like Steam (user, 2026-12-11): a DLC change is an update that starts by itself
+                // inside Steam's auto-update hours, otherwise it waits (UPDATE QUEUED + UPDATE).
+                if p["start"].as_bool() == Some(false) {
+                    job.state = "scheduled".into();
+                }
                 let id = state.jobs.lock().unwrap().add(job);
                 log(&format!("components of {base_app}: {} {}", if enable { "add" } else { "remove" }, dlc["title"].as_str().unwrap_or(comp)));
                 state.emit("downloads.state", jobs::snapshot(state));
@@ -872,7 +914,10 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 return Err("This DLC has nothing to install".into());
             }
             let title = dlc["title"].as_str().unwrap_or(dlc_app).to_string();
-            let job = jobs::new_job(dlc_app, &title, app_id, &account, if enable { "install" } else { "uninstall" }, None);
+            let mut job = jobs::new_job(dlc_app, &title, app_id, &account, if enable { "install" } else { "uninstall" }, None);
+            if p["start"].as_bool() == Some(false) {
+                job.state = "scheduled".into();
+            }
             let id = state.jobs.lock().unwrap().add(job);
             log(&format!("DLC {title} for {base_app}: {}", if enable { "install" } else { "remove" }));
             state.emit("downloads.state", jobs::snapshot(state));
@@ -884,7 +929,9 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let lib = read_library(state);
             let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).cloned().unwrap_or(json!({}));
             let title = game["title"].as_str().unwrap_or(app).to_string();
-            let account = game["installed"]["accountId"].as_str().map(str::to_string).or_else(|| owning_account(state, app)).ok_or("Sign in to an Epic account that owns this game first")?;
+            // A kept install no signed-in account owns can still be uninstalled (Steam allows it too).
+            let orphan_uninstall = method == "games.uninstall" && game["installed"]["source"].as_str() == Some("orphan");
+            let account = game["installed"]["accountId"].as_str().map(str::to_string).or_else(|| owning_account(state, app)).or_else(|| orphan_uninstall.then(String::new)).ok_or("Sign in to an Epic account that owns this game first")?;
             let kind = match method {
                 "downloads.install" => "install",
                 "games.verify" => "verify",
@@ -1463,8 +1510,30 @@ pub fn mark_installs_now(state: &State) {
     }
 }
 
+/// A refresh asked for while one runs becomes one more refresh after it, not one each: each
+/// game's install-component list arriving in the background asked for its own (second-PC tester,
+/// 2026-12-11: six full refreshes ~6 s apart after an account sign-in, each holding the library
+/// lock the UI's shortcut saves wait on).
+static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REFRESH_AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn refresh_library_async(state: Arc<State>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if REFRESHING.swap(true, SeqCst) {
+        REFRESH_AGAIN.store(true, SeqCst);
+        return;
+    }
     std::thread::spawn(move || {
+        refresh_library_once(state.clone());
+        REFRESHING.store(false, SeqCst);
+        if REFRESH_AGAIN.swap(false, SeqCst) {
+            refresh_library_async(state);
+        }
+    });
+}
+
+fn refresh_library_once(state: Arc<State>) {
+    {
         state.emit("library.refreshing", json!(true));
         match refresh_library(&state) {
             Ok(lib) => {
@@ -1504,11 +1573,20 @@ pub fn refresh_library_async(state: Arc<State>) {
                     // Refreshes the library itself when done.
                     return import_from_launcher(&state, &pending);
                 }
+                // Installed games of a removed account that a signed-in account owns: registered
+                // with it in place (nothing downloaded).
+                let orphans: Vec<(String, String, Vec<String>)> = crate::orphans::pending(&lib).into_iter().filter(|(app, _, _)| AUTO_IMPORTED.lock().unwrap().insert(format!("orphan:{app}"))).collect();
+                if !orphans.is_empty() {
+                    return import_orphans(&state, &orphans);
+                }
                 // Real disk usage (legendary reports the full manifest, including optional
                 // content that may not be installed): measured once per path+version.
                 if update_disk_sizes(&state) {
                     state.emit("library.changed", read_library(&state));
                 }
+                // Steam's cloud status for every installed game, like Steam Cloud's own check
+                // (at start and with the hourly refresh; cloud.rs).
+                crate::cloud::check_async(state.clone(), 600);
             }
             Err(e) => {
                 log(&format!("library refresh failed: {}", e.chars().take(300).collect::<String>()));
@@ -1516,7 +1594,7 @@ pub fn refresh_library_async(state: Arc<State>) {
                 state.emit("accounts.changed", accounts_json(&state));
             }
         }
-    });
+    }
 }
 
 pub fn dir_size(path: &std::path::Path) -> u64 {
@@ -1732,6 +1810,12 @@ fn refresh_library_inner(state: &State) -> Result<Value, String> {
             }
             let Some(app) = i["app_name"].as_str() else { continue };
             if let Some(entry) = games.get_mut(app) {
+                // A game registered with two accounts (a launch as the other owner registers it
+                // there too): the active account's registration wins, whichever is read last.
+                let active_id = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
+                if acct.id.as_str() != active_id.as_deref().unwrap_or_default() && entry["installed"]["accountId"].as_str().is_some() && entry["installed"]["accountId"].as_str() == active_id.as_deref() {
+                    continue;
+                }
                 entry["installed"] = json!({
                     "accountId": acct.id,
                     "path": i["install_path"],
@@ -1750,11 +1834,15 @@ fn refresh_library_inner(state: &State) -> Result<Value, String> {
                         }
                     });
                 }
+                // Each component once: a second account's registration replaces the first's
+                // (Fortnite's components were listed twice in Properties → DLC; second-PC tester, 2026-12-11).
                 for d in crate::sdl::dlc_entries(&state.data_dir, app, &tags) {
                     if !entry["dlcs"].is_array() {
                         entry["dlcs"] = json!([]);
                     }
-                    entry["dlcs"].as_array_mut().unwrap().push(d);
+                    let list = entry["dlcs"].as_array_mut().unwrap();
+                    list.retain(|x| x["appName"] != d["appName"]);
+                    list.push(d);
                 }
             }
         }
@@ -1794,6 +1882,8 @@ fn refresh_library_inner(state: &State) -> Result<Value, String> {
             });
         }
     }
+    // Installed games of removed accounts (orphans.rs).
+    crate::orphans::merge(&state.data_dir, &mut games);
     // The store's developer and release date (links.rs cache) over legendary's seller and listing date.
     for (app, g) in games.iter_mut() {
         let Some(info) = crate::links::cached_info(&state.data_dir, app) else { continue };
@@ -1974,6 +2064,28 @@ fn import_from_launcher(state: &Arc<State>, apps: &[String]) {
             Ok(o) if o.ok => state.emit("launcher.import", json!({ "appName": app, "state": "done" })),
             Ok(o) => state.emit("launcher.import", json!({ "appName": app, "state": "error", "message": legendary::last_error(&o.stderr) })),
             Err(e) => state.emit("launcher.import", json!({ "appName": app, "state": "error", "message": e })),
+        }
+    }
+    refresh_library_async(state.clone());
+}
+
+/// Kept installs (orphans.rs) registered with an owning account, the active one first.
+fn import_orphans(state: &Arc<State>, list: &[(String, String, Vec<String>)]) {
+    let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
+    for (app, dir, owners) in list {
+        let account = active.clone().filter(|a| owners.contains(a)).unwrap_or_else(|| owners[0].clone());
+        let cfg = state.accounts.lock().unwrap().config_dir(&account);
+        let result = {
+            let _guard = state.library_lock.lock().unwrap();
+            state.legendary.run(&cfg, &["import", app, dir, "--with-dlcs"])
+        };
+        match result {
+            Ok(o) if o.ok => {
+                log(&format!("{app}: registered again with a signed-in owner"));
+                crate::orphans::forget(&state.data_dir, app);
+            }
+            Ok(o) => log(&format!("{app}: couldn't register the kept install: {}", legendary::last_error(&o.stderr))),
+            Err(e) => log(&format!("{app}: couldn't register the kept install: {e}")),
         }
     }
     refresh_library_async(state.clone());
