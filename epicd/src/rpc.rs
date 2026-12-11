@@ -937,6 +937,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 "checking": checking,
                 "lastCheck": last.map(|(at, err)| json!({ "at": at, "error": err })),
                 "dev": state.weener_dir.join("dev").exists(),
+                "available": crate::update::available().map(|v| json!({ "version": v, "label": crate::label_of(&v) })),
                 "enabled": crate::update::ENABLED,
             }))
         }

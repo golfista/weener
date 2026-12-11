@@ -294,10 +294,32 @@ pub fn check_state() -> (bool, Option<(u64, Option<String>)>) {
     (CHECKING.load(std::sync::atomic::Ordering::SeqCst), LAST_CHECK.lock().unwrap().clone())
 }
 
-/// Checks now, in the background (when Steam checks for its own updates). True when it started.
+/// The newest release a developer install's check found, when newer than what runs (it never
+/// downloads or applies anything: developer installs are updated by reinstalling).
+static AVAILABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn available() -> Option<String> {
+    AVAILABLE.lock().unwrap().clone()
+}
+
+/// Checks now, in the background (when Steam checks for its own updates, or Check for updates).
+/// On a developer install it only looks at the newest release (user, 2026-12-10: "make it show
+/// check for updates in there" in Big Picture). True when it started.
 pub fn check_now(paths: Paths, current: &'static str, dev: bool) -> bool {
-    if !ENABLED || dev || !cfg!(windows) || CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if !ENABLED || !cfg!(windows) || CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return false;
+    }
+    if dev {
+        std::thread::spawn(move || {
+            let r = getter(current)(LATEST_RELEASE).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string())).map(|v| v["tag_name"].as_str().unwrap_or_default().trim_start_matches('v').to_string());
+            if let Ok(tag) = &r {
+                *AVAILABLE.lock().unwrap() = Some(tag.clone()).filter(|t| newer(t, current));
+            }
+            note_check(&r.map(|_| ()));
+            CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        let _ = paths;
+        return true;
     }
     let Some(key) = PUBLIC_KEY else {
         CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);

@@ -611,7 +611,25 @@ export function Updates(props: { steam?: boolean } = {}) {
   const when = (at: number) => new Date(at * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   if (!s) return null;
   const title = props.steam ? 'weener Updates' : 'Updates';
-  if (s.dev || !s.enabled) return <Field label={title} description="This is a developer install: weener doesn't update itself." />;
+  if (!s.enabled) return <Field label={title} description="weener's own updates are off in this build." />;
+  // a developer install checks too, but only tells: it's updated by reinstalling
+  if (s.dev) {
+    const l = s.lastCheck;
+    const text = s.checking
+      ? 'Checking for updates…'
+      : s.available
+        ? `weener ${s.available.label} is out. This is a developer install: update it by reinstalling.`
+        : l && !l.error
+          ? (props.steam ? steamText('Settings_Updates_UpToDate', 'Up to date: last checked %1$s').replace('%1$s', ago(l.at)) : `weener is up to date (checked ${when(l.at)}).`) + ' Developer install.'
+          : l && l.error
+            ? "Couldn't check. Developer install: it doesn't update itself."
+            : "This is a developer install: weener doesn't update itself.";
+    return (
+      <ButtonRow label={title} description={text} disabled={!!s.checking} onClick={() => void check()}>
+        {steamText('Settings_Updates_CheckForUpdates', 'Check For Updates')}
+      </ButtonRow>
+    );
+  }
   if (s.staged)
     return (
       <ButtonRow label={`weener ${s.staged.label} is ready`} description="Restart Steam to update. Nothing restarts until you do." onClick={() => void restartSteam()}>
