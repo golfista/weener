@@ -150,10 +150,17 @@ export class Live extends DurableObject<Env> {
     const shown = this.shownGames();
     const peaks = sql.exec<{ key: string; title: string | null; art: string | null; peak: number; at: number }>(`SELECT key, title, art, peak, at FROM peaks`).toArray();
     const allTime = peaks.find((p) => p.key === '*');
-    const games = new Map<string, { game: string; title: string; art: string | null; now: number; peak24: number; peak: number }>();
-    for (const p of peaks) if (p.key !== '*' && shown.has(p.key)) games.set(p.key, { game: p.key, title: p.title || p.key, art: p.art, now: 0, peak24: peak24[p.key] || 0, peak: p.peak });
+    // the last 14 days' peaks per game (the home page's sparklines and trending list) and when each game was first listed
+    const today = Math.floor(Date.now() / DAY);
+    const recent = new Map<number, Record<string, number>>();
+    for (const d of sql.exec<{ day: number; games: string }>(`SELECT day, games FROM daily WHERE day > ?`, today - 14).toArray()) recent.set(d.day, JSON.parse(d.games));
+    const spark = (id: string) => Array.from({ length: 14 }, (_, i) => (recent.get(today - 13 + i) || {})[id] || 0);
+    const since = new Map(sql.exec<{ game: string; since: number }>(`SELECT game, since FROM listed`).toArray().map((r) => [r.game, r.since] as [string, number]));
+    type Row = { game: string; title: string; art: string | null; now: number; peak24: number; peak: number; peakAt: number | null; since: number | null; spark: number[] };
+    const games = new Map<string, Row>();
+    for (const p of peaks) if (p.key !== '*' && shown.has(p.key)) games.set(p.key, { game: p.key, title: p.title || p.key, art: p.art, now: 0, peak24: peak24[p.key] || 0, peak: p.peak, peakAt: p.at, since: since.get(p.key) ?? null, spark: spark(p.key) });
     for (const g of c.games) {
-      const e = games.get(g.game) || { game: g.game, title: g.title || g.game, art: g.art, now: 0, peak24: 0, peak: 0 };
+      const e = games.get(g.game) || { game: g.game, title: g.title || g.game, art: g.art, now: 0, peak24: 0, peak: 0, peakAt: null, since: since.get(g.game) ?? null, spark: spark(g.game) };
       e.now = g.n;
       e.peak24 = Math.max(e.peak24, g.n);
       e.peak = Math.max(e.peak, g.n);

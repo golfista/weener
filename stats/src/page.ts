@@ -1,7 +1,9 @@
 // The public page, laid out like SteamDB's charts (user, 2026-12-10: "almost 1:1 but with egs games";
 // colours, sizes and layout measured from steamdb.info/charts and a game's charts page). weener's own
-// name, icon and code; nothing of SteamDB's is copied. Two views in one page:
-//   #            Epic charts: concurrent weener users (online / in-game) and the most played games
+// name, icon and code; nothing of SteamDB's is copied. Three views in one page:
+//   #            home, like SteamDB's: a headline and four panels (most played, trending with 7-day
+//                sparklines, new on weener, record peaks)
+//   #charts      Epic charts: concurrent weener users (online / in-game) and the most played games
 //   #game=<id>   one game: players right now, 24-hour and all-time peak, the chart with zoom
 //                buttons, and a monthly breakdown
 // Reads /api/now every 15 s and /api/game for a game. Titles are set as text, never as HTML.
@@ -87,12 +89,38 @@ export const PAGE = `<!DOCTYPE html>
   .month .up { color: var(--up); } .month .down { color: var(--down); }
   .back { display: inline-block; margin: 4px 0 6px; }
   footer { color: var(--muted); font-size: 12px; line-height: 18px; margin-top: 30px; border-top: 1px solid #2c3442; padding-top: 12px; }
+  /* home */
+  .hero h1 { display: block; font-size: 40px; line-height: 46px; font-weight: 700; margin: 18px 0 8px; background: linear-gradient(-70deg, #a2facf, #64acff); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .hero p { font-size: 16px; line-height: 22px; margin: 0 0 10px; max-width: 600px; }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 26px; }
+  .pills a { color: var(--link); border: 1px solid rgba(255,255,255,.2); border-radius: 6px; padding: 0 10px; font-size: 13px; font-weight: 700; line-height: 22px; }
+  .pills a:hover { text-decoration: none; background: rgba(255,255,255,.06); }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .card { background: #1d232e; border-radius: 6px; padding: 8px 10px 10px; }
+  .card table td, .card table th { padding: 0 6px; }
+  .card th { height: 32px; font-weight: 700; color: var(--white); font-size: 13px; text-align: center; width: 96px; white-space: nowrap; }
+  .card th.t { text-align: left; width: auto; padding-left: 0; }
+  .card th.t a { color: var(--white); font-size: 19px; font-weight: 400; }
+  .card tr.r { height: 40px; border-top: 1px solid rgb(41,46,61); }
+  .card tr.r:hover { background: rgba(255,255,255,.04); }
+  .card td.i { width: 115px; padding: 0 8px 0 0; }
+  .card td.i img, .card td.i .none { display: block; width: 107px; height: 40px; object-fit: cover; }
+  .card td.i .none { background: linear-gradient(135deg, #2a3442, #1b222c); color: var(--muted); font-size: 11px; display: grid; place-items: center; }
+  .card td.n a { color: var(--white); }
+  .card td.v { text-align: center; width: 92px; }
+  .card td.g { color: var(--lime); }
+  .card td.note { color: var(--muted); font-style: italic; text-align: center; }
+  .card td.sp { width: 92px; text-align: center; }
+  .card td.sp svg { width: 84px; height: 26px; vertical-align: middle; }
+  .card .empty { color: var(--muted); text-align: center; padding: 18px 0; }
   [hidden] { display: none !important; }
   @media (max-width: 720px) {
     .bar nav, .search { display: none; }
     .mp td.cap, .mp th.cap { display: none; }
     .mp td.rank { width: 40px; }
     .stats { flex-wrap: wrap; } .stats img { display: none; } .stats .s b { font-size: 22px; }
+    .grid { grid-template-columns: 1fr; } .hero h1 { font-size: 30px; line-height: 36px; }
+    .card td.i { width: 80px; } .card td.i img, .card td.i .none { width: 74px; height: 28px; }
   }
 </style>
 </head>
@@ -100,11 +128,26 @@ export const PAGE = `<!DOCTYPE html>
 <div class="bar"><div class="in">
   <a class="logo" href="#"><svg viewBox="0 0 24 24" aria-hidden="true"><defs><mask id="wface"><g fill="#fff"><rect x="2.5" y="15" width="19" height="6.5" rx="3.25"/><rect x="4.75" y="10.25" width="14.5" height="6" rx="3"/><rect x="7.25" y="6" width="9.5" height="5.5" rx="2.75"/><path d="M10.6 6.6C10.4 4.6 11.7 3.2 13.9 2.4c-.5 1 0 1.9.8 2.5.9.7.8 1.6.3 2.1z"/></g><circle cx="9.7" cy="13.1" r="1.25" fill="#000"/><circle cx="14.3" cy="13.1" r="1.25" fill="#000"/><path d="M8.4 17.4h7.2c-.4 1.8-1.9 2.9-3.6 2.9s-3.2-1.1-3.6-2.9z" fill="#000"/></mask></defs><rect width="24" height="24" fill="currentColor" mask="url(#wface)"/></svg>weener</a>
   <label class="search"><input id="q" type="search" placeholder="Search..." autocomplete="off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg></label>
-  <nav><a href="#">Charts</a><a href="https://golfista.github.io/weener/">Download</a><a href="https://github.com/golfista/weener/blob/main/ROADMAP.md">Roadmap</a><a href="https://github.com/golfista/weener">GitHub</a></nav>
+  <nav><a href="#charts">Charts</a><a href="https://golfista.github.io/weener/">Download</a><a href="https://github.com/golfista/weener/blob/main/ROADMAP.md">Roadmap</a><a href="https://github.com/golfista/weener">GitHub</a></nav>
   <a class="love" href="https://github.com/sponsors/golfista"><svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 21s-7.5-4.6-9.6-9.2C.9 8.4 3 4.5 6.7 4.5c2.1 0 3.6 1.2 4.3 2.4h2c.7-1.2 2.2-2.4 4.3-2.4 3.7 0 5.8 3.9 4.3 7.3C19.5 16.4 12 21 12 21z"/></svg>Support us</a>
 </div></div>
 
-<main class="wrap" id="home">
+<main class="wrap" id="homeView">
+  <div class="hero">
+    <h1>Every Epic game played through weener.</h1>
+    <p>weener stats is a free, open tracker of the Epic Games Store games people play through weener, Epic Games inside Steam. Live player counts, trends and history since day one, kept current every 5 minutes.</p>
+    <div class="pills"><a href="https://golfista.github.io/weener/">What is weener?</a><a href="#charts">Epic Games Charts</a><a href="https://github.com/golfista/weener/blob/main/ROADMAP.md">Roadmap</a><a href="https://github.com/golfista/weener">GitHub</a></div>
+  </div>
+  <div class="grid">
+    <div class="card"><table><thead><tr><th class="t" colspan="2"><a href="#charts">Most Played Games →</a></th><th>Players Now</th><th>24h Peak</th></tr></thead><tbody id="hMost"></tbody></table></div>
+    <div class="card"><table><thead><tr><th class="t" colspan="2"><a href="#charts">Trending Games →</a></th><th>Last 7 days</th><th>Players Now</th></tr></thead><tbody id="hTrend"></tbody></table></div>
+    <div class="card"><table><thead><tr><th class="t" colspan="2"><a href="#charts">New on weener →</a></th><th>24h Peak</th><th>First seen</th></tr></thead><tbody id="hNew"></tbody></table></div>
+    <div class="card"><table><thead><tr><th class="t" colspan="2"><a href="#charts">Record Peaks →</a></th><th>All-Time Peak</th><th>Set</th></tr></thead><tbody id="hRecord"></tbody></table></div>
+  </div>
+  <footer class="foot"></footer>
+</main>
+
+<main class="wrap" id="home" hidden>
   <h1>Epic Games Charts <span class="by">by weener</span></h1>
   <div class="info">Live player counts for every Epic Games Store game played through weener, including historic data since day one.<br>We update the numbers every 5 minutes. Only installs that share anonymous usage stats are counted.</div>
   <div class="sec"><h2>Concurrent weener Users</h2><div class="nums"><b class="on" id="online">–</b> Online <b class="in" id="playing">–</b> In-Game</div></div>
@@ -124,7 +167,7 @@ export const PAGE = `<!DOCTYPE html>
 </main>
 
 <main class="wrap" id="gameView" hidden>
-  <a class="back" href="#">← Epic Games Charts</a>
+  <a class="back" href="#charts">← Epic Games Charts</a>
   <h1 id="gTitle"></h1>
   <div class="sec"><h2 class="big">Epic charts</h2></div>
   <div class="stats">
@@ -309,6 +352,42 @@ function games() {
   });
 }
 
+function spark(vals) {
+  var ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 84 26');
+  var v = vals.slice(-7), max = Math.max(1, Math.max.apply(null, v));
+  var d = v.map(function (n, i) { return (i ? 'L' : 'M') + (i * 14).toFixed(1) + ' ' + (24 - (n / max) * 22).toFixed(1); }).join(' ');
+  var a = document.createElementNS(ns, 'path'); a.setAttribute('d', d + ' L84 26 L0 26 Z'); a.setAttribute('fill', 'rgba(163,207,6,.15)'); svg.appendChild(a);
+  var p = document.createElementNS(ns, 'path'); p.setAttribute('d', d); p.setAttribute('fill', 'none'); p.setAttribute('stroke', '#a3cf06'); p.setAttribute('stroke-width', '2'); p.setAttribute('stroke-linejoin', 'round'); svg.appendChild(p);
+  return svg;
+}
+function homeRows(id, list, cells, empty) {
+  var body = document.getElementById(id);
+  body.textContent = '';
+  if (!list.length) { var tr0 = el('tr'); var td0 = el('td', 'empty', empty); td0.colSpan = 4; tr0.appendChild(td0); body.appendChild(tr0); return; }
+  list.slice(0, 15).forEach(function (g) {
+    var tr = el('tr', 'r');
+    var i = el('td', 'i'); var la = el('a'); la.href = '#game=' + encodeURIComponent(g.game); la.appendChild(art(g.art)); i.appendChild(la); tr.appendChild(i);
+    var n = el('td', 'n'); var a = el('a', '', g.title); a.href = '#game=' + encodeURIComponent(g.game); n.appendChild(a); tr.appendChild(n);
+    cells(g).forEach(function (c) { tr.appendChild(c); });
+    body.appendChild(tr);
+  });
+}
+function home() {
+  if (!last) return;
+  var gs = last.games.map(function (g) { var s = g.spark.slice(); s[s.length - 1] = Math.max(s[s.length - 1], g.now); return Object.assign({}, g, { spark: s }); });
+  var td = function (cls, text) { return el('td', 'v ' + cls, text); };
+  homeRows('hMost', gs.slice().sort(function (a, b) { return b.now - a.now || b.peak24 - a.peak24; }), function (g) { return [td('g', fmt(g.now)), td('', fmt(g.peak24))]; }, 'No games yet.');
+  // trending: the last two days against the five before them
+  var trend = gs.map(function (g) {
+    var s = g.spark, recent = (s[12] + s[13]) / 2, before = s.slice(7, 12).reduce(function (x, y) { return x + y; }, 0) / 5;
+    return { g: g, score: (recent - before) / (before + 2) };
+  }).filter(function (x) { return x.score > 0; }).sort(function (a, b) { return b.score - a.score; }).map(function (x) { return x.g; });
+  homeRows('hTrend', trend, function (g) { var c = el('td', 'sp'); c.appendChild(spark(g.spark)); return [c, td('g', fmt(g.now))]; }, 'Nothing trending yet.');
+  homeRows('hNew', gs.filter(function (g) { return g.since; }).sort(function (a, b) { return b.since - a.since; }), function (g) { return [td('g', fmt(g.peak24)), td('', ago(g.since))]; }, 'No games yet.');
+  homeRows('hRecord', gs.slice().sort(function (a, b) { return b.peak - a.peak; }), function (g) { return [td('g', fmt(g.peak)), td('', g.peakAt ? ago(g.peakAt) : '–')]; }, 'No games yet.');
+}
+
 function nowOf(id) { var g = last && last.games.filter(function (x) { return x.game === id; })[0]; return g ? g.now : 0; }
 
 function months() {
@@ -359,10 +438,16 @@ function showGame() {
 }
 
 async function route() {
-  var m = location.hash.match(/^#game=(.+)$/);
-  document.getElementById('home').hidden = !!m;
+  var m = location.hash.match(/^#game=(.+)$/), charts = location.hash === '#charts';
+  document.getElementById('homeView').hidden = !!m || charts;
+  document.getElementById('home').hidden = !charts;
   document.getElementById('gameView').hidden = !m;
-  if (!m) { picked = null; gameData = null; document.title = 'Epic Games Charts · Live Player Counts · weener'; draw('main'); return; }
+  if (!m) {
+    picked = null; gameData = null;
+    if (charts) { document.title = 'Epic Games Charts · Live Player Counts · weener'; draw('main'); }
+    else { document.title = 'weener stats · every Epic game played through weener'; home(); }
+    return;
+  }
   picked = decodeURIComponent(m[1]);
   window.scrollTo(0, 0);
   try {
@@ -378,13 +463,13 @@ async function load() {
     last = await (await fetch('/api/now', { cache: 'no-store' })).json();
     document.getElementById('online').textContent = fmt(last.online);
     document.getElementById('playing').textContent = fmt(last.playing);
-    games();
+    games(); home();
     if (!picked) draw('main'); else showGame();
   } catch (e) {}
 }
 
 document.getElementById('filter').oninput = games;
-document.getElementById('q').oninput = function () { if (picked) location.hash = ''; document.getElementById('filter').value = this.value; games(); };
+document.getElementById('q').oninput = function () { if (location.hash !== '#charts') location.hash = '#charts'; document.getElementById('filter').value = this.value; games(); };
 window.addEventListener('hashchange', route);
 window.addEventListener('resize', function () { draw(picked ? 'game' : 'main'); });
 zoomBar('main');

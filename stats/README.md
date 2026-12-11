@@ -8,7 +8,7 @@ The public page showing how many people use weener right now and which Epic game
 - `GET /api/now` — live numbers, per-game players now / 24-hour peak / all-time peak, the last two days in 5-minute
   points and every day's peak since the first day (history is never deleted).
 - `GET /api/game?id=<AppName>` — one listed game's chart: its 5-minute points (two days) and daily peaks (all time).
-- `GET /` — the page (`src/page.ts`, laid out like SteamDB's charts: `#` the charts list, `#game=<AppName>` a game), refreshed every 15 s.
+- `GET /` — the page (`src/page.ts`, laid out like SteamDB's: `#` the home page (most played, trending with 7-day sparklines, new on weener, record peaks), `#charts` the charts list, `#game=<AppName>` a game), refreshed every 15 s.
 
 A game appears on the page once two different installs have reported it, and stays listed from then on. Installs
 that miss two beats drop out.
