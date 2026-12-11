@@ -17,7 +17,7 @@ git fetch -q public main 2>/dev/null || true
 parent="$(git rev-parse -q --verify refs/remotes/public/main || true)"
 # Folders that stay private (user, 2026-12-10: "code for the server will be closed sourced"):
 # the stats service lives only in weener-dev.
-PRIVATE=(stats)
+PRIVATE=(stats site-proxy)
 tmpindex="$(mktemp)"
 trap 'rm -f "$tmpindex"' EXIT
 GIT_INDEX_FILE="$tmpindex" git read-tree HEAD
