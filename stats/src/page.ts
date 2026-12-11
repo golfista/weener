@@ -51,31 +51,36 @@ export const PAGE = `<!DOCTYPE html>
 <header><div class="wrap"><h1>weener stats</h1><span>Epic Games inside Steam</span><div class="live"><i></i>live</div></div></header>
 <main class="wrap">
   <div class="cards">
-    <div class="card"><small>Online now</small><b id="online">–</b></div>
-    <div class="card"><small>Playing through weener</small><b id="playing">–</b></div>
-    <div class="card"><small>24-hour peak</small><b id="peak24">–</b></div>
-    <div class="card"><small>All-time peak</small><b id="peak">–</b></div>
+    <div class="card"><small>Active in weener</small><b id="online">–</b></div>
+    <div class="card"><small>Active players in games</small><b id="playing">–</b></div>
+    <div class="card"><small>24-hour peak in weener</small><b id="peak24">–</b></div>
+    <div class="card"><small>All-time peak in weener</small><b id="peak">–</b></div>
   </div>
   <div class="head">
-    <h2 id="mainTitle">Users online</h2>
+    <h2 id="mainTitle">Active in weener</h2>
     <div class="ranges" id="ranges">
       <button data-r="48h">48 hours</button><button data-r="30d">30 days</button><button data-r="all" class="on">All time</button>
     </div>
   </div>
   <div class="chart"><svg id="chart" viewBox="0 0 1000 200" preserveAspectRatio="none"></svg><div class="axis"><span id="chartFrom"></span><span id="chartTo"></span></div></div>
   <div id="game" hidden>
-    <div class="head"><h2 id="gameTitle"></h2><span class="axis" id="gamePeak"></span></div>
+    <div class="head"><h2 id="gameTitle"></h2></div>
+    <div class="cards">
+      <div class="card"><small>Active players now</small><b id="gNow">–</b></div>
+      <div class="card"><small>24-hour peak</small><b id="g24">–</b></div>
+      <div class="card"><small>All-time peak</small><b id="gPeak">–</b></div>
+    </div>
     <div class="chart"><svg id="gameChart" viewBox="0 0 1000 200" preserveAspectRatio="none"></svg><div class="axis"><span id="gameChartFrom"></span><span id="gameChartTo"></span></div></div>
   </div>
   <div class="head"><h2>Most played through weener</h2></div>
   <table>
-    <thead><tr><th>#</th><th>Game</th><th>Players now</th><th>24-hour peak</th><th>All-time peak</th></tr></thead>
+    <thead><tr><th>#</th><th>Game</th><th>Active players</th><th>24-hour peak</th><th>All-time peak</th></tr></thead>
     <tbody id="games"><tr><td class="empty" colspan="5">Loading…</td></tr></tbody>
   </table>
   <footer>
     Counted from weener installs that share anonymous usage stats (on by default, a switch in Steam Settings → weener).
     Each install sends a random id that changes every day, weener's version and the Epic game it is running, every 5 minutes.
-    No account names, ids or addresses are kept. A game is listed once two installs have played it. History is kept since day one:
+    Active means weener (or the game) sent a heartbeat in the last 11 minutes. No account names, ids or addresses are kept. A game is listed once two installs have played it. History is kept since day one:
     a point every 5 minutes for the last two days, and each day's peak for all time. Click a game for its own chart.<br>
     weener by <a href="https://golfista.zip">golfista</a>. Not affiliated with Valve or Epic Games.
   </footer>
@@ -146,12 +151,17 @@ function nowOf(game) {
 function drawGame() {
   if (!pickedData) return;
   document.getElementById('game').hidden = false;
-  document.getElementById('gameTitle').textContent = pickedData.title + ': players through weener';
-  document.getElementById('gamePeak').textContent = 'all-time peak ' + fmt(pickedData.peak) + (pickedData.peakAt ? ' on ' + when(pickedData.peakAt, false) : '');
+  const row = last && last.games.find((x) => x.game === picked);
+  document.getElementById('gameTitle').textContent = pickedData.title + ': active players through weener';
+  document.getElementById('gNow').textContent = fmt(nowOf(picked));
+  document.getElementById('g24').textContent = fmt(row ? row.peak24 : 0);
+  document.getElementById('gPeak').textContent = fmt(Math.max(pickedData.peak, row ? row.peak : 0));
+  document.getElementById('gPeak').title = pickedData.peakAt ? 'on ' + when(pickedData.peakAt, false) : '';
   chart('gameChart', pickedData, nowOf(picked));
 }
 async function pick(game) {
   picked = game;
+  history.replaceState(null, '', '#game=' + encodeURIComponent(game));
   if (last) games(last.games);
   try {
     pickedData = await (await fetch('/api/game?id=' + encodeURIComponent(game), { cache: 'no-store' })).json();
@@ -182,6 +192,8 @@ async function load() {
 }
 load();
 setInterval(load, 15000);
+// a shared link to one game: #game=<AppName>
+if (location.hash.indexOf('#game=') === 0) pick(decodeURIComponent(location.hash.slice(6)));
 </script>
 </body>
 </html>`;
