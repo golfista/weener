@@ -281,6 +281,10 @@ never your account id, your name, your friends or your address. turning the swit
 so (only weener's version: no id, no proof, no game), so the page can count how many people opted out; after that,
 nothing is sent at all.
 
+the setup also sends one message when it finishes installing or uninstalling (only what happened: a new install, an
+update or a reinstall, or an uninstall and whether you kept your settings, plus weener's version; no id), unless you
+turned stats off. the author uses these counts, with github's download counts, on a private page.
+
 apart from that, weener connects to:
 - **epic's services**, with your own login: library, downloads (through legendary), cloud saves, play time,
   achievements, friends, status, chat, parties, store pages and prices, wallet balance.

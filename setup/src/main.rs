@@ -234,11 +234,28 @@ fn step(js: &dyn Fn(String), label: &str, pct: f64, detail: &str) {
     js(format!("weener.step({}, {pct:.1}, {})", serde_json::json!(label), serde_json::json!(detail)));
 }
 
+/// The stats page's install/uninstall count (user, 2026-12-10, for the private dashboard): one small
+/// message when setup finishes, `{ type, kind | keep, v }`, no id. Not sent when the person switched
+/// stats off (settings.json `shareStats: false`), nor in --demo. Errors are ignored.
+const STATS_EVENT: &str = "https://stats.cantv.us/event";
+
+fn stats_off(weener: &Path) -> bool {
+    std::fs::read_to_string(weener.join("data").join("settings.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).is_some_and(|v| v["shareStats"] == serde_json::json!(false))
+}
+
+fn report(event: serde_json::Value) {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).user_agent(format!("weener-setup/{VERSION}")).build().new_agent();
+    let _ = agent.post(STATS_EVENT).header("Content-Type", "application/json").send(event.to_string());
+}
+
 fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, String> {
     if EPICD.is_empty() || LOADER.is_empty() {
         return Err("this setup was built without weener's files. download it again from github.".into());
     }
     let weener = steam.join("weener");
+    // what kind of install this is, for the count: over a working install, back after an uninstall
+    // that kept the data, or new
+    let kind = if weener.join("epicd.exe").exists() { "update" } else if weener.join("data").exists() { "returning" } else { "new" };
     let dll = steam.join("secur32.dll");
     if dll.exists() && !is_weeners_loader(&dll) {
         return Err("your steam folder has a secur32.dll that isn't weener's. setup won't replace another program's file.".into());
@@ -318,12 +335,16 @@ fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, Stri
     // 7. Steam again.
     step(js, "starting steam", 100.0, "");
     let _ = Command::new(steam.join("steam.exe")).spawn();
+    if !stats_off(&weener) {
+        report(serde_json::json!({ "type": "install", "kind": kind, "v": version }));
+    }
     Ok(if version != VERSION { format!("weener {version} (the newest). steam is starting: a short guide opens to sign in to epic.") } else { "steam is starting. a short guide opens to sign in to epic.".into() })
 }
 
 fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Result<(), String> {
     let steam = steam.ok_or("steam wasn't found, so there's nothing to remove from it.")?;
     let weener = steam.join("weener");
+    let counted = !stats_off(&weener); // read before the settings are removed
     step(js, "closing steam", 10.0, "it comes back at the end");
     close_steam(steam)?;
     step(js, "removing weener", 45.0, "");
@@ -353,6 +374,9 @@ fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Resu
     sys::delete_key(OLD_INNO_KEY);
     step(js, "starting steam", 100.0, "");
     let _ = Command::new(steam.join("steam.exe")).spawn();
+    if counted {
+        report(serde_json::json!({ "type": "uninstall", "keep": keep_data, "v": VERSION }));
+    }
     Ok(())
 }
 
