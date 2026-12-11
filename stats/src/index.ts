@@ -10,8 +10,11 @@
 // Nothing else: no account ids, names or IP addresses are stored. The request's address is only
 // counted in memory (a few ids per address and hour) to keep the numbers honest.
 //
-// One Durable Object ("live") holds the current heartbeats in its SQLite storage; every 5 minutes
-// an alarm drops installs that stopped beating and keeps a snapshot, and the page reads GET /api/now.
+// One Durable Object ("live") keeps the current heartbeats in memory and saves an install's heartbeat
+// only when it is new, switches game, or was last saved 9 minutes ago (about a third of the database
+// writes of saving every one); Cloudflare unloads an idle object, so the list is read back from the
+// database when it starts. Every 5 minutes an alarm drops installs that stopped beating and saves a
+// snapshot, and the page reads GET /api/now.
 // History is kept forever (user, 2026-12-10: "needs to count unlimited time"): a point every 5 minutes
 // for the last two days, and one row per day (the day's peak, overall and per game) for all time.
 // A game shows on the page once at least two installs have reported it, and stays listed from then on.
@@ -26,7 +29,8 @@ export interface Env {
 const BEAT_EVERY = 5 * 60 * 1000;
 const GONE_AFTER = 11 * 60 * 1000; // two missed beats
 const DETAIL_DAYS = 2; // 5-minute points kept this long; daily rows are kept forever
-const SEEN_DAYS = 30; // how long a report counts toward listing a game
+const SEEN_DAYS = 30;
+const SAVE_EVERY = 9 * 60 * 1000; // under GONE_AFTER, so a reloaded list still counts every active install // how long a report counts toward listing a game
 const DAY = 86_400_000;
 const MIN_REPORTERS = 2;
 
@@ -54,6 +58,8 @@ export class Live extends DurableObject<Env> {
   /** Ids seen per address this hour (memory only, never stored). */
   private perAddress = new Map<string, Set<string>>();
   private hour = 0;
+  /** The current heartbeats, by install id; `saved` is when the row in `beats` was last written. */
+  private live = new Map<string, Beat & { last: number; saved: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -65,6 +71,9 @@ export class Live extends DurableObject<Env> {
       sql.exec(`CREATE TABLE IF NOT EXISTS seen (game TEXT, id TEXT, day INTEGER, PRIMARY KEY (game, id))`);
       sql.exec(`CREATE TABLE IF NOT EXISTS daily (day INTEGER PRIMARY KEY, peak INTEGER, playing INTEGER, games TEXT)`);
       sql.exec(`CREATE TABLE IF NOT EXISTS listed (game TEXT PRIMARY KEY, since INTEGER)`);
+      const since = Date.now() - GONE_AFTER;
+      for (const r of sql.exec<{ id: string; v: string; game: string | null; title: string | null; art: string | null; last: number }>(`SELECT id, v, game, title, art, last FROM beats WHERE last > ?`, since).toArray())
+        this.live.set(r.id, { id: r.id, v: r.v, game: r.game, title: r.title, art: r.art, last: r.last, saved: r.last });
       if ((await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now() + BEAT_EVERY);
     });
   }
@@ -80,9 +89,13 @@ export class Live extends DurableObject<Env> {
     ids.add(b.id);
     this.perAddress.set(address, ids);
     const now = Date.now();
-    const sql = this.ctx.storage.sql;
-    sql.exec(`INSERT OR REPLACE INTO beats (id, v, game, title, art, last) VALUES (?, ?, ?, ?, ?, ?)`, b.id, b.v, b.game, b.title, b.art, now);
-    if (b.game) sql.exec(`INSERT OR REPLACE INTO seen (game, id, day) VALUES (?, ?, ?)`, b.game, b.id, Math.floor(now / DAY));
+    const prev = this.live.get(b.id);
+    const entry = { ...b, last: now, saved: prev ? prev.saved : 0 };
+    if (!prev || prev.game !== b.game || now - prev.saved >= SAVE_EVERY) {
+      this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO beats (id, v, game, title, art, last) VALUES (?, ?, ?, ?, ?, ?)`, b.id, b.v, b.game, b.title, b.art, now);
+      entry.saved = now;
+    }
+    this.live.set(b.id, entry);
     return true;
   }
 
@@ -104,22 +117,34 @@ export class Live extends DurableObject<Env> {
 
   private current() {
     const since = Date.now() - GONE_AFTER;
-    const sql = this.ctx.storage.sql;
-    const online = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM beats WHERE last > ?`, since).one().n;
     const shown = this.shownGames();
-    const games = sql
-      .exec<{ game: string; title: string | null; art: string | null; n: number }>(`SELECT game, MAX(title) AS title, MAX(art) AS art, COUNT(*) AS n FROM beats WHERE last > ? AND game IS NOT NULL GROUP BY game ORDER BY n DESC`, since)
-      .toArray()
-      .filter((g) => shown.has(g.game));
-    const playing = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM beats WHERE last > ? AND game IS NOT NULL`, since).one().n;
+    let online = 0, playing = 0;
+    const per = new Map<string, { game: string; title: string | null; art: string | null; n: number }>();
+    for (const b of this.live.values()) {
+      if (b.last <= since) continue;
+      online++;
+      if (!b.game) continue;
+      playing++;
+      const g = per.get(b.game) || { game: b.game, title: null, art: null, n: 0 };
+      g.n++;
+      g.title = g.title || b.title;
+      g.art = g.art || b.art;
+      per.set(b.game, g);
+    }
+    const games = [...per.values()].filter((g) => shown.has(g.game)).sort((a, b) => b.n - a.n);
     return { online, playing, games };
   }
 
   async alarm(): Promise<void> {
     const now = Date.now();
     const sql = this.ctx.storage.sql;
-    sql.exec(`DELETE FROM beats WHERE last <= ?`, now - GONE_AFTER);
-    sql.exec(`DELETE FROM seen WHERE day < ?`, Math.floor(now / DAY) - SEEN_DAYS);
+    for (const [id, b] of this.live) if (b.last <= now - GONE_AFTER) this.live.delete(id);
+    sql.exec(`DELETE FROM beats WHERE last <= ?`, now - 2 * GONE_AFTER);
+    // who played what today, for listing a game once two installs have played it (one row per install
+    // and game a day: ids change daily)
+    const today = Math.floor(now / DAY);
+    for (const b of this.live.values()) if (b.game) sql.exec(`INSERT OR IGNORE INTO seen (game, id, day) VALUES (?, ?, ?)`, b.game, b.id, today);
+    sql.exec(`DELETE FROM seen WHERE day < ?`, today - SEEN_DAYS);
     sql.exec(`INSERT OR IGNORE INTO listed (game, since) SELECT game, ? FROM seen GROUP BY game HAVING COUNT(DISTINCT id) >= ?`, now, MIN_REPORTERS);
     const c = this.current();
     sql.exec(`INSERT OR REPLACE INTO history (at, online, playing, games) VALUES (?, ?, ?, ?)`, now, c.online, c.playing, JSON.stringify(Object.fromEntries(c.games.map((g) => [g.game, g.n]))));
@@ -130,7 +155,7 @@ export class Live extends DurableObject<Env> {
     peak('*', null, c.online);
     for (const g of c.games) {
       peak(g.game, g.title, g.n);
-      if (g.art || g.title) sql.exec(`UPDATE peaks SET art = COALESCE(?, art), title = COALESCE(?, title) WHERE key = ?`, g.art, g.title, g.game);
+      if (g.art || g.title) sql.exec(`UPDATE peaks SET art = COALESCE(?, art), title = COALESCE(?, title) WHERE key = ? AND (art IS NOT COALESCE(?, art) OR title IS NOT COALESCE(?, title))`, g.art, g.title, g.game, g.art, g.title);
     }
     await this.ctx.storage.setAlarm(now + BEAT_EVERY);
   }
