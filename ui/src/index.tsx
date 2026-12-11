@@ -5,6 +5,7 @@
 import { mobxTrace } from './debug/mobxTrace'; // first: hooks MobX before Steam creates it (debug flag only)
 import { mobxRecoveries, startMobxGuard } from './steam/mobxGuard';
 import { openGuide, startOnboarding } from './pages/Onboarding';
+import { showMoveContent } from './epic/moveDialog';
 import './epic/creatorCode';
 import { startControllerSupport } from './epic/controller';
 import { startFortniteOverlayPosition } from './epic/fortniteOverlay';
@@ -96,6 +97,7 @@ import { VERSION_LABEL as VERSION } from './version';
     mobxTrace,
     mobxRecoveries,
     openGuide,
+    showMoveContent,
     openWeenerSettings,
     settingsParts,
     setPatchesOff,

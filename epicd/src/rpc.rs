@@ -605,6 +605,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 }
                 let lib = read_library(&state);
                 let mut queued = 0;
+                let mut moved_ids: Vec<u64> = Vec::new();
                 // What the import did, for WEENER's "Undo import" (user, 2026-12-09): the backup,
                 // the startup value and each game's folder before the move.
                 let mut journal = json!({ "at": crate::accounts::now(), "backup": backup.map(|d| d.to_string_lossy().to_string()), "runValue": run_value, "removedStartup": startup, "games": [] });
@@ -622,12 +623,15 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                         continue; // already in that library
                     }
                     match dispatch(&state, "games.move", &json!({ "appName": app, "appId": app_id, "basePath": base })) {
-                        Ok(_) => queued += 1,
+                        Ok(_) => {
+                            queued += 1;
+                            moved_ids.push(*app_id);
+                        }
                         Err(e) => log(&format!("launcher migrate: couldn't move {app}: {e}")),
                     }
                 }
                 log(&format!("launcher migrate: {} game(s), {queued} move(s) queued", games.len()));
-                state.emit("launcher.migrated", json!({ "games": games.len(), "moves": queued }));
+                state.emit("launcher.migrated", json!({ "games": games.len(), "moves": queued, "movedAppIds": moved_ids }));
             });
             Ok(json!({ "started": true }))
         }

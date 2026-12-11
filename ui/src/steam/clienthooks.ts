@@ -255,6 +255,8 @@ export interface EpicAppCalls {
   actionDetails(actionId: number): any | null;
   /** Steam's Storage "Move": move the Epic game to the library folder with this index. */
   move(appid: number, folderIndex: number): Promise<number>;
+  /** True while an Epic move runs or waits. */
+  moveActive(): boolean;
 }
 let appCalls: EpicAppCalls | null = null;
 export function setEpicAppCalls(c: EpicAppCalls) {
@@ -262,7 +264,13 @@ export function setEpicAppCalls(c: EpicAppCalls) {
 }
 
 const moveListeners = new Set<Fn>();
-/** Reports an Epic move to Steam's move dialog (eError 20 = moving, 0 = done, other = failed). */
+/** A Steam game being moved right now (from Steam's own move progress; eError 20 = still moving). */
+let steamMoving: { appid: number; at: number } | null = null;
+/** True while Steam itself moves one of its games (a stale report counts for 30 s at most). */
+export function steamMoveActive(): boolean {
+  return !!steamMoving && Date.now() - steamMoving.at < 30_000;
+}
+/** Reports an Epic move to Steam's move dialog (eError 20 = moving, 0 = done, other = failed; flProgress 0-100 like Steam's). */
 export function emitMoveProgress(p: { appid: number; eError: number; flProgress?: number; strBytesProcessed?: string; strBytesToProcess?: string; strTotalBytesWritten?: string }) {
   moveListeners.forEach((cb) => cb(p));
 }
@@ -696,12 +704,21 @@ export function installClientHooks(): string[] {
   }));
 
   ok('InstallFolder.MoveInstallFolderForApp', wrap('InstallFolder', 'MoveInstallFolderForApp', (orig) => (appid: number, folder: number, ...rest: any[]) => {
-    if (appCalls && isEpicApp(Number(appid))) return appCalls.move(Number(appid), Number(folder));
+    // one move at a time, Steam's and Epic's together (user, 2026-12-10). Steam's Move Content dialog
+    // ignores the value a move call resolves with and shows a failure only when the call is refused,
+    // with the error: 20 is Steam's "Busy" ("Failed to move the following: … : Busy").
+    if (appCalls && isEpicApp(Number(appid))) return steamMoveActive() ? Promise.reject(20) : appCalls.move(Number(appid), Number(folder)).then((r) => (r === 0 ? r : Promise.reject(r)));
+    if (appCalls && appCalls.moveActive()) return Promise.reject(20);
     return orig(appid, folder, ...rest);
   }));
   ok('InstallFolder.RegisterForMoveContentProgress', wrap('InstallFolder', 'RegisterForMoveContentProgress', (orig) => (cb: Fn) => {
     moveListeners.add(cb);
-    const reg = orig(cb);
+    const reg = orig((p: any, ...more: any[]) => {
+      try {
+        if (p && !isEpicApp(Number(p.appid))) steamMoving = p.eError === 20 ? { appid: Number(p.appid), at: Date.now() } : null;
+      } catch {}
+      return cb(p, ...more);
+    });
     return { unregister: () => (moveListeners.delete(cb), reg && reg.unregister && reg.unregister()) };
   }));
   // Settings → Storage (and every other folder view) lists Epic games on their drive.

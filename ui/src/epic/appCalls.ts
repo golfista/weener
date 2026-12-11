@@ -25,21 +25,42 @@ interface Action {
 let nextAction = 0x7e000001;
 const actions = new Map<number, Action>();
 
-const moving = new Set<number>();
+/** Epic moves reported to Steam's move channel: app id → when it was started (ms). */
+const moving = new Map<number, number>();
+/** Reports this Epic game's move to Steam's move channel (Steam's Move Content dialog listens there). */
+export function trackEpicMove(appId: number) {
+  if (!moving.has(appId)) moving.set(appId, Date.now());
+}
+/**
+ * True while an Epic move runs or waits in epicd's queue (one move at a time, like Steam's: others
+ * answer "Busy"). Only epicd's live job list counts, so a move that was cancelled or removed can
+ * never leave Steam's moves blocked.
+ */
+export function epicMoveActive(): boolean {
+  return lastJobs.some((j) => j.kind === 'move' && (j.state === 'running' || j.state === 'queued'));
+}
+let lastJobs: any[] = [];
 function onMoveJobs(jobs: any[]) {
-  for (const appId of [...moving]) {
+  lastJobs = jobs;
+  for (const [appId, since] of [...moving]) {
     const job = jobs.filter((j) => j.appId === appId && j.kind === 'move').pop();
-    if (!job) continue;
+    if (!job || !['running', 'queued', 'done', 'error'].includes(job.state)) {
+      // gone from the queue (cancelled, removed) or paused: tell Steam it stopped, stop tracking
+      if (!job && Date.now() - since < 10_000) continue; // not queued yet
+      moving.delete(appId);
+      emitMoveProgress({ appid: appId, eError: 3 });
+      continue;
+    }
     const total = String(job.totalBytes || 0);
     const done = String(job.writtenBytes || 0);
     if (job.state === 'done') {
       moving.delete(appId);
-      emitMoveProgress({ appid: appId, eError: 0, flProgress: 1, strBytesProcessed: total, strBytesToProcess: total, strTotalBytesWritten: total });
+      emitMoveProgress({ appid: appId, eError: 0, flProgress: 100, strBytesProcessed: total, strBytesToProcess: total, strTotalBytesWritten: total });
     } else if (job.state === 'error') {
       moving.delete(appId);
       emitMoveProgress({ appid: appId, eError: 1, strBytesProcessed: done, strBytesToProcess: total, strTotalBytesWritten: done });
     } else {
-      emitMoveProgress({ appid: appId, eError: 20, flProgress: (job.percent || 0) / 100, strBytesProcessed: done, strBytesToProcess: total, strTotalBytesWritten: done });
+      emitMoveProgress({ appid: appId, eError: 20, flProgress: job.percent || 0, strBytesProcessed: done, strBytesToProcess: total, strTotalBytesWritten: done });
     }
   }
 }
@@ -112,14 +133,18 @@ export function startEpicAppCalls() {
       return { nGameActionID: id };
     },
     async move(appId, folderIndex) {
+      // one move at a time, like Steam (user, 2026-12-10: "it will not let you move any other game
+      // behaving exactly like steam"): EAppUpdateError 20 is Steam's "Busy"
+      if (epicMoveActive()) return 20;
       const g = epicGame(appId);
       const folders: any[] = await (window as any).SteamClient.InstallFolder.GetInstallFolders();
       const f = folders.find((x) => x.nFolderIndex === folderIndex);
       if (!g || !f) return 1;
-      moving.add(appId);
+      trackEpicMove(appId);
       await call('games.move', { appName: g.appName, appId, basePath: `${String(f.strFolderPath).replace(/[\\/]+$/, '')}\\steamapps\\epic` });
       return 0;
     },
+    moveActive: () => epicMoveActive(),
     actionDetails(id) {
       const a = actions.get(id);
       if (!a) return null;

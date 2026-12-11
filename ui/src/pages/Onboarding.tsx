@@ -16,6 +16,7 @@ import { EpicAvatar } from '../epic/avatars';
 import { allEpicGames } from '../epic/state';
 import { mainWindow, openInSteamBrowser } from '../steam/router';
 import { steamChunkExports } from '../steam/modules';
+import { showMoveContent } from '../epic/moveDialog';
 
 /** The creator code offered by default (the author's; anyone can change or skip it). */
 export const DEFAULT_CREATOR_CODE = 'golfista';
@@ -539,7 +540,12 @@ function Finished() {
     const offs = [
       on('launcher.import', (e: any) => e && e.state === 'error' && add(`${e.appName}: ${e.message}`)),
       on('launcher.migrateFailed', (e: any) => add(`Import stopped: ${(e && e.message) || 'unknown problem'}`)),
-      on('launcher.migrated', (e: any) => add(e.moves ? `${e.moves} game(s) moving to Steam's folders: follow them in Downloads.` : 'Your Epic Games Launcher games are in Steam.')),
+      on('launcher.migrated', (e: any) => {
+        add(e.moves ? `${e.moves} game(s) moving to Steam's folders.` : 'Your Epic Games Launcher games are in Steam.');
+        // Steam's own Move Content dialog with its progress bar (user, 2026-12-10)
+        const ids: number[] = (e && Array.isArray(e.movedAppIds) ? e.movedAppIds : []).map(Number).filter(Boolean);
+        if (ids.length) showMoveContent(ids);
+      }),
     ];
     void finishUp(add);
     return () => offs.forEach((o) => o && o());
