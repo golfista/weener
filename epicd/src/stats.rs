@@ -115,10 +115,24 @@ fn send(state: &State, game: &Option<(String, String, String)>) {
     }
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
     // Status only, once in a while; never the body.
+    // the first heartbeat of each run is logged, and failures at most once an hour, so the log shows
+    // whether reporting works (status codes only; second-PC tester's suggestion, 2026-12-10)
+    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    static LAST_ERR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::accounts::now();
+    let quiet = |what: String| {
+        if now.saturating_sub(LAST_ERR.swap(now, std::sync::atomic::Ordering::SeqCst)) >= 3600 {
+            crate::log(&format!("stats: {what}"));
+        }
+    };
     match agent.post(STATS_URL).header("Content-Type", "application/json").send(body.to_string()) {
-        Ok(r) if r.status().as_u16() >= 400 => crate::log(&format!("stats: HTTP {}", r.status().as_u16())),
-        Ok(_) => {}
-        Err(_) => {}
+        Ok(r) if r.status().as_u16() >= 400 => quiet(format!("HTTP {}", r.status().as_u16())),
+        Ok(r) => {
+            if FIRST.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                crate::log(&format!("stats: reporting (HTTP {}{})", r.status().as_u16(), if body["proof"].is_string() { ", with Epic's proof" } else { ", no Epic proof: not counted" }));
+            }
+        }
+        Err(e) => quiet(format!("couldn't reach the stats page ({})", e.to_string().chars().take(80).collect::<String>())),
     }
 }
 
