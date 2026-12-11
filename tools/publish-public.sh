@@ -5,8 +5,9 @@
 #
 #   tools/publish-public.sh "what changed"
 #
-# The commit has exactly the files of this repository's HEAD (git's index: CLAUDE.md is the short
-# public one, the long local copy is never committed). Nothing is pushed when nothing changed.
+# The commit has the files of this repository's HEAD (CLAUDE.md is the short public one, the long
+# local copy is never committed), minus the private folders listed below (the stats service).
+# Nothing is pushed when nothing changed.
 set -euo pipefail
 msg="${1:?usage: tools/publish-public.sh \"what changed\"}"
 url="https://github.com/golfista/weener.git"
@@ -14,7 +15,14 @@ git remote get-url public >/dev/null 2>&1 || git remote add public "$url"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "commit your changes first"; exit 1; }
 git fetch -q public main 2>/dev/null || true
 parent="$(git rev-parse -q --verify refs/remotes/public/main || true)"
-tree="$(git rev-parse 'HEAD^{tree}')"
+# Folders that stay private (user, 2026-12-10: "code for the server will be closed sourced"):
+# the stats service lives only in weener-dev.
+PRIVATE=(stats)
+tmpindex="$(mktemp)"
+trap 'rm -f "$tmpindex"' EXIT
+GIT_INDEX_FILE="$tmpindex" git read-tree HEAD
+for p in "${PRIVATE[@]}"; do GIT_INDEX_FILE="$tmpindex" git rm -r -q --cached --ignore-unmatch -- "$p"; done
+tree="$(GIT_INDEX_FILE="$tmpindex" git write-tree)"
 if [ -n "$parent" ] && [ "$(git rev-parse "$parent^{tree}")" = "$tree" ]; then
   echo "public main already has these files"
   exit 0

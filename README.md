@@ -262,7 +262,10 @@ found a security problem? please open a private security advisory on this reposi
 weener sends **anonymous usage stats** for its public stats page (on by default; turn it off in steam settings →
 weener → share anonymous usage stats, or on the guide's first page). every 5 minutes while steam runs: a random id
 that changes every day, weener's version, and the epic game running through weener, if any (its name and the public link to its epic store picture). never account ids, names,
-friends or anything else, and the stats service stores no addresses. the service's code is in [stats/](stats/).
+friends or anything else. the stats service is run by the author and its code isn't public, so here is exactly what it
+keeps: each install's random id and game for about 20 minutes (to count who's online), which ids played a game on
+which day for 30 days (a game is only listed once two installs have played it), and the counts: players per game
+every 5 minutes for two days, each day's peak forever, and all-time peaks. no addresses, accounts or names.
 
 apart from that, weener connects to:
 - **epic's services**, with your own login: library, downloads (through legendary), cloud saves, play time,

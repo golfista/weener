@@ -1,4 +1,5 @@
-//! Anonymous usage stats for weener's public stats page (stats/, user, 2026-12-09): how many people
+//! Anonymous usage stats for weener's public stats page (the stats service, private: weener-dev's
+//! stats/, user 2026-12-10 "code for the server will be closed sourced"; 2026-12-09): how many people
 //! use weener right now and which Epic games they play through it. On by default; Steam Settings →
 //! weener → "Share anonymous usage stats" turns it off (settings.json `shareStats: false`).
 //!
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::state::State;
 
-/// The stats service's heartbeat address (stats/src/index.ts, `/beat`). Empty: nothing is sent.
+/// The stats service's heartbeat address (its `/beat`). Empty: nothing is sent.
 const STATS_URL: &str = "";
 const EVERY: Duration = Duration::from_secs(5 * 60);
 
