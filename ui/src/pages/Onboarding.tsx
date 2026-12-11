@@ -1,8 +1,8 @@
 // weener's first-run guide (user, 2026-12-08; CLAUDE.md 2.7b). Steam's own modal and its own
-// confirm dialog (title, text, Next / Back / Later buttons), found in Steam's code by what they do:
+// confirm dialog (title, text, Next / Back / Skip buttons), found in Steam's code by what they do:
 // the modal opener is the function that shows an element with `bHideMainWindowForPopouts`, the
 // dialog the one with Steam's middle button and progress mode. weener's pages go inside.
-// Non-invasive: shown once, after Steam has settled; "Later" or Esc closes it for good (it can be
+// Non-invasive: shown once, after Steam has settled; Skip moves past a page without applying it; closing the window (or Esc) closes it for good (it can be
 // opened again from the WEENER page).
 //
 // Pages: Welcome · Epic Games Launcher import · Epic accounts · SteamGridDB · Support a creator ·
@@ -458,6 +458,12 @@ function SteamGridDb() {
   );
 }
 
+/** Pages skipped with Skip (user, 2026-12-10: "instead of a later button add a skip which skips the
+ *  current screen"): their choice isn't applied (no import, no creator code). Next on a page un-skips it. */
+const skipped = new Set<string>();
+const IMPORT_PAGE = 'Import Epic Games Launcher Games?';
+const CREATOR_PAGE = 'Support a creator';
+
 /** Goes to the guide's next page (set by the guide while it shows). */
 let goNext: (() => void) | null = null;
 
@@ -472,7 +478,7 @@ function Creator() {
       </div>
       <div style={{ fontSize: 13, color: '#8b929a', marginLeft: 122 }}>Code "golfista" supports weener directly! #ad</div>
       {/* No creator code at all (user, 2026-12-10): leaves the code empty and the automatic entry off, then
-          moves on like Next. Next and Later stay as they are. */}
+          moves on like Next. Next and Skip stay as they are. */}
       <div style={{ ...row, marginLeft: 122 }}>
         <button
           type="button"
@@ -534,11 +540,15 @@ function Finished() {
 }
 
 async function finishUp(add: (l: string) => void) {
-  const code = choices.creatorCode.trim();
-  await call('settings.set', { key: 'creatorCode', value: code }).catch(() => {});
-  await call('settings.set', { key: 'creatorCodeAuto', value: !!code && choices.creatorAuto }).catch(() => {});
+  // a skipped creator page saves nothing (no code, nothing entered automatically)
+  if (!skipped.has(CREATOR_PAGE)) {
+    const code = choices.creatorCode.trim();
+    await call('settings.set', { key: 'creatorCode', value: code }).catch(() => {});
+    await call('settings.set', { key: 'creatorCodeAuto', value: !!code && choices.creatorAuto }).catch(() => {});
+  }
   await call('settings.set', { key: 'onboardingDone', value: true }).catch(() => {});
-  const games = [...choices.importGames].filter(([, base]) => !!base);
+  // a skipped import page imports nothing
+  const games = skipped.has(IMPORT_PAGE) ? [] : [...choices.importGames].filter(([, base]) => !!base);
   if (!games.length) {
     add('All set.');
     return;
@@ -554,11 +564,11 @@ async function finishUp(add: (l: string) => void) {
 
 const META: Array<{ title: string; description?: string; body: () => any }> = [
   { title: 'Welcome to weener!', body: () => <Welcome /> },
-  { title: 'Import Epic Games Launcher Games?', description: "These will move your games to steam's folders, you can choose to keep your current install of the Epic Games Launcher (if this breaks)", body: () => <LauncherImport /> },
+  { title: IMPORT_PAGE, description: "These will move your games to steam's folders, you can choose to keep your current install of the Epic Games Launcher (if this breaks)", body: () => <LauncherImport /> },
   { title: 'Add your accounts', description: 'Sign in to your Epic accounts. You can add more than one; games from all of them show in your Steam library.', body: () => <Accounts /> },
   { title: 'Show your Steam game on Fortnite and Epic?', description: 'While you play a game on Steam, your Epic friends can see it.', body: () => <SteamStatus /> },
   { title: 'SteamGridDB', body: () => <SteamGridDb /> },
-  { title: 'Support a creator', body: () => <Creator /> },
+  { title: CREATOR_PAGE, body: () => <Creator /> },
   { title: 'Finished', body: () => <Finished /> },
 ];
 
@@ -579,10 +589,11 @@ function Guide(props: { closeModal?: () => void }) {
     strTitle: m.title,
     strDescription: m.description,
     strOKButtonText: last ? 'Done' : p === PAGES - 2 ? 'Finish' : 'Next',
-    onOK: () => (last ? close() : setP(p + 1)),
+    onOK: () => (last ? close() : (skipped.delete(m.title), setP(p + 1))),
     ...(p > 0 && !last ? { strMiddleButtonText: 'Back', onMiddleButton: () => setP(p - 1) } : {}),
-    strCancelButtonText: last ? 'Close' : 'Later',
-    onCancel: close,
+    // Skip: on to the next page without applying this one's choice (it replaced "Later")
+    strCancelButtonText: last ? 'Close' : 'Skip',
+    onCancel: last ? close : () => (skipped.add(m.title), setP(p + 1)),
     children: (
       <div key={p}>
         {m.body()}
