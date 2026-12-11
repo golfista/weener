@@ -5,6 +5,24 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## alpha0.10.02 (0.10.2-alpha), 10 december 2026
+
+### updates
+- **weener updates in big picture**: settings → system → updates now has a **weener updates** row right under
+  steam's own software updates, with steam's "check for updates" button, and restart steam once an update is ready.
+- **a newer patch while an update is waiting**: weener downloads the newer one on the side and swaps it in only once
+  every file checks out, so the next steam start goes straight to the newest version. if that download fails, the
+  update that was already waiting stays ready instead of being lost.
+
+### fixes
+- **other steam accounts never got the shared game ids** that make epic games match across your pcs (friends see the
+  right game, art and icon). weener recognised its own shortcuts from one list shared by every steam account on the
+  pc, so on any account but the first it found none. it now recognises them by what they launch, in each account's
+  own shortcuts, and they get their shared ids at the next steam exit, with a backup, like the first account did.
+  found on the second test pc.
+
+---
+
 ## alpha0.10.01 (0.10.1-alpha), 10 december 2026
 
 ### updates, the steam way
@@ -43,6 +61,7 @@ what changed in each weener release. the newest is at the top. downloads are on 
   is kept.
 - the setup also sends one message when it finishes installing or uninstalling (what happened and the version, no
   id), unless stats are off.
+- weener's log says when usage stats reach the stats page (the first time each run), so you can check it works.
 
 ### elsewhere
 - the project page moved to **[weener.cantv.us](https://weener.cantv.us)** (golfista.github.io/weener redirects

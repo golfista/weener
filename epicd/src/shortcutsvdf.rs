@@ -115,6 +115,38 @@ pub fn entries(top: &[(String, Node)]) -> Vec<(u32, String, String)> {
     v
 }
 
+/// weener's own shortcuts in one Steam account's shortcuts.vdf: (AppName, appid), read from what
+/// each shortcut launches (Exe ends in epicd.exe, LaunchOptions "launch <AppName>"). Every Steam
+/// account has its own shortcuts and ids; weener's data\shortcuts.json is shared by all of them, so
+/// planning shared ids from it skipped every account but one (second-PC tester, 2026-12-10).
+pub fn weener_games(top: &[(String, Node)]) -> Vec<(String, u32)> {
+    let mut v = Vec::new();
+    for (_, n) in top {
+        if let Node::Map(list) = n {
+            for (_, e) in list {
+                if let Node::Map(f) = e {
+                    let get = |k: &str| f.iter().find(|(x, _)| x.eq_ignore_ascii_case(k)).map(|(_, v)| v);
+                    let s = |k: &str| match get(k) { Some(Node::Str(s)) => String::from_utf8_lossy(s).into_owned(), _ => String::new() };
+                    let id = match get("appid") { Some(Node::Int(n)) => *n, _ => continue };
+                    let exe = s("Exe").trim_matches('"').to_ascii_lowercase();
+                    if !(exe.ends_with("\\epicd.exe") || exe.ends_with("/epicd.exe") || exe == "epicd.exe") {
+                        continue;
+                    }
+                    let opts = s("LaunchOptions");
+                    let mut words = opts.split_whitespace();
+                    if words.next() != Some("launch") {
+                        continue;
+                    }
+                    if let Some(app) = words.next().map(|a| a.trim_matches('"')).filter(|a| !a.is_empty()) {
+                        v.push((app.to_string(), id));
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +160,22 @@ mod tests {
         let t = parse(&b).unwrap();
         assert_eq!(write(&t), b);
         assert_eq!(entries(&t), vec![(0x8123_4567, "Fortnite".to_string(), "\"C:/x.exe\"".to_string())]);
+        assert!(weener_games(&t).is_empty());
+    }
+
+    #[test]
+    fn weener_games_from_what_they_launch() {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"\x00shortcuts\x00");
+        b.extend_from_slice(b"\x000\x00\x02appid\x00");
+        b.extend_from_slice(&3787037956u32.to_le_bytes());
+        b.extend_from_slice(b"\x01AppName\x00Fortnite\x00\x01Exe\x00\"c:\\program files (x86)\\steam\\weener\\epicd.exe\"\x00\x01LaunchOptions\x00launch Fortnite\x00\x08");
+        b.extend_from_slice(b"\x001\x00\x02appid\x00");
+        b.extend_from_slice(&2222222222u32.to_le_bytes());
+        b.extend_from_slice(b"\x01AppName\x00Some emulator\x00\x01Exe\x00\"C:/emu.exe\"\x00\x01LaunchOptions\x00launch thing\x00\x08");
+        b.extend_from_slice(b"\x08\x08");
+        let t = parse(&b).unwrap();
+        assert_eq!(weener_games(&t), vec![("Fortnite".to_string(), 3787037956)]);
     }
 
     /// Round trip on a copy of a real file: WEENER_VDF_SAMPLE=<path> cargo test real_file

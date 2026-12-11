@@ -568,7 +568,31 @@ const CREDIT_URL = 'https://golfista.zip';
  * checks for its own updates; this checks now. A downloaded update is put in place when Steam starts,
  * so the row offers Restart Steam then (the header's Restart Steam button is orange meanwhile).
  */
-function Updates() {
+/** Steam's own text (its localization), or the English fallback. */
+function steamText(token: string, fallback: string): string {
+  const L = (window as any).LocalizationManager;
+  return (L && L.m_mapTokens instanceof Map && L.m_mapTokens.get(token)) || fallback;
+}
+
+/** "5 minutes ago", for Steam's "Up to date: last checked %1$s". */
+function ago(at: number): string {
+  const s = Math.round(Date.now() / 1000 - at);
+  const f = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+  if (s < 60) return f.format(0, 'second');
+  if (s < 3600) return f.format(-Math.round(s / 60), 'minute');
+  if (s < 86400) return f.format(-Math.round(s / 3600), 'hour');
+  return f.format(-Math.round(s / 86400), 'day');
+}
+
+/**
+ * The same row in Big Picture's System → Updates, under Steam's "Software Updates" (user, 2026-12-10:
+ * "implement weener updates here in big picture"), in Steam's wording.
+ */
+export function SteamUpdatesRow() {
+  return <Updates steam />;
+}
+
+export function Updates(props: { steam?: boolean } = {}) {
   const [s, setS] = useState<any>(null);
   const [asked, setAsked] = useState(false);
   const load = () => call('update.status').then((v: any) => (setS(v), v)).catch(() => null);
@@ -586,13 +610,23 @@ function Updates() {
   };
   const when = (at: number) => new Date(at * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   if (!s) return null;
-  if (s.dev || !s.enabled) return <Field label="Updates" description="This is a developer install: weener doesn't update itself." />;
+  const title = props.steam ? 'weener Updates' : 'Updates';
+  if (s.dev || !s.enabled) return <Field label={title} description="This is a developer install: weener doesn't update itself." />;
   if (s.staged)
     return (
       <ButtonRow label={`weener ${s.staged.label} is ready`} description="Restart Steam to update. Nothing restarts until you do." onClick={() => void restartSteam()}>
-        Restart Steam
+        {steamText('RestartSteam', 'Restart Steam')}
       </ButtonRow>
     );
+  if (props.steam) {
+    const l = s.lastCheck;
+    const text = s.checking ? 'Checking for updates…' : l && l.error ? "Couldn't check. weener tries again on its own." : l ? steamText('Settings_Updates_UpToDate', 'Up to date: last checked %1$s').replace('%1$s', ago(l.at)) : `weener ${s.label}`;
+    return (
+      <ButtonRow label={title} description={text} disabled={!!s.checking} onClick={() => void check()}>
+        {steamText('Settings_Updates_CheckForUpdates', 'Check For Updates')}
+      </ButtonRow>
+    );
+  }
   const last = s.lastCheck;
   const line = s.checking
     ? 'Checking for updates…'

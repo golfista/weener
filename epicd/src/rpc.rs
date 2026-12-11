@@ -952,8 +952,8 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let b = std::fs::read(&vdf).map_err(|e| e.to_string())?;
             let top = crate::shortcutsvdf::parse(&b)?;
             let ids: Vec<u32> = crate::shortcutsvdf::entries(&top).iter().map(|e| e.0).collect();
-            let sc: Value = std::fs::read_to_string(state.data_dir.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-            let weener: Vec<(String, u32)> = sc.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v["appId"].as_u64()? as u32))).collect();
+            // weener's shortcuts in this account (what they launch), not the shared shortcuts.json
+            let weener = crate::shortcutsvdf::weener_games(&top);
             let plan = crate::presetid::plan(&ids, &weener, &read_library(state));
             let pending: Vec<u32> = plan.iter().filter(|c| c.2 != c.3).map(|c| c.2).collect();
             Ok(json!({ "pending": pending }))

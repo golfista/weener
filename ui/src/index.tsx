@@ -20,6 +20,7 @@ import { downloadDebug, emitDownloadComplete, emitFriendMessage, emitGameActionE
 import { epicPlayStatusPatch, installButtonPatch } from './patches/installButton';
 import { epicBadgePatch, epicDownloadHeroPatch, epicCapsuleBadgePatch } from './patches/epicBadge';
 import { storageFilterPatch } from './patches/storageFilter';
+import { bigPictureUpdatesPatch } from './patches/bigPictureUpdates';
 import { storageBarPatch } from './patches/storageEpic';
 import { bigPictureLibraryPatch } from './patches/bigPictureLibrary';
 import { libraryListPatch } from './patches/libraryList';
@@ -188,6 +189,7 @@ import { VERSION_LABEL as VERSION } from './version';
   registerPatch(epicBadgePatch);
   registerPatch(epicCapsuleBadgePatch);
   registerPatch(storageFilterPatch);
+  registerPatch(bigPictureUpdatesPatch);
   registerPatch(storageBarPatch);
   registerPatch(bigPictureLibraryPatch);
 

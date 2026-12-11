@@ -61,7 +61,7 @@ use serde_json::{Value, json};
 use cdp::Cdp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The version as weener shows it: "alpha0.10.01" for 0.10.1-alpha (user, 2026-12-09).
+/// The version as weener shows it: "alpha0.10.02" for 0.10.2-alpha (user, 2026-12-09).
 pub fn version_label() -> String {
     label_of(VERSION)
 }
@@ -139,9 +139,10 @@ fn main() {
         };
         let (acct, data) = (std::path::Path::new(acct), std::path::Path::new(data));
         let lib: serde_json::Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let sc: serde_json::Value = std::fs::read_to_string(data.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let weener: Vec<(String, u32)> = sc.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v["appId"].as_u64()? as u32))).collect();
-        let ids: Vec<u32> = std::fs::read(acct.join("config").join("shortcuts.vdf")).ok().and_then(|b| shortcutsvdf::parse(&b).ok()).map(|t| shortcutsvdf::entries(&t).iter().map(|e| e.0).collect()).unwrap_or_default();
+        let top = std::fs::read(acct.join("config").join("shortcuts.vdf")).ok().and_then(|b| shortcutsvdf::parse(&b).ok()).unwrap_or_default();
+        let ids: Vec<u32> = shortcutsvdf::entries(&top).iter().map(|e| e.0).collect();
+        // weener's shortcuts in this account (what they launch), not the shared shortcuts.json
+        let weener = shortcutsvdf::weener_games(&top);
         let plan = presetid::plan(&ids, &weener, &lib);
         match presetid::apply(acct, data, std::path::Path::new(backup), &plan) {
             Ok(s) => println!("{s}"),
@@ -165,12 +166,12 @@ fn main() {
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
         let lib: serde_json::Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let sc: serde_json::Value = std::fs::read_to_string(data.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let weener: Vec<(String, u32)> = sc.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v["appId"].as_u64()? as u32))).collect();
         for dir in std::fs::read_dir(steam.join("userdata")).into_iter().flatten().flatten() {
             let Ok(b) = std::fs::read(dir.path().join("config").join("shortcuts.vdf")) else { continue };
             let Ok(top) = shortcutsvdf::parse(&b) else { continue };
             let ids: Vec<u32> = shortcutsvdf::entries(&top).iter().map(|e| e.0).collect();
+            // weener's shortcuts in this account (what they launch), not the shared shortcuts.json
+            let weener = shortcutsvdf::weener_games(&top);
             let plan = presetid::plan(&ids, &weener, &lib);
             if !plan.iter().any(|c| c.2 != c.3) {
                 continue;
@@ -222,12 +223,12 @@ fn main() {
         let steam = argv.get(2).map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().and_then(|w| w.parent()).map(|p| p.to_path_buf()))).unwrap_or_default();
         let data = steam.join("weener").join("data");
         let lib: serde_json::Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let sc: serde_json::Value = std::fs::read_to_string(data.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let weener: Vec<(String, u32)> = sc.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v["appId"].as_u64()? as u32))).collect();
         for dir in std::fs::read_dir(steam.join("userdata")).into_iter().flatten().flatten() {
             let Ok(b) = std::fs::read(dir.path().join("config").join("shortcuts.vdf")) else { continue };
             let Ok(top) = shortcutsvdf::parse(&b) else { continue };
             let ids: Vec<u32> = shortcutsvdf::entries(&top).iter().map(|e| e.0).collect();
+            // weener's shortcuts in this account (what they launch), not the shared shortcuts.json
+            let weener = shortcutsvdf::weener_games(&top);
             let plan = presetid::plan(&ids, &weener, &lib);
             let moving = plan.iter().filter(|c| c.2 != c.3).count();
             println!("{}: {} shortcuts, {} weener games, {} would move", dir.path().display(), ids.len(), plan.len(), moving);
@@ -632,6 +633,6 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "alpha0.10.01");
+        assert_eq!(super::version_label(), "alpha0.10.02");
     }
 }

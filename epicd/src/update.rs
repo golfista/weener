@@ -115,20 +115,35 @@ pub fn verify_manifest(bytes: &[u8], sig_b64: &str, key: &[u8; 32]) -> Result<Ma
     Ok(m)
 }
 
-/// Downloads every file of a verified manifest into `update\staged\`, checks size and SHA-256,
-/// and only then writes `staged.json` (so a half-finished download is never applied).
+/// Downloads every file of a verified manifest into `update\incoming\`, checks size and SHA-256,
+/// and only when all of them are good replaces `update\staged\` and writes `staged.json` (so a
+/// half-finished download is never applied). A newer release found while an older one waits
+/// replaces it only once it is fully downloaded: a failed download keeps the waiting one (user,
+/// 2026-12-10: "if weener downloads an update but … i release another patch what happens").
 pub fn stage(paths: &Paths, m: &Manifest, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<(), String> {
-    let staged = paths.dir().join("staged");
-    let _ = std::fs::remove_dir_all(&staged);
-    std::fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
+    let incoming = paths.dir().join("incoming");
+    let _ = std::fs::remove_dir_all(&incoming);
+    std::fs::create_dir_all(&incoming).map_err(|e| e.to_string())?;
     for (name, f) in &m.files {
-        let bytes = fetch(name)?;
+        let bytes = match fetch(name) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&incoming);
+                return Err(e);
+            }
+        };
         if bytes.len() as u64 != f.size || sha256_hex(&bytes) != f.sha256.to_ascii_lowercase() {
-            let _ = std::fs::remove_dir_all(&staged);
+            let _ = std::fs::remove_dir_all(&incoming);
             return Err(format!("{name}: size or SHA-256 doesn't match the signed manifest"));
         }
-        std::fs::write(staged.join(name), bytes).map_err(|e| e.to_string())?;
+        std::fs::write(incoming.join(name), bytes).map_err(|e| e.to_string())?;
     }
+    // swap in: the old staged.json goes first, so a crash midway leaves nothing to apply (the next
+    // check downloads again) rather than a manifest that doesn't match its files
+    let staged = paths.dir().join("staged");
+    let _ = std::fs::remove_file(paths.dir().join("staged.json"));
+    let _ = std::fs::remove_dir_all(&staged);
+    std::fs::rename(&incoming, &staged).map_err(|e| e.to_string())?;
     std::fs::write(paths.dir().join("staged.json"), serde_json::to_vec(m).unwrap()).map_err(|e| e.to_string())
 }
 
@@ -503,6 +518,31 @@ mod tests {
         assert_eq!(std::fs::read(p.weener.join("epicd.exe")).unwrap(), b"epicd v1");
         stage(&p, &m, &|n| Ok(files[n].to_vec())).unwrap();
         assert_eq!(apply_staged(&p, "0.1.0").unwrap(), Outcome::Nothing, "skipped version isn't applied again");
+        let _ = std::fs::remove_dir_all(&p.steam);
+    }
+
+    /// An update waits; a newer patch is released and its download fails or doesn't check out: the
+    /// waiting one stays and still applies. A newer one that downloads fine replaces it.
+    #[test]
+    fn newer_patch_replaces_the_waiting_update_only_when_complete() {
+        let p = tmp("newer");
+        std::fs::write(p.steam.join("secur32.dll"), b"loader v1").unwrap();
+        std::fs::write(p.weener.join("epicd.exe"), b"epicd v1").unwrap();
+        let v2 = manifest("0.2.0", &[("secur32.dll", b"loader v1"), ("epicd.exe", b"epicd v2")]);
+        let f2: BTreeMap<&str, &[u8]> = [("secur32.dll", &b"loader v1"[..]), ("epicd.exe", &b"epicd v2"[..])].into();
+        stage(&p, &v2, &|n| Ok(f2[n].to_vec())).unwrap();
+        let v3 = manifest("0.3.0", &[("secur32.dll", b"loader v1"), ("epicd.exe", b"epicd v3")]);
+        // the network drops halfway, then a file that doesn't match: 0.2.0 still waits
+        assert!(stage(&p, &v3, &|n| if n == "epicd.exe" { Err("offline".into()) } else { Ok(b"loader v1".to_vec()) }).is_err());
+        assert!(stage(&p, &v3, &|_| Ok(b"tampered".to_vec())).is_err());
+        assert!(!p.dir().join("incoming").exists());
+        assert_eq!(staged_version(&p).as_deref(), Some("0.2.0"));
+        // 0.3.0 downloads fine: it replaces 0.2.0, and the next Steam start installs 0.3.0 directly
+        let f3: BTreeMap<&str, &[u8]> = [("secur32.dll", &b"loader v1"[..]), ("epicd.exe", &b"epicd v3"[..])].into();
+        stage(&p, &v3, &|n| Ok(f3[n].to_vec())).unwrap();
+        assert_eq!(staged_version(&p).as_deref(), Some("0.3.0"));
+        assert_eq!(apply_staged(&p, "0.1.0").unwrap(), Outcome::Applied { version: "0.3.0".into(), restart: true });
+        assert_eq!(std::fs::read(p.weener.join("epicd.exe")).unwrap(), b"epicd v3");
         let _ = std::fs::remove_dir_all(&p.steam);
     }
 
