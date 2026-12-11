@@ -42,7 +42,7 @@ anything new.
   together while owning it only once on each store.
 - ☐ **news for more games**: epic's own news posts on more game pages (only fortnite has them today; games that are
   also on steam already show steam's news).
-- ◐ **[weener stats](https://weener-stats.bo-account.workers.dev), like steamdb**: a public site listing every game weener supports (today every epic games store
+- ◐ **[weener stats](https://stats.cantv.us), like steamdb**: a public site listing every game weener supports (today every epic games store
   game, later riot, gog and roblox too), with how many people play each one through weener right now, daily peaks
   and its whole history since day one (nothing is ever deleted), plus how many people use weener. anonymous: no accounts, names or addresses. the site is up; installs start
   reporting with the next weener release.
