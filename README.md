@@ -274,6 +274,8 @@ and its code isn't public, so here is exactly what it keeps:
 - for 30 days: which games were played on which day, under a fingerprint that changes every day (a game is only
   listed once two epic accounts have played it).
 - the counts: players per game every 5 minutes for two days, each day's peak forever, and all-time peaks.
+- unique users: an estimate of how many different epic accounts have used weener (a hyperloglog sketch: it can
+  count accounts but can't tell whether any particular account is in it).
 
 never your account id, your name, your friends or your address. turning the switch off sends one last message saying
 so (only weener's version: no id, no proof, no game), so the page can count how many people opted out; after that,
