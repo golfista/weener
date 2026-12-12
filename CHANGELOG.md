@@ -5,6 +5,36 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## alpha0.10.04 (0.10.4-alpha), 12 december 2026
+
+### fortnite's library art, this season's
+- **cover and wide cover** are epic's own key art for the current season (they were the 2017 save the world art).
+- **the banner and logo on fortnite's page** are the season's ps5 game hub art without the title, and the season's
+  logo on its own. all four change with each season by themselves.
+
+### faster art and news, through weener's server
+- weener's server (stats.cantv.us) keeps the current art links and fortnite's news, and checks them every 30 minutes,
+  so new art shows within the hour and the news on fortnite's page loads faster. if the server can't be reached,
+  weener says so in its log and reads epic and the playstation store itself.
+
+### launching
+- **desktop shortcuts and steam://rungameid links ask which epic account to use too**, when "choose the epic account
+  when launching" is on: in their own window that looks like steam's change account window, so steam's main window
+  isn't taken over. in big picture it's steam's own pop-up. closing it cancels the launch. steam's play button works
+  as before.
+- **desktop shortcuts show the game's icon** (they showed a blank page): weener's icons are also .ico files now, and
+  shortcuts made before are fixed.
+
+### fixes
+- **add epic account opens epic's sign-in again**: it could load in a browser steam wasn't showing.
+- leaving an unfinished add no longer leaves the active account looking signed out of the epic store until a switch.
+- **friends who play**: no more rows with a "?" and no name after switching accounts.
+- weener's settings buttons keep steam's look (they could lose their padding).
+- **restart steam starts steam again**: it could close steam and leave it closed.
+- usage stats count again after epic changes the keys it signs with.
+
+---
+
 ## alpha0.10.03 (0.10.3-alpha), 11 december 2026
 
 ### steam cloud, like a steam game

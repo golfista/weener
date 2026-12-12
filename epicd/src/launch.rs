@@ -91,6 +91,24 @@ impl Drop for Steps {
     }
 }
 
+/// The launcher asks for the account itself when the setting is on, two or more signed-in accounts
+/// own the game, and Steam's Play didn't just ask (its `launch.asked` mark, a minute at most).
+fn ask_account_here(data: &Path, app: &str, owners: &[&str]) -> bool {
+    let settings: Value = std::fs::read_to_string(data.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    if settings["askAccountOnLaunch"] != json!(true) {
+        return false;
+    }
+    let mark = data.join("launch").join(format!("{}.asked", file_name(app)));
+    let asked = std::fs::read_to_string(&mark).ok().and_then(|t| t.trim().parse::<u64>().ok());
+    let _ = std::fs::remove_file(&mark);
+    if asked.is_some_and(|t| crate::accounts::now().saturating_sub(t) <= 60) {
+        return false;
+    }
+    let accounts: Value = std::fs::read_to_string(data.join("accounts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!([]));
+    let signed_in: Vec<&str> = accounts.as_array().into_iter().flatten().filter_map(|a| a["id"].as_str()).collect();
+    owners.iter().filter(|o| signed_in.contains(o)).count() >= 2
+}
+
 /// File name for an AppName (same rule as the other per-game files).
 pub fn file_name(app: &str) -> String {
     app.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
@@ -120,9 +138,20 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
 
     // Play with the active Epic account (WEENER → Epic accounts) when it owns the game, so
     // switching accounts switches who's signed in; otherwise with the account that installed it.
+    let owners: Vec<&str> = game["owners"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+    // "Choose the Epic account when launching" for launches Steam's Play didn't ask for (desktop
+    // shortcuts, steam://rungameid links; user, 2026-12-12): the UI shows Steam's Change account
+    // window; the chosen account is active when this goes on, closing the window cancels.
+    if ask_account_here(&data, app, &owners) {
+        steps.set("chooseaccount");
+        if let Choice::Cancel = steps.wait_choice() {
+            log(&format!("{title}: launch cancelled (no Epic account chosen)"));
+            return Ok(());
+        }
+        steps.set("starting");
+    }
     let accounts: Value = std::fs::read_to_string(data.join("accounts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!([]));
     let active = accounts.as_array().into_iter().flatten().find(|a| a["active"] == json!(true)).and_then(|a| a["id"].as_str());
-    let owners: Vec<&str> = game["owners"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
     let account = play_account(active, installer, &owners);
     let cfg = data.join("accounts").join(account);
     if account != installer {

@@ -30,6 +30,9 @@ interface ChooserMode {
   includeActive?: boolean;
   /** After the chosen account is active. */
   onChosen?: (id: string) => void;
+  /** The window closed without a choice (a launch waiting on it is cancelled). */
+  onClosed?: () => void;
+  chosen?: boolean;
   /** Link mode (user, 2026-12-09): Steam's own tiles (its saved sign-ins); choosing one calls this
    *  with that Steam login name instead of switching anything. No "+", no toggle. */
   linkSteam?: (accountName: string) => void;
@@ -46,7 +49,7 @@ function loc(token: string): string {
   return (L && L.m_mapTokens instanceof Map && L.m_mapTokens.get(token)) || '';
 }
 
-function inBigPicture(): boolean {
+export function inBigPicture(): boolean {
   try {
     const w = (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance;
     const d = w && w.BrowserWindow && w.BrowserWindow.document;
@@ -105,6 +108,12 @@ export async function openEpicAccountChooser(m: ChooserMode): Promise<boolean> {
 }
 
 function endChooser() {
+  const m = mode;
+  if (m && !m.chosen && m.onClosed) {
+    const cb = m.onClosed;
+    m.onClosed = undefined;
+    setTimeout(cb, 0);
+  }
   mode = null;
   closeChooser = null;
   if (restoreRestarts) setTimeout(() => restoreRestarts && !mode && restoreRestarts(), 500);
@@ -155,6 +164,7 @@ function chooserPart(type: any, props: any, create: any): any {
             activationHandling: {
               onActivate: (id: string) => {
                 const done = m.onChosen;
+                m.chosen = true;
                 if (closeChooser) closeChooser();
                 switchEpicAccount(id)
                   .then(() => done && done(id))

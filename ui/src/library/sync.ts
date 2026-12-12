@@ -115,7 +115,8 @@ async function ensureCollection(): Promise<any> {
   return c;
 }
 
-function cropBase64(b64: string, ext: string, w: number, h: number, as: 'jpeg' | 'png' = 'jpeg'): Promise<string> {
+/** `top` (0..1): where a too-tall picture is cut, 0 = keep the top, 0.5 = the centre. */
+function cropBase64(b64: string, ext: string, w: number, h: number, as: 'jpeg' | 'png' = 'jpeg', top = 0.5): Promise<string> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
@@ -127,7 +128,7 @@ function cropBase64(b64: string, ext: string, w: number, h: number, as: 'jpeg' |
         sx = (img.width - sw) / 2;
       } else {
         sh = img.width / target;
-        sy = (img.height - sh) / 2;
+        sy = (img.height - sh) * Math.min(1, Math.max(0, top));
       }
       const scale = Math.min(1, w / sw);
       const canvas = document.createElement('canvas');
@@ -177,7 +178,7 @@ async function applyArt(appId: number, appName: string): Promise<string[]> {
     let b64 = a.b64;
     let ext = a.ext === 'png' ? 'png' : 'jpg';
     if (a.crop) {
-      b64 = await cropBase64(a.b64, a.ext, a.crop[0], a.crop[1]);
+      b64 = await cropBase64(a.b64, a.ext, a.crop[0], a.crop[1], 'jpeg', typeof a.crop[2] === 'number' ? a.crop[2] : 0.5);
       ext = 'jpg';
     }
     await SteamClient.Apps.SetCustomArtworkForApp(appId, b64, ext, type);

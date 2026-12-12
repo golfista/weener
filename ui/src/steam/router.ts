@@ -21,8 +21,13 @@ function firstReactElement(doc: Document): Element | undefined {
   return undefined;
 }
 
-export function mainHistory(): any {
-  if (cached && cached.location) return cached;
+/** `fresh`: look it up again. Steam rebuilds its main window's router (a main window closed to the
+ * tray and opened again), and pushing onto the old one does nothing: Epic's sign-in loaded in a
+ * browser Steam wasn't showing (user, 2026-12-12: "add account while in my library does not go to
+ * add an account"). */
+export function mainHistory(fresh = false): any {
+  if (!fresh && cached && cached.location) return cached;
+  cached = undefined;
   const w = mainWindow();
   const start = w && w.document && firstReactElement(w.document);
   if (!start) return undefined;
@@ -57,7 +62,7 @@ export function currentPath(): string {
 }
 
 export function navigate(path: string) {
-  const h = mainHistory();
+  const h = mainHistory(true);
   if (h) h.push(path);
 }
 

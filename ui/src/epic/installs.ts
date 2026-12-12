@@ -414,7 +414,8 @@ let lastJobs: any[] = [];
 /** WEENER → Settings "Choose the Epic account when launching" (loaded from epicd's settings). */
 let askAccountOnLaunch = false;
 let skipAskFor = 0;
-let accountChooser: { applies: (appId: number) => boolean; open: (appId: number, launch: () => void) => void } | null = null;
+type ChooserOpen = (appId: number, launch: () => void, cancel?: () => void) => void;
+let accountChooser: { applies: (appId: number) => boolean; open: ChooserOpen; openWindow: ChooserOpen } | null = null;
 export function setAskAccountOnLaunch(v: boolean) {
   askAccountOnLaunch = v;
 }
@@ -425,8 +426,16 @@ export function launchGuardState(appId: number) {
 export function askAccountOnLaunchEnabled(): boolean {
   return askAccountOnLaunch;
 }
-export function setLaunchAccountChooser(applies: (appId: number) => boolean, open: (appId: number, launch: () => void) => void) {
-  accountChooser = { applies, open };
+export function setLaunchAccountChooser(applies: (appId: number) => boolean, open: ChooserOpen, openWindow?: ChooserOpen) {
+  accountChooser = { applies, open, openWindow: openWindow || open };
+}
+/** The launcher's own account step (a desktop shortcut or steam://rungameid link started the game,
+ *  so Steam's Play didn't ask): Steam's Change account window; false when it doesn't apply here. */
+export function chooseLaunchAccount(appId: number, chosen: () => void, cancelled: () => void): boolean {
+  if (!accountChooser || !accountChooser.applies(appId)) return false;
+  // its own window: the launch didn't start from Steam's window (user, 2026-12-12)
+  accountChooser.openWindow(appId, chosen, cancelled);
+  return true;
 }
 function loadLaunchSettings() {
   call('settings.get')
@@ -544,6 +553,8 @@ export function startEpicInstalls() {
     if (askAccountOnLaunch && accountChooser && skipAskFor !== appId && accountChooser.applies(appId)) {
       accountChooser.open(appId, () => {
         skipAskFor = appId;
+        // the launcher doesn't ask again (its own step is for shortcuts and links)
+        void call('launch.asked', { appName: g.appName }).catch(() => {});
         try {
           (window as any).SteamClient.Apps.RunGame(...args);
         } finally {

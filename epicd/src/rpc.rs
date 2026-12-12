@@ -366,6 +366,14 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             crate::wallet::refresh_async(state.clone(), Duration::from_secs(60));
             Ok(crate::wallet::get(state))
         }
+        // Steam's Play already asked which Epic account to use: the launcher doesn't ask again.
+        "launch.asked" => {
+            let app = p["appName"].as_str().ok_or("appName missing")?;
+            let dir = state.data_dir.join("launch");
+            let _ = std::fs::create_dir_all(&dir);
+            std::fs::write(dir.join(format!("{}.asked", crate::launch::file_name(app))), crate::accounts::now().to_string()).map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
         "launch.choice" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
             let choice = if p["choice"].as_str() == Some("retry") { "retry" } else { "continue" };
@@ -722,7 +730,8 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             // Fortnite, had an empty icon field; a seeded shortcut has none).
             let vdf = grid.parent().map(|c| c.join("shortcuts.vdf"));
             let icon = vdf.and_then(|f| std::fs::read(f).ok()).and_then(|b| crate::shortcutsvdf::parse(&b).ok()).and_then(|top| crate::shortcutsvdf::icon_of(&top, app_id as u32));
-            if icon.is_some_and(|i| i.trim().is_empty()) {
+            // ...or still points at weener's PNG: it moves to the .ico (desktop shortcuts need one).
+            if icon.as_deref().is_some_and(|i| i.trim().is_empty() || art::is_weener_png_icon(i)) {
                 if let Some(m) = applied.as_object_mut() {
                     m.remove("icon");
                 }

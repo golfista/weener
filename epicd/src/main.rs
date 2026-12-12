@@ -64,7 +64,7 @@ use serde_json::{Value, json};
 use cdp::Cdp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The version as weener shows it: "alpha0.10.03" for 0.10.3-alpha (user, 2026-12-09).
+/// The version as weener shows it: "alpha0.10.04" for 0.10.4-alpha (user, 2026-12-09).
 pub fn version_label() -> String {
     label_of(VERSION)
 }
@@ -193,17 +193,39 @@ fn main() {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         if asked > 0 && now.saturating_sub(asked) < 600 {
             let exe = steam.join("steam.exe");
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.current_dir(&steam);
+            // Out of Steam's job when Windows allows it; a job that forbids breaking away refuses
+            // with "Access is denied" (user, 2026-12-12: "restart steam closed it and did not opened
+            // it again"), so then a plain start, and last Explorer, which starts it outside any job.
+            let attempts: [(&str, u32); 2] = [("detached, out of the job", 0x0000_0008 | 0x0100_0000), ("detached", 0x0000_0008)];
+            let mut started = false;
+            for (how, flags) in attempts {
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.current_dir(&steam);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(flags);
+                }
+                #[cfg(not(windows))]
+                let _ = flags;
+                match cmd.spawn() {
+                    Ok(_) => {
+                        log(&format!("Steam restarted (weener's Restart Steam; {how})"));
+                        started = true;
+                        break;
+                    }
+                    Err(e) => log(&format!("couldn't start Steam again ({how}): {e}")),
+                }
+            }
             #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0000_0008 | 0x0100_0000);
+            if !started {
+                match std::process::Command::new("explorer.exe").arg(&exe).spawn() {
+                    Ok(_) => log("Steam restarted through Explorer (weener's Restart Steam)"),
+                    Err(e) => log(&format!("couldn't start Steam again (Explorer): {e}")),
+                }
             }
-            match cmd.spawn() {
-                Ok(_) => log("Steam restarted (weener's Restart Steam)"),
-                Err(e) => log(&format!("couldn't start Steam again: {e}")),
-            }
+            #[cfg(not(windows))]
+            let _ = started;
         }
         return;
     }
@@ -380,6 +402,8 @@ fn main() {
     rpc::start_launch_watch(state.clone());
     sac::start_daily(state.clone());
     stats::start(state.clone());
+    // New library art from weener's art server (art.rs).
+    art::start_watch(state.clone());
     // Epic launcher links open through weener (user, 2026-12-08).
     uri::register();
     storepage::start(state.clone());
@@ -636,6 +660,6 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "alpha0.10.03");
+        assert_eq!(super::version_label(), "alpha0.10.04");
     }
 }

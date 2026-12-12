@@ -108,10 +108,40 @@ export function onSettingsButtonClass(cb: () => void): () => void {
   return () => void listeners.delete(cb);
 }
 
+/** Classes that turned out not to be the settings look (another ButtonField Steam drew first). */
+const rejected = new Set<string>();
+
+/**
+ * Checks the learned class on weener's page: buttons with it and no padding mean Steam's first
+ * ButtonField wasn't a settings one (user, 2026-12-12: the buttons looked "weird", Link and Sign out
+ * with no padding). The class is dropped, weener's buttons go back to the measured look and the
+ * next ButtonField Steam draws is tried.
+ */
+export function checkSettingsButtonClass(root: Element | null | undefined) {
+  if (!buttonClass || !root) return;
+  const first = buttonClass.split(/\s+/)[0];
+  if (!first) return;
+  // ButtonField puts the class on its row, DialogButton on the button itself: measure the button.
+  let el: Element | null = null;
+  try {
+    const hit = root.querySelector('.' + CSS.escape(first));
+    el = hit && (hit.tagName === 'BUTTON' ? hit : hit.querySelector('button'));
+  } catch {}
+  if (!el) return;
+  const view = el.ownerDocument && el.ownerDocument.defaultView;
+  if (!view) return;
+  const pad = parseFloat(view.getComputedStyle(el).paddingLeft || '0');
+  if (pad >= 6) return;
+  rejected.add(buttonClass);
+  console.warn('[weener] settings button class gave no padding; using the measured look', buttonClass);
+  buttonClass = null;
+  setTimeout(() => listeners.forEach((cb) => cb()), 0);
+}
+
 export const learnSettingsButtonPatch: JsxPatch = {
   id: 'learn-settings-button',
   apply(type, props) {
-    if (buttonClass || !props || typeof props.className !== 'string' || !props.className) return;
+    if (buttonClass || !props || typeof props.className !== 'string' || !props.className || rejected.has(props.className)) return;
     const bf = parts && parts.ButtonField;
     if (!bf || type !== bf) return;
     buttonClass = props.className;

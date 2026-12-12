@@ -10,6 +10,7 @@
 // epicd's launch process reports its steps (launch.status); see epicd launch.rs `Steps`.
 
 import { call, on } from '../ipc';
+import { chooseLaunchAccount } from './installs';
 import { openInSteamBrowser } from '../steam/router';
 import { allEpicGames } from './state';
 import { emitGameActionEnd, emitGameActionStart, emitGameActionTaskFor, emitGameActionUserRequest, setEpicLaunchActions } from '../steam/clienthooks';
@@ -57,7 +58,7 @@ export function onLaunchChanged(cb: () => void): () => void {
 export function launchDisplayStatus(appId: number): number {
   const l = launches.get(appId);
   if (!l) return closing.has(appId) ? TERMINATING : 0;
-  if (l.phase === 'syncing' || l.phase === 'starting' || l.phase === 'cloudfailed' || PREREQ_PHASES.includes(l.phase)) return LAUNCHING;
+  if (l.phase === 'syncing' || l.phase === 'starting' || l.phase === 'cloudfailed' || l.phase === 'chooseaccount' || PREREQ_PHASES.includes(l.phase)) return LAUNCHING;
   if (l.phase === 'stopping') return TERMINATING;
   if (l.phase === 'finishing') {
     const g = allEpicGames().find((x) => x.appId === appId);
@@ -110,7 +111,23 @@ function apply(list: any[]) {
     l.detail = String(s.detail || '');
     const before = l.phase;
     l.phase = String(s.phase);
-    if (l.phase === 'cloudfailed') {
+    if (l.phase === 'chooseaccount') {
+      // A shortcut or link started the game with "Choose the Epic account when launching" on
+      // (user, 2026-12-12: "while clicking a shortcut and this option is enabled … it will still show
+      // the pop up right?"): Steam's Change account window; closing it cancels the launch.
+      if (!l.actionId) {
+        l.actionId = nextAction++;
+        emitGameActionStart(l.actionId, l.gameid, 'LaunchApp', 100);
+      }
+      emitGameActionTaskFor(l.actionId, l.gameid, 'LaunchApp', 'CreatingProcess', '');
+      const app = l.appName;
+      const shown = chooseLaunchAccount(
+        l.appId,
+        () => void call('launch.choice', { appName: app, choice: 'continue' }).catch(() => {}),
+        () => void call('launch.stop', { appName: app }).catch(() => {}),
+      );
+      if (!shown) void call('launch.choice', { appName: app, choice: 'continue' }).catch(() => {});
+    } else if (l.phase === 'cloudfailed') {
       // Steam Cloud failed before the launch: Steam's own "Unable to sync" dialog (its user request
       // "SynchronizingCloud" / "syncfailed"); Play anyway continues, Cancel stops the launch.
       if (!l.actionId) {

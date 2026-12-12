@@ -21,7 +21,7 @@ import { setAskAccountOnLaunch } from '../epic/installs';
 import { DEFAULT_CREATOR_CODE, KOFI_URL, SUPPORT_URL, openGuide } from './Onboarding';
 import { openInSteamBrowser } from '../steam/router';
 import { loadWeenerUpdate, restartSteam } from '../steam/restart';
-import { SETTINGS_BUTTON_FALLBACK, loadSettingsParts, onSettingsButtonClass, settingsButtonClass, settingsParts, settingsPartsComplete } from '../steam/settingsParts';
+import { SETTINGS_BUTTON_FALLBACK, checkSettingsButtonClass, loadSettingsParts, onSettingsButtonClass, settingsButtonClass, settingsParts, settingsPartsComplete } from '../steam/settingsParts';
 
 interface Account {
   id: string;
@@ -213,6 +213,11 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
   // is hidden there; second-PC tester, 2026-12-09).
   const [rootEl, setRootEl] = useState<any>(null);
   const inBigPicture = () => !!(rootEl && rootEl.ownerDocument && rootEl.ownerDocument.title === 'Steam Big Picture Mode');
+  // The learned settings-button class is checked on the drawn page (settingsParts).
+  useEffect(() => {
+    const id = setTimeout(() => checkSettingsButtonClass(rootEl), 300);
+    return () => clearTimeout(id);
+  });
   const signIn = (add: boolean) => startEpicSignIn(add, inBigPicture() ? openInBigPictureWeb : undefined);
 
   useEffect(() => {

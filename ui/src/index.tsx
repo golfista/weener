@@ -2,6 +2,8 @@
 // Runs at document start (before Steam's library.js) via Page.addScriptToEvaluateOnNewDocument,
 // so the element hook is in place before Steam renders its windows.
 
+import { openLaunchAccountWindow } from './patches/epicAccount';
+import { steamChunkExports } from './steam/modules';
 import { mobxTrace } from './debug/mobxTrace'; // first: hooks MobX before Steam creates it (debug flag only)
 import { mobxRecoveries, startMobxGuard } from './steam/mobxGuard';
 import { openGuide, startOnboarding } from './pages/Onboarding';
@@ -95,6 +97,27 @@ import { VERSION_LABEL as VERSION } from './version';
     debugEpicRequests: setEpicRequests,
     openAddEpicFriendWindow,
     launchGuard: launchGuardState,
+    /** Debugging: the launch account window for a game, without launching (logs the outcome). */
+    previewLaunchChooser: (appId: number) => openLaunchAccountWindow(appId, () => console.log('[weener] preview: chosen'), () => console.log('[weener] preview: cancelled')),
+    /** Debugging: Steam's exported functions whose code contains `text` (chunk index, name, size). */
+    findSteamCode: (text: string) => {
+      const out: string[] = [];
+      steamChunkExports().forEach((m: any, i: number) => {
+        for (const k of Object.keys(m)) {
+          const d = Object.getOwnPropertyDescriptor(m, k);
+          const v = d && d.value;
+          if (typeof v !== 'function') continue;
+          let s = '';
+          try {
+            s = Function.prototype.toString.call(v);
+          } catch {
+            continue;
+          }
+          if (s.includes(text)) out.push(i + ':' + k + ':' + s.length);
+        }
+      });
+      return out;
+    },
     profilePatches,
     mobxTrace,
     mobxRecoveries,

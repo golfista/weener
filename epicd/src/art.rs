@@ -95,7 +95,182 @@ pub fn fingerprint(bytes: &[u8]) -> String {
 fn inputs(game: &Value, sgdb: bool) -> String {
     // "v2": bump when the asset set changes (v2 added icons), so caches are re-resolved once.
     // (The game's own .exe icon is added to a cached answer without re-resolving, below.)
-    format!("v2|{}|{}|{}|sgdb={sgdb}", game["title"], game["imageVersions"], game["installed"]["version"])
+    // The server's revision of the game's links: new links on the server re-resolve the cache.
+    let epic_first = if epic_key_art_first(game) {
+        let rev = server_art(game).and_then(|a| a["rev"].as_str().map(str::to_string)).unwrap_or_default();
+        format!("|epic-key-art=2|srv={rev}")
+    } else {
+        String::new()
+    };
+    format!("v2|{}|{}|{}|sgdb={sgdb}{epic_first}", game["title"], game["imageVersions"], game["installed"]["version"])
+}
+
+/// Fortnite is on no other store, and SteamGridDB's top-voted cover and header are the 2017
+/// Save the World key art (user, 2026-12-12: "now we are doing the fn images", Rocket League's
+/// look official). Epic's own store art is the current season's and changes with each season
+/// (`imageVersions` is in the inputs), so it wins for the cover and the header. The hero and logo
+/// come from the PlayStation Store (`ps_hero_logo`): Epic's wide art has the FORTNITE title in it,
+/// and Steam draws the logo over the hero. SteamGridDB's stay when PlayStation's can't be read.
+fn epic_key_art_first(game: &Value) -> bool {
+    game["appName"].as_str() == Some("Fortnite")
+}
+
+/// Cover and header from Epic's store art, for the games in `epic_key_art_first`.
+/// Crops: `[w, h, top]`, `top` = where the cut is taken (0 top, 0.5 centre); key art keeps its
+/// faces near the top, so the header is cut mostly from the bottom.
+fn epic_key_art(agent: &ureq::Agent, game: &Value) -> serde_json::Map<String, Value> {
+    let images = &game["images"];
+    let mut assets = serde_json::Map::new();
+    if let Some(u) = images["DieselGameBoxTall"].as_str() {
+        if let Some(b) = get_bytes(agent, u) {
+            assets.insert("capsule".into(), asset(b, ext_of(u), Some((600, 900))));
+        }
+    }
+    if let Some(u) = images["DieselGameBox"].as_str() {
+        if let Some(b) = get_bytes(agent, u) {
+            let mut a = asset(b, ext_of(u), Some((920, 430)));
+            a["crop"] = json!([920, 430, 0.16]);
+            assets.insert("header".into(), a);
+        }
+    }
+    assets
+}
+
+/// weener's art list (stats.cantv.us, closed source like the rest of the stats service; user,
+/// 2026-12-12: "in a server, can we keep like the up to date urls so a weener install just fetches
+/// cantv and updates faster"): the server checks Epic's catalog and the PlayStation Store every 30
+/// minutes and keeps the current links of games like Fortnite, so installs ask it one small question
+/// instead of reading the stores (the PlayStation page is 1 MB) and see new art within the hour
+/// (`start_watch`). When it can't be reached, epicd reads the stores itself (below).
+const ART_SERVER: &str = "https://stats.cantv.us/api/art";
+/// How long an answer from the server is used before asking again.
+const ART_SERVER_TTL: Duration = Duration::from_secs(25 * 60);
+
+fn server_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, Option<Value>)>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Option<Value>)>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// The server's art list, asked at most every `ART_SERVER_TTL` (or now with `force`).
+fn server_list(force: bool) -> Option<Value> {
+    let mut c = server_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, v)) = c.as_ref() {
+        if !force && at.elapsed() < ART_SERVER_TTL {
+            return v.clone();
+        }
+    }
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .user_agent("weener/0.1 (Steam client mod)")
+        .build()
+        .new_agent();
+    let v = get_json(&agent, ART_SERVER).filter(|v| v["games"].is_object());
+    // said in epicd.log (user, 2026-12-12: "if the server fails tell the weener stuff when fetching
+    // and fallback to epic"); art then comes from the stores themselves
+    if v.is_none() {
+        crate::log("art: weener's art server (stats.cantv.us) didn't answer; art comes straight from Epic and the PlayStation Store");
+    }
+    // a failed answer keeps the last good one, and is retried after the same wait
+    let keep = v.clone().or_else(|| c.as_ref().and_then(|(_, old)| old.clone()));
+    *c = Some((std::time::Instant::now(), keep.clone()));
+    keep
+}
+
+/// The server's entry for a game: `{ rev, assets: { kind: { url, crop? } } }`.
+fn server_art(game: &Value) -> Option<Value> {
+    let app = game["appName"].as_str()?;
+    let entry = server_list(false)?["games"][app].clone();
+    entry["assets"].as_object().is_some_and(|a| !a.is_empty()).then_some(entry)
+}
+
+/// Only the stores' own image hosts are downloaded from links the server gives.
+fn allowed_art_url(url: &str) -> bool {
+    ["https://cdn1.epicgames.com/", "https://cdn2.unrealengine.com/", "https://image.api.playstation.com/"]
+        .iter()
+        .any(|p| url.starts_with(p))
+        && url.len() < 500
+}
+
+/// The server's links downloaded, in the cache's asset format. Kinds: capsule, header, hero, logo.
+fn server_assets(agent: &ureq::Agent, entry: &Value) -> serde_json::Map<String, Value> {
+    let mut assets = serde_json::Map::new();
+    for kind in ["capsule", "header", "hero", "logo"] {
+        let a = &entry["assets"][kind];
+        let Some(url) = a["url"].as_str().filter(|u| allowed_art_url(u)) else { continue };
+        let Some(b) = get_bytes(agent, url) else { continue };
+        if kind == "logo" && !b.starts_with(b"\x89PNG") {
+            continue;
+        }
+        let mut v = asset(b, if kind == "logo" { "png" } else { ext_of(url) }, None);
+        // crop: [w, h] or [w, h, top]
+        if let Some(c) = a["crop"].as_array() {
+            let n: Vec<f64> = c.iter().filter_map(Value::as_f64).collect();
+            let ok = (n.len() == 2 || n.len() == 3) && n.len() == c.len() && n[0] >= 1.0 && n[0] <= 8192.0 && n[1] >= 1.0 && n[1] <= 8192.0 && n.get(2).is_none_or(|t| (0.0..=1.0).contains(t));
+            if ok {
+                v["crop"] = Value::Array(c.clone());
+            }
+        }
+        assets.insert(kind.into(), v);
+    }
+    assets
+}
+
+/// Every 30 minutes: when the server's links for a game in the library changed (its cached art was
+/// resolved with another revision), the UI re-syncs, which resolves and applies the new art.
+pub fn start_watch(state: std::sync::Arc<crate::state::State>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(90));
+        loop {
+            if let Some(list) = server_list(true) {
+                let dir = state.data_dir.join("art");
+                let stale = list["games"].as_object().into_iter().flatten().any(|(app, e)| {
+                    let Some(rev) = e["rev"].as_str() else { return false };
+                    let Some(cached) = std::fs::read_to_string(dir.join(format!("{app}.json"))).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
+                    !cached["inputs"].as_str().unwrap_or("").contains(&format!("|srv={rev}"))
+                });
+                if stale {
+                    crate::log("art: new links on the art server; syncing the library's art");
+                    state.emit("library.changed", crate::rpc::read_library(&state));
+                }
+            }
+            std::thread::sleep(Duration::from_secs(30 * 60));
+        }
+    });
+}
+
+/// Fortnite's PlayStation Store concept (public page, no sign-in). PlayStation keeps the
+/// current season's art in separate roles (user, 2026-12-12: "in ps5 they have a wide banner"):
+/// the PS5 game hub background without the title (`GAMEHUB_COVER_ART`, 3840x2160) and the
+/// season's logo alone (`LOGO`, transparent PNG): exactly Steam's hero and logo. Epic's own
+/// catalog has only art with the title in it.
+const PS_CONCEPT: &str = "https://store.playstation.com/en-us/concept/228748";
+
+/// First image URL the page gives for a media role (the concept's own media come first).
+fn ps_media(page: &str, role: &str) -> Option<String> {
+    let key = format!(r#""role":"{role}","type":"IMAGE","url":""#);
+    let start = page.find(&key)? + key.len();
+    let url = &page[start..start + page[start..].find('"')?];
+    url.starts_with("https://image.api.playstation.com/").then(|| url.to_string())
+}
+
+/// Hero and logo from the PlayStation Store, for the games in `epic_key_art_first`.
+fn ps_hero_logo(agent: &ureq::Agent) -> serde_json::Map<String, Value> {
+    let mut assets = serde_json::Map::new();
+    let Some(page) = get_bytes(agent, PS_CONCEPT).and_then(|b| String::from_utf8(b).ok()) else { return assets };
+    if let Some(u) = ps_media(&page, "GAMEHUB_COVER_ART") {
+        if let Some(b) = get_bytes(agent, &u) {
+            // Faces are near the top of the key art; Steam's play bar covers the bottom.
+            let mut a = asset(b, ext_of(&u), Some((3840, 1240)));
+            a["crop"] = json!([3840, 1240, 0.0]);
+            assets.insert("hero".into(), a);
+        }
+    }
+    if let Some(u) = ps_media(&page, "LOGO") {
+        if let Some(b) = get_bytes(agent, &u).filter(|b| b.starts_with(b"\x89PNG")) {
+            assets.insert("logo".into(), asset(b, "png", None));
+        }
+    }
+    assets
 }
 
 /// SteamGridDB (with the user's API key): the game found by exact title, then its top-voted
@@ -251,6 +426,25 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
         out["assets"] = Value::Object(assets);
     }
 
+    // Fortnite: Epic's current-season cover and header over whatever was found above.
+    if epic_key_art_first(game) && out["source"] != "epic" {
+        // weener's art server first; the stores themselves for whatever it didn't give
+        let mut got = server_art(game).map(|e| server_assets(&agent, &e)).unwrap_or_default();
+        if !got.contains_key("capsule") || !got.contains_key("header") {
+            for (k, v) in epic_key_art(&agent, game) {
+                got.entry(k).or_insert(v);
+            }
+        }
+        if !got.contains_key("hero") || !got.contains_key("logo") {
+            for (k, v) in ps_hero_logo(&agent) {
+                got.entry(k).or_insert(v);
+            }
+        }
+        if let Some(assets) = out["assets"].as_object_mut() {
+            assets.extend(got);
+        }
+    }
+
     // The game's own icon (its .exe's, what Windows and the Epic launcher show) wins for the
     // library list once the game is installed; kept after an uninstall.
     if let Some(b) = exe_icon(cache_dir, game) {
@@ -307,8 +501,81 @@ pub fn save_icon(data_dir: &Path, app: &str, b64: &str) -> Result<std::path::Pat
     let dir = data_dir.join("icons");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{name}.png"));
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    Ok(path)
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    // Steam copies a shortcut's icon path into the desktop shortcuts it makes (a .url file), and
+    // Windows draws no PNG there: a blank page (user, 2026-12-12: "desktop shortcuts do not show the
+    // icon?"). The same picture as an .ico serves both Steam's list and the desktop.
+    let Some(ico) = png_to_ico(&bytes) else { return Ok(path) };
+    let ico_path = dir.join(format!("{name}.ico"));
+    std::fs::write(&ico_path, ico).map_err(|e| e.to_string())?;
+    fix_desktop_shortcuts(data_dir);
+    Ok(ico_path)
+}
+
+/// A PNG wrapped as a one-image .ico (PNG-compressed icons: Windows Vista and later).
+pub fn png_to_ico(png: &[u8]) -> Option<Vec<u8>> {
+    if png.len() < 24 || !png.starts_with(b"\x89PNG\r\n\x1a\n") || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    let dim = |n: u32| if n >= 256 { 0u8 } else { n as u8 };
+    let mut out = Vec::with_capacity(22 + png.len());
+    out.extend_from_slice(&[0, 0, 1, 0, 1, 0]); // reserved, type 1 (icon), one image
+    out.extend_from_slice(&[dim(w), dim(h), 0, 0]); // size (0 = 256), no palette, reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+    out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    out.extend_from_slice(&22u32.to_le_bytes()); // the image follows the header
+    out.extend_from_slice(png);
+    Some(out)
+}
+
+/// True for a path to one of weener's PNG list icons (`data\icons\<name>.png`).
+pub fn is_weener_png_icon(path: &str) -> bool {
+    let p = path.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    p.contains("\\weener\\data\\icons\\") && p.ends_with(".png")
+}
+
+/// Desktop shortcuts Steam made while a shortcut pointed at weener's PNG: pointed at the .ico
+/// beside it (only the IconFile line of .url files whose icon is one of weener's PNGs changes).
+pub fn fix_desktop_shortcuts(data_dir: &Path) {
+    let _ = data_dir;
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for var in ["USERPROFILE", "OneDrive", "PUBLIC"] {
+        if let Some(base) = std::env::var_os(var) {
+            dirs.push(Path::new(&base).join("Desktop"));
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("url")) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let mut changed = false;
+            let lines: Vec<String> = text
+                .lines()
+                .map(|l| match l.strip_prefix("IconFile=") {
+                    Some(icon) if is_weener_png_icon(icon) => {
+                        let ico = format!("{}.ico", &icon.trim()[..icon.trim().len() - 4]);
+                        if Path::new(&ico).exists() {
+                            changed = true;
+                            format!("IconFile={ico}")
+                        } else {
+                            l.to_string()
+                        }
+                    }
+                    _ => l.to_string(),
+                })
+                .collect();
+            if changed {
+                let _ = std::fs::write(&p, lines.join("\r\n") + "\r\n");
+            }
+        }
+    }
 }
 
 /// Steam's custom art files in `userdata\<account>\config\grid` (checked 2026-12-07):
@@ -408,6 +675,39 @@ pub fn record_applied(grid: &Path, app_id: u64, kinds: &Value, applied: &mut Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_as_ico() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&256u32.to_be_bytes());
+        png.extend_from_slice(&256u32.to_be_bytes());
+        let ico = png_to_ico(&png).unwrap();
+        assert_eq!(&ico[..8], &[0, 0, 1, 0, 1, 0, 0, 0]);
+        assert_eq!(u32::from_le_bytes(ico[14..18].try_into().unwrap()) as usize, png.len());
+        assert_eq!(&ico[22..], &png[..]);
+        assert!(png_to_ico(b"not a png at all, nope").is_none());
+        assert!(is_weener_png_icon(r"C:\program files (x86)\steam\weener\data\icons\Fortnite.png"));
+        assert!(!is_weener_png_icon(r"C:\games\Fortnite.png"));
+        assert!(!is_weener_png_icon(r"C:\program files (x86)\steam\weener\data\icons\Fortnite.ico"));
+    }
+
+    #[test]
+    fn art_server_links_only_from_the_stores() {
+        assert!(allowed_art_url("https://image.api.playstation.com/vulcan/ap/rnd/x.png"));
+        assert!(allowed_art_url("https://cdn1.epicgames.com/item/fn/x"));
+        assert!(!allowed_art_url("https://cdn1.epicgames.com.evil.example/x"));
+        assert!(!allowed_art_url("http://cdn1.epicgames.com/x"));
+        let e = json!({ "assets": { "hero": { "url": "https://evil.example/x.jpg" } } });
+        assert!(server_assets(&agent(), &e).is_empty());
+    }
+
+    #[test]
+    fn playstation_media_first_of_its_role() {
+        let page = r#"x{"role":"LOGO","type":"IMAGE","url":"https://image.api.playstation.com/a/1.png"}{"role":"LOGO","type":"IMAGE","url":"https://image.api.playstation.com/a/2.png"}{"role":"GAMEHUB_COVER_ART","type":"IMAGE","url":"https://evil.example/x.jpg"}"#;
+        assert_eq!(ps_media(page, "LOGO").as_deref(), Some("https://image.api.playstation.com/a/1.png"));
+        assert_eq!(ps_media(page, "GAMEHUB_COVER_ART"), None);
+        assert_eq!(ps_media(page, "MASTER"), None);
+    }
 
     fn art(fp: &str) -> Value {
         json!({ "source": "epic", "assets": { "capsule": { "fp": fp, "b64": "", "ext": "jpg" } } })

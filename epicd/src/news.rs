@@ -34,10 +34,33 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).user_agent("weener/0.1").build().into()
 }
 
-fn get_data(agent: &ureq::Agent, path: &str) -> Option<Value> {
-    let mut res = agent.get(&format!("{SITE}/{path}.data")).call().ok()?;
+/// weener's news cache (stats.cantv.us; user, 2026-12-12: "also the news as well so they are faster
+/// cache them in the server"): the same pages of Epic's community site, kept and refreshed there.
+const CACHE: &str = "https://stats.cantv.us/api/news/";
+
+fn read_all(mut res: ureq::http::Response<ureq::Body>) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     res.body_mut().as_reader().read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// A page of Epic's community site (`rel`: path and query, no leading slash): from weener's cache,
+/// or, when that doesn't answer (said once in epicd.log), from the site itself.
+fn fetch(agent: &ureq::Agent, rel: &str) -> Option<Vec<u8>> {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let quick = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).user_agent("weener/0.1").build().new_agent();
+    if let Some(b) = quick.get(&format!("{CACHE}{rel}")).call().ok().and_then(read_all).filter(|b| !b.is_empty()) {
+        WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
+        return Some(b);
+    }
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::log("news: weener's news cache (stats.cantv.us) didn't answer; reading Epic's community site directly");
+    }
+    agent.get(&format!("{SITE}/{rel}")).call().ok().and_then(read_all)
+}
+
+fn get_data(agent: &ureq::Agent, path: &str) -> Option<Value> {
+    let buf = fetch(agent, &format!("{path}.data"))?;
     let arr: Vec<Value> = serde_json::from_slice(&buf).ok()?;
     Some(TurboStream { arr: &arr }.decode(0, 0))
 }
@@ -232,14 +255,12 @@ fn post_from_thread(t: &Value) -> Option<Value> {
 /// cursor, more after this)`. `list` is `threads?channelHashId=…` (a channel) or
 /// `community-highlights?communityHashId=…` (Epic's own posts across its channels).
 fn list_page(agent: &ureq::Agent, list: &str, cursor: Option<&str>) -> Option<(Vec<Value>, Option<String>, bool)> {
-    let mut url = format!("{SITE}/api/community/v1/community-web/{list}&size=50&filterForGeneralAudience=false&locale=en&includes=title,replyCount,channel,thumbnailStorageKey,profile,excerpt,reactions");
+    let mut rel = format!("api/community/v1/community-web/{list}&size=50&filterForGeneralAudience=false&locale=en&includes=title,replyCount,channel,thumbnailStorageKey,profile,excerpt,reactions");
     if let Some(c) = cursor {
-        url.push_str("&cursor=");
-        url.push_str(&url_encode(c));
+        rel.push_str("&cursor=");
+        rel.push_str(&url_encode(c));
     }
-    let mut res = agent.get(&url).call().ok()?;
-    let mut buf = Vec::new();
-    res.body_mut().as_reader().read_to_end(&mut buf).ok()?;
+    let buf = fetch(agent, &rel)?;
     let v: Value = serde_json::from_slice(&buf).ok()?;
     let items = v["items"].as_array()?.clone();
     Some((items, v["cursor"].as_str().map(str::to_string), v["hasNext"] == json!(true)))

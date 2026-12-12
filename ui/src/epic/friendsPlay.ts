@@ -12,7 +12,7 @@
 import { scanChunks, steamChunkExports } from '../steam/modules';
 import { call } from '../ipc';
 import { epicGame } from './state';
-import { fakeAccountId } from './steamFriendsList';
+import { epicFriendsLoaded, fakeAccountId, knownEpicFriend } from './steamFriendsList';
 import { openInSteamBrowser } from '../steam/router';
 import type { JsxPatch } from '../steam/jsxhook';
 import { openEpicFriends } from './friendsWindow';
@@ -29,7 +29,13 @@ function productOf(appId: number): string {
 
 /** Steam's reply shape for GetFriendsGameplayInfo, built from epicd's lists. */
 async function gameplayInfo(appId: number): Promise<any> {
+  // Right after an account switch the Epic store is rebuilt with the new account's friends: wait
+  // for it (a few seconds at most), and list only friends it has. Ids it doesn't know drew as "?"
+  // with no name (user, 2026-12-12, after switching accounts several times).
+  for (let i = 0; i < 20 && !epicFriendsLoaded(); i++) await new Promise((res) => setTimeout(res, 250));
   const r: any = await call('social.played', { product: productOf(appId) }, 15000).catch(() => null);
+  const known = (x: any) => x && typeof x.id === 'string' && knownEpicFriend(x.id);
+  if (r) for (const k of ['played_recently', 'played_ever']) if (Array.isArray(r[k])) r[k] = r[k].filter(known);
   const row = (id: string, recent: number, total: number) => ({ steamid: id64(id), minutes_played: recent, minutes_played_forever: total });
   return {
     // Steam draws "playing right now" from its friend store (GetFriendsInGame, the Epic game

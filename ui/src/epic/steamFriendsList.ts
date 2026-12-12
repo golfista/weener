@@ -854,6 +854,14 @@ setEpicResolver((id: number) => {
  * Switching Epic accounts: the Epic window starts fresh (a new store for the new account's friends;
  * the old account's players stay out of Steam's lookups).
  */
+/** Epic friends the Epic store has now (the active account's), and whether it has any yet. */
+export function knownEpicFriend(epicId: string): boolean {
+  return players.has(epicId);
+}
+export function epicFriendsLoaded(): boolean {
+  return players.size > 0;
+}
+
 export function resetEpicFriends() {
   if (!store) return;
   for (const [aid] of byAccount) byAccount.delete(aid);

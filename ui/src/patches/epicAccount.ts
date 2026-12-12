@@ -31,9 +31,11 @@ import { epicGame } from '../epic/state';
 import { epicOwners } from '../epic/ownership';
 import { setLaunchAccountChooser } from '../epic/installs';
 import { walletBalanceClass } from '../steam/classes';
-import { openEpicAccountChooser } from '../epic/accountChooser';
+import { inBigPicture, openEpicAccountChooser } from '../epic/accountChooser';
 import { epicLogo } from '../epic/logo';
-import { openGuide } from '../pages/Onboarding';
+import { findSteamParts, openGuide } from '../pages/Onboarding';
+import { settingsParts } from '../steam/settingsParts';
+import { askAccountOnLaunchEnabled, setAskAccountOnLaunch } from '../epic/installs';
 import { openWeenerSettings } from './settingsPage';
 
 export const EPIC_ACCOUNT_URL = 'https://accounts.epicgames.com/account/personal';
@@ -282,7 +284,7 @@ function choose(a: Account, props: { close: () => void; onChosen?: (id: string) 
   if (props.onChosen) done.then(() => props.onChosen!(a.id)).catch((e: any) => console.warn('[weener] switch', e));
 }
 
-function SteamSwitcher(props: { close: () => void; title?: string; text?: string; only?: string[]; onChosen?: (id: string) => void }) {
+function SteamSwitcher(props: { close: () => void; title?: string; text?: string; only?: string[]; onChosen?: (id: string) => void; onAdd?: () => void }) {
   const all = useAccounts();
   const list = props.only ? all.filter((a) => props.only!.includes(a.id)) : all;
   const item = (key: string, cls: string, role: string, onClick: () => void, frame: any, name: string, sub: string) =>
@@ -307,7 +309,7 @@ function SteamSwitcher(props: { close: () => void; title?: string; text?: string
       ...list.map((a) =>
         item(a.id, SW.user, 'button', () => choose(a, props), h(Avatar, { account: a, size: 96, fill: true }), a.displayName, a.active ? 'Current account' : 'Epic account'),
       ),
-      props.only ? null : item('+add', SW.add, 'link', () => (props.close(), startSignIn()), plusSvg(), 'Add Account', ''),
+      props.onAdd ? item('+add', SW.add, 'link', props.onAdd, plusSvg(), 'Add Account', '') : props.only ? null : item('+add', SW.add, 'link', () => (props.close(), startSignIn()), plusSvg(), 'Add Account', ''),
     ),
   );
 }
@@ -389,20 +391,103 @@ export function openSwitchForGame(appId: number) {
  * WEENER → Settings "Choose the Epic account when launching": Steam's account picker with the
  * accounts that own the game; the chosen one becomes active, then the game starts.
  */
-function chooseAccountForLaunch(appId: number, launch: () => void) {
+function chooseAccountForLaunch(appId: number, launch: () => void, cancel?: () => void) {
   const g = epicGame(appId);
   const owners = epicOwners(appId);
   const title = 'Play ' + (g ? g.title : 'game');
   const text = 'Choose the Epic account to play with.';
   // Steam's own Change account window (desktop and Big Picture), the owners as tiles.
-  void openEpicAccountChooser({ title, subtitle: text, only: owners, includeActive: true, onChosen: () => launch() }).then((ok) => ok || openModal(
+  void openEpicAccountChooser({ title, subtitle: text, only: owners, includeActive: true, onChosen: () => launch(), onClosed: cancel }).then((ok) => ok || openModal(
     steamSwitcherCss()
       ? { title: '', description: '', body: (close) => h(SteamSwitcher, { close, title, text, only: owners, onChosen: () => launch() }), bare: true, noButtons: true }
       : { title, description: text, body: (close) => h(AccountTiles, { close, only: owners, onChosen: () => launch() }), centered: true, noButtons: true },
   ));
 }
+/** The account window for a launch Steam's Play didn't ask for (a desktop shortcut or a
+ *  steam://rungameid link): the same window, as its own Steam window, so Steam's main window isn't
+ *  taken over (user, 2026-12-12: "make the account selector its own window instead of taking the
+ *  whole steam one, it has to look the same"). Steam's own Change account window can't be popped
+ *  out (Steam opens it as a modal of its main window), so this is weener's copy drawn with Steam's
+ *  switcher classes plus Steam's switch row. Closing it cancels the launch. */
+function LaunchChooser(props: { closeModal?: () => void; title: string; only: string[]; onChosen: () => void; onPicked: () => void; onAdd: () => void }) {
+  const [ask, setAsk] = useState(askAccountOnLaunchEnabled());
+  const T = settingsParts().ToggleField;
+  const label = 'Ask which Epic account to use when launching a game';
+  const onToggle = (v: boolean) => {
+    setAsk(v);
+    setAskAccountOnLaunch(v);
+    void call('settings.set', { key: 'askAccountOnLaunch', value: !!v }).catch(() => {});
+  };
+  return h(
+    'div',
+    {
+      className: 'weener-launch-chooser',
+      // Steam's dialog: its background and the blue line along the top
+      style: { padding: '28px 24px 28px', minHeight: '100vh', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 56, background: 'radial-gradient(circle at top left, rgba(74, 81, 92, 0.4) 0%, rgba(75, 81, 92, 0) 60%), #25282e', borderTop: '2px solid #1a9fff' },
+    },
+    // the switch row without the settings box around it, as in Steam's window
+    h('style', null, '.weener-launch-toggle > div { background: transparent !important; box-shadow: none !important; padding: 0 !important; } body { margin: 0; }'),
+    h(SteamSwitcher, {
+      close: () => (props.onPicked(), props.closeModal && props.closeModal()),
+      title: props.title,
+      text: 'Choose the Epic account to play with.',
+      only: props.only,
+      onChosen: props.onChosen,
+      onAdd: props.onAdd,
+    }),
+    h(
+      'div',
+      { style: { display: 'flex', justifyContent: 'center' } },
+      T
+        ? h('div', { className: 'weener-launch-toggle', style: { width: 470 } }, h(T, { label, checked: ask, onChange: onToggle, bottomSeparator: 'none' }))
+        : h('label', { style: { display: 'flex', gap: 12, alignItems: 'center', fontSize: 15, color: '#dcdedf' } }, label, h('input', { type: 'checkbox', checked: ask, onChange: (e: any) => onToggle(!!e.target.checked) })),
+    ),
+  );
+}
+
+function chooseAccountInOwnWindow(appId: number, launch: () => void, cancel?: () => void) {
+  // Big Picture: Steam's own Change account window there (its pop-up over Big Picture, made for
+  // the controller); a desktop window would open behind it (user, 2026-12-12: "make sure big picture
+  // also works as intended too with its own pop up").
+  if (inBigPicture()) return chooseAccountForLaunch(appId, launch, cancel);
+  const parts = findSteamParts();
+  const w = mainWindow();
+  if (!parts || !w || !steamSwitcherCss()) return chooseAccountForLaunch(appId, launch, cancel);
+  const g = epicGame(appId);
+  const title = 'Play ' + (g ? g.title : 'game');
+  // closing without a pick (or with "+") cancels the launch
+  let picked = false;
+  let adding = false;
+  let handle: any = null;
+  const onAdd = () => {
+    adding = true;
+    try {
+      handle && handle.Close();
+    } catch {}
+    startSignIn();
+  };
+  const body = h(LaunchChooser, { title, only: epicOwners(appId), onChosen: launch, onPicked: () => (picked = true), onAdd });
+  Promise.resolve(
+    parts.show(body, w, {
+      strTitle: title,
+      bForcePopOut: true,
+      popupWidth: 820,
+      popupHeight: 420,
+      fnOnClose: () => {
+        if (!picked && cancel) cancel();
+        void adding;
+      },
+    }),
+  )
+    .then((hd: any) => (handle = hd || null))
+    .catch((e: any) => (console.warn('[weener] launch account window', e), chooseAccountForLaunch(appId, launch, cancel)));
+}
+export function openLaunchAccountWindow(appId: number, launch: () => void, cancel?: () => void) {
+  chooseAccountInOwnWindow(appId, launch, cancel);
+}
+
 // After every module has loaded (installs.ts would otherwise reset it while loading).
-setTimeout(() => setLaunchAccountChooser((appId) => epicOwners(appId).length >= 2, chooseAccountForLaunch), 0);
+setTimeout(() => setLaunchAccountChooser((appId) => epicOwners(appId).length >= 2, chooseAccountForLaunch, chooseAccountInOwnWindow), 0);
 
 /** Purchase: the game's page on the Epic store, in Steam's browser. */
 export function openEpicStorePage(appId: number) {
@@ -469,7 +554,10 @@ function checkWebSession() {
 on('accounts.changed', () => setTimeout(checkWebSession, 1500));
 // A sign-in ended (added, failed, or left unfinished, after which epicd put the active account's
 // website session back): checked again at once, so a "!" from the add doesn't linger (2026-12-09).
-on('accounts.login', (st: any) => st && ['done', 'error', 'left'].includes(st.state) && setTimeout(checkWebSession, 2500));
+// Checked a few times: epicd puts the session's cookies back while this runs, and one early check
+// left the active account flagged until the next switch (user, 2026-12-12: "did add account, left,
+// and it treated my main account as not logged in").
+on('accounts.login', (st: any) => st && ['done', 'error', 'left'].includes(st.state) && [2500, 8000, 20000].forEach((ms) => setTimeout(checkWebSession, ms)));
 setInterval(checkWebSession, 5 * 60 * 1000);
 
 // Steam's red for warnings, as a small "!" badge on the account picture.
