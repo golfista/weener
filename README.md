@@ -50,6 +50,17 @@ and yes, **weener is vibecoded**. so are fortnite and the epic launcher, and you
 
 <p align="center"><sub>click it for the full-quality video</sub></p>
 
+**short ones**: switching epic accounts in steam's own change account window, steam asking which account to play with,
+and steam's install dialog for an epic game:
+
+<table>
+<tr>
+<td width="33%"><a href="docs/media/clips/epic-account-switcher.mp4"><img src="docs/media/clips/epic-account-switcher.webp" alt="the epic account menu next to steam's, then steam's change account window with the epic accounts"></a></td>
+<td width="33%"><a href="docs/media/clips/epic-account-picker.mp4"><img src="docs/media/clips/epic-account-picker.webp" alt="play fortnite: steam asks which of three epic accounts to play with"></a></td>
+<td width="33%"><a href="docs/media/clips/install-dialog.mp4"><img src="docs/media/clips/install-dialog.webp" alt="steam's install dialog for an epic game, with steam's library drives"></a></td>
+</tr>
+</table>
+
 ---
 
 ## screenshots
@@ -88,6 +99,17 @@ downloads page can just work, tim:
 <tr>
 <td width="50%"><img src="docs/media/epic-friends.png" alt="The Epic Friends window: Steam's Friends List with Epic friends, their games and parties"></td>
 <td width="50%"><img src="docs/media/invite-menu.png" alt="Steam's friend menu on an Epic friend: Invite to Party, Ask to Join Party, Send Message"></td>
+</tr>
+</table>
+
+**all your epic accounts**: the epic account menu sits next to steam's, change account opens steam's own account
+switcher with your epic accounts, and a game more than one of them owns asks which one to play with:
+
+<table>
+<tr>
+<td width="34%"><img src="docs/media/epic-account-menu.png" alt="The Epic account menu next to Steam's: Account Details, View My Wallet, Epic Rewards Balance, Redeem, View Friends List, Change Account, Sign Out"></td>
+<td width="33%"><img src="docs/media/epic-change-account.png" alt="Steam's Change account window with the Epic accounts"></td>
+<td width="33%"><img src="docs/media/epic-account-picker.png" alt="Play Fortnite: choose the Epic account to play with"></td>
 </tr>
 </table>
 

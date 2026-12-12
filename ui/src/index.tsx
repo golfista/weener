@@ -7,6 +7,7 @@ import { mobxRecoveries, startMobxGuard } from './steam/mobxGuard';
 import { openGuide, startOnboarding } from './pages/Onboarding';
 import { showMoveContent } from './epic/moveDialog';
 import { epicCloudStatus } from './epic/cloud';
+import { openEpicAccountChooser } from './epic/accountChooser';
 import './epic/creatorCode';
 import { startControllerSupport } from './epic/controller';
 import { startFortniteOverlayPosition } from './epic/fortniteOverlay';
@@ -100,6 +101,7 @@ import { VERSION_LABEL as VERSION } from './version';
     openGuide,
     showMoveContent,
     epicCloudStatus,
+    openEpicAccountChooser,
     openWeenerSettings,
     settingsParts,
     setPatchesOff,
