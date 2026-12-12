@@ -90,7 +90,7 @@ fn proof(state: &State) -> Option<String> {
     let user: Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok())?;
     match crate::eos::stats_id_token(user["access_token"].as_str()?) {
         Ok((token, exp)) => {
-            let _ = crate::secret::write(&file, json!({ "account": me, "token": token, "exp": exp }).to_string().as_bytes());
+            let _ = crate::secret::write(&file, json!({ "account": me, "token": token, "exp": exp, "got": now }).to_string().as_bytes());
             Some(token)
         }
         Err(e) => {
@@ -128,11 +128,30 @@ fn send(state: &State, game: &Option<(String, String, String)>) {
     match agent.post(STATS_URL).header("Content-Type", "application/json").send(body.to_string()) {
         Ok(r) if r.status().as_u16() >= 400 => quiet(format!("HTTP {}", r.status().as_u16())),
         Ok(r) => {
+            // the service says whether the heartbeat counted; a proof it couldn't check (Epic takes its
+            // signing keys out of service before the proofs expire; found 2026-12-11) is replaced at once,
+            // at most once an hour
+            if body["proof"].is_string() && r.headers().get("x-weener-counted").and_then(|v| v.to_str().ok()) == Some("0") {
+                drop_stale_proof(state);
+            }
             if FIRST.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 crate::log(&format!("stats: reporting (HTTP {}{})", r.status().as_u16(), if body["proof"].is_string() { ", with Epic's proof" } else { ", no Epic proof: not counted" }));
             }
         }
         Err(e) => quiet(format!("couldn't reach the stats page ({})", e.to_string().chars().take(80).collect::<String>())),
+    }
+}
+
+/// Forgets a proof the stats page didn't accept, unless it was fetched within the last hour.
+fn drop_stale_proof(state: &State) {
+    let file = state.data_dir.join("stats-proof.json");
+    let now = crate::accounts::now() as i64;
+    let got = crate::secret::read_string(&file).and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["got"].as_i64()).unwrap_or(0);
+    if got > now - 3600 {
+        return;
+    }
+    if std::fs::remove_file(&file).is_ok() {
+        crate::log("stats: the stats page didn't accept Epic's proof, getting a new one");
     }
 }
 
