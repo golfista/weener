@@ -172,7 +172,7 @@
         <a class="btn primary" href="https://github.com/golfista/weener/releases/latest/download/weener-setup.exe"><svg class="i"><use href="#i-download"/></svg> download for windows</a>
         <a class="btn ghost" href="#see"><svg class="i"><use href="#i-play-circle"/></svg> watch it work</a>
       </div>
-      <p class="small" style="margin-top:14px">free and open source · alpha · windows 10/11 · you don't need the epic launcher</p>
+      <p class="small" style="margin-top:14px">free and open source · <a id="ver" href="https://github.com/golfista/weener/releases/latest" style="color:inherit">alpha0.10.03</a> · windows 10/11 · you don't need the epic launcher</p>
     </div>
 
     <!-- The scene: Steam relieving itself on the Epic Games Store, Android-meme style. The logos are
@@ -349,5 +349,16 @@
   </div>
 </footer>
 
+<script>
+// The version under the download button follows the latest release (0.10.3-alpha → alpha0.10.03,
+// the label weener shows); the text in the page is the fallback.
+fetch("https://api.github.com/repos/golfista/weener/releases/latest").then(r => r.ok ? r.json() : null).then(r => {
+  const m = r && /^v?(\d+)\.(\d+)\.(\d+)-alpha$/.exec(r.tag_name || "");
+  const el = document.getElementById("ver");
+  if (!m || !el) return;
+  el.textContent = "alpha" + m[1] + "." + m[2] + "." + m[3].padStart(2, "0");
+  if (r.html_url) el.href = r.html_url;
+}).catch(() => {});
+</script>
 </body>
 </html>
