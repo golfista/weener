@@ -127,7 +127,7 @@ function Field(props: { key?: any; label: any; description?: any; children?: any
 }
 
 /** A row with Steam's switch (ToggleField). */
-function ToggleRow(props: { label: string; description: string; checked: boolean; onChange: (v: boolean) => void }) {
+function ToggleRow(props: { key?: any; label: string; description: string; checked: boolean; onChange: (v: boolean) => void }) {
   const T = settingsParts().ToggleField;
   if (T) return h(T, { label: props.label, description: props.description, checked: props.checked, onChange: props.onChange, bottomSeparator: 'standard' });
   return (
@@ -742,3 +742,6 @@ function About() {
     </div>
   );
 }
+
+/** Steam's settings controls as weener's pages use them (also the Free games page). */
+export { Group, Field, ToggleRow, Btn, ButtonRow };

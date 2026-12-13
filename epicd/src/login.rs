@@ -157,6 +157,26 @@ pub fn restore_web_session(cdp: &Cdp, account_dir: &Path) -> Result<bool, String
 
 /// The Epic account a website session belongs to: the "sub" of its EPIC_EG1 token (a JWT,
 /// "eg1~<header>.<payload>.<signature>"), read locally. None when the session has none.
+/// The Epic account whose website session is in Steam's browser now: its EPIC_EG1 token (read locally),
+/// or else its EPIC_BEARER_TOKEN checked with Epic's own token check (`oauth/verify`, read-only, the call
+/// legendary makes with its own token). None when neither tells.
+pub fn web_session_owner(cdp: &Cdp) -> Option<String> {
+    let all = cdp.call("Storage.getCookies", json!({}), None).ok()?;
+    let keep: Vec<Value> = all["cookies"].as_array().into_iter().flatten().filter(|c| is_epic_session_cookie(c)).cloned().collect();
+    if let Some(o) = session_owner(&keep) {
+        return Some(o);
+    }
+    let bearer = keep.iter().find(|c| c["name"].as_str() == Some("EPIC_BEARER_TOKEN"))?["value"].as_str()?.to_string();
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
+    let mut r = agent.get("https://account-public-service-prod.ol.epicgames.com/account/api/oauth/verify").header("Authorization", &format!("bearer {bearer}")).call().ok()?;
+    if r.status() != 200 {
+        log(&format!("web session owner: token check HTTP {}", r.status()));
+        return None;
+    }
+    let v: Value = serde_json::from_str(&r.body_mut().read_to_string().ok()?).ok()?;
+    v["account_id"].as_str().map(str::to_string)
+}
+
 fn session_owner(cookies: &[Value]) -> Option<String> {
     use base64::Engine;
     let v = cookies.iter().find(|c| c["name"].as_str() == Some("EPIC_EG1"))?["value"].as_str()?;
@@ -194,6 +214,13 @@ const ABANDON_AFTER: Duration = Duration::from_secs(6); // was 20: WEENER's butt
 pub const ABANDONED: &str = "Sign-in was left";
 /// Cancel the sign-in under way (its Cancel, or a new "Add Epic account" starting over).
 pub static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A sign-in is going on in Steam's browser (wait_for_code running): Steam's Epic session is not to be
+/// touched meanwhile (freegames.rs).
+pub static SIGNING_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn sign_in_active() -> bool {
+    SIGNING_IN.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 /// Pages of Epic's sign-in and of the sign-in providers its buttons lead to.
 fn on_sign_in_page(url: &str) -> bool {
@@ -328,6 +355,14 @@ fn redirect_with_browser_session(cdp: &Cdp, url: &str) -> Option<String> {
 }
 
 pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)) -> Result<String, String> {
+    SIGNING_IN.store(true, std::sync::atomic::Ordering::SeqCst);
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            SIGNING_IN.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _clear = Clear;
     let mut last_fallback = Instant::now() - Duration::from_secs(10);
     let mut terms_seen: std::collections::HashSet<String> = Default::default();
     let mut terms_shown = false;

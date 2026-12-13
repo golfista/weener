@@ -117,6 +117,8 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
 
         "accounts.list" => Ok(accounts_json(state)),
         "accounts.login" => {
+            // a free-game claim for another account stops and puts the active session back first
+            let _pause = crate::freegames::pause_claims();
             // The UI shows the login in Steam's main-window browser, with Steam's own browser
             // identity (presenting it as Chrome made Epic's Cloudflare check loop).
             // Adding an account: Steam's browser may still be signed in to Epic's website, which
@@ -248,6 +250,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             Ok(json!(true))
         }
         "accounts.setActive" => {
+            let _pause = crate::freegames::pause_claims();
             let id = p["id"].as_str().ok_or("id missing")?;
             let (before, after) = {
                 let mut accts = state.accounts.lock().unwrap();
@@ -273,6 +276,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             Ok(json!(true))
         }
         "accounts.remove" => {
+            let _pause = crate::freegames::pause_claims();
             let id = p["id"].as_str().ok_or("id missing")?.to_string();
             let cfg = state.accounts.lock().unwrap().config_dir(&id);
             if state.accounts.lock().unwrap().list.iter().any(|a| a.id == id && a.active) {
@@ -331,6 +335,32 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "social.joinParty" => {
             crate::eos::join_party(p["partyId"].as_str().ok_or("partyId missing")?)?;
             Ok(json!(true))
+        }
+        // Free games (freegames.rs): the Free games page.
+        "free.status" => Ok(crate::freegames::status(state)),
+        "free.list" => Ok(crate::freegames::list_for_ui()),
+        "free.claimNow" => {
+            crate::freegames::claim_now();
+            Ok(json!(true))
+        }
+        "free.waitReason" => Ok(json!(crate::freegames::busy_reason(state))),
+        "free.hideList" => Ok(crate::quality::hide_list(state)),
+        // the active account's order history now (its session is already in Steam's browser), then scores
+        "free.recheck" => {
+            crate::freegames::recheck(state, p["id"].as_str().ok_or("id missing")?);
+            Ok(json!(true))
+        }
+        "free.readOrdersFor" => {
+            crate::freegames::read_orders_now(state, p["id"].as_str().ok_or("id missing")?);
+            Ok(json!(true))
+        }
+        "free.readOrders" => {
+            let _pause = crate::freegames::pause_claims();
+            let id = state.accounts.lock().unwrap().active().map(|a| a.id.clone()).ok_or("no active account")?;
+            let n = crate::quality::read_orders(state, &id)?;
+            let st = state.clone();
+            std::thread::spawn(move || crate::quality::refresh(&st));
+            Ok(json!({ "orders": n }))
         }
         "social.steamGame" => {
             crate::social::set_steam_game(p["name"].as_str().unwrap_or(""));
@@ -842,7 +872,10 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // weener's own settings (WEENER → Settings): datasettings.json.
         "settings.get" => Ok(std::fs::read_to_string(state.data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))),
         "settings.set" => {
-            let key = p["key"].as_str().filter(|k| ["cloudSync", "steamGridDbKey", "epicAvatar", "homeShelfAdded", "showSteamGameOnEpic", "askAccountOnLaunch", "onboardingDone", "creatorCode", "creatorCodeAuto", "creatorCodeAskedAt", "hideEpicInNonSteam", "hideRestartWhenNotNeeded", "showInSteamOnEpic", "shareStats"].contains(k)).ok_or("unknown setting")?;
+            let key = p["key"].as_str().filter(|k| ["cloudSync", "steamGridDbKey", "epicAvatar", "homeShelfAdded", "showSteamGameOnEpic", "askAccountOnLaunch", "onboardingDone", "creatorCode", "creatorCodeAuto", "creatorCodeAskedAt", "hideEpicInNonSteam", "hideRestartWhenNotNeeded", "showInSteamOnEpic", "shareStats", "freeGames", "freeGamesSteam", "freeGamesOff", "freeGamesHideSlop"].contains(k)).ok_or("unknown setting")?;
+            if key == "freeGamesOff" && !p["value"].as_array().is_some_and(|a| a.iter().all(|v| v.is_string())) {
+                return Err("freeGamesOff: a list of account ids".into());
+            }
             let file = state.data_dir.join("settings.json");
             let _guard = state.library_lock.lock().unwrap();
             let mut s: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
@@ -2019,7 +2052,7 @@ fn short_description(s: &str) -> String {
 }
 
 /// "2014-09-11T00:00:00.000Z" -> Unix seconds (UTC date and time).
-fn iso_to_unix(s: &str) -> Option<i64> {
+pub fn iso_to_unix(s: &str) -> Option<i64> {
     let (date, time) = s.split_once('T').unwrap_or((s, "00:00:00"));
     let mut d = date.split('-').map(|x| x.parse::<i64>());
     let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);

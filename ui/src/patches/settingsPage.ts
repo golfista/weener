@@ -10,6 +10,7 @@
 
 import type { JsxPatch } from '../steam/jsxhook';
 import { WeenerPage } from '../pages/WeenerPage';
+import { FreeGamesPage } from '../pages/FreeGamesPage';
 
 let settingsRoot = '/settings';
 /** The weener page's route in Steam's Settings. */
@@ -70,6 +71,21 @@ function icon(create: any) {
   });
 }
 
+/** The Free games page's icon: a gift box, in Steam's icon colour (currentColor). */
+function giftIcon(create: any) {
+  return create('svg', {
+    viewBox: '0 0 24 24',
+    'aria-hidden': true,
+    fill: 'currentColor',
+    children: [
+      create('rect', { x: 3, y: 8, width: 18, height: 4, rx: 1 }, 'lid'),
+      create('rect', { x: 4.5, y: 12.5, width: 15, height: 8.5, rx: 1 }, 'box'),
+      create('rect', { x: 11, y: 8, width: 2, height: 13, fill: '#000000', opacity: 0.35 }, 'ribbon'),
+      create('path', { d: 'M12 7.6C10.6 4.2 7.4 3.4 6.6 5.1c-.8 1.6 1.4 2.9 5.4 2.5zm0 0c1.4-3.4 4.6-4.2 5.4-2.5.8 1.6-1.4 2.9-5.4 2.5z' }, 'bow'),
+    ],
+  });
+}
+
 const isSettingsList = (pages: any[]) =>
   pages.some((p) => p && typeof p === 'object' && typeof p.route === 'string' && /\/(security|accessibility|account|system)$/.test(p.route));
 
@@ -85,8 +101,10 @@ export const settingsPagePatch: JsxPatch = {
     let i = at('/security');
     if (i < 0) i = at('/accessibility');
     const page = { visible: true, title: 'weener', icon: icon(create), route: weenerSettingsRoute(), content: create(WeenerPage, { inSettings: true }) };
+    // its own page right under weener's (user, 2026-12-13: "this will be a tab under weener settings")
+    const free = { visible: true, title: 'Free games', icon: giftIcon(create), route: settingsRoot + '/weener-free', content: create(FreeGamesPage, {}) };
     const next = [...pages];
-    next.splice(i >= 0 ? i + 1 : next.length, 0, page);
+    next.splice(i >= 0 ? i + 1 : next.length, 0, page, free);
     // Desktop Settings hands Steam's setter in; Big Picture passes none (then nothing is kept:
     // "weener Settings" opens the desktop window).
     const orig = props.fnSetNavigateToPage;

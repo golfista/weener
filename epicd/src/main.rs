@@ -11,6 +11,8 @@ mod accounts;
 mod avatar;
 mod cloud;
 mod crash;
+mod freegames;
+mod quality;
 mod art;
 mod cdp;
 mod dev;
@@ -66,7 +68,7 @@ use serde_json::{Value, json};
 use cdp::Cdp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The version as weener shows it: "alpha0.10.08" for 0.10.8-alpha (user, 2026-12-09).
+/// The version as weener shows it: "alpha0.11.00" for 0.11.0-alpha (user, 2026-12-09).
 pub fn version_label() -> String {
     label_of(VERSION)
 }
@@ -432,6 +434,7 @@ fn main() {
     stats::start(state.clone());
     // New library art from weener's art server (art.rs).
     art::start_watch(state.clone());
+    freegames::start(state.clone());
     // Epic launcher links open through weener (user, 2026-12-08).
     uri::register();
     storepage::start(state.clone());
@@ -706,6 +709,6 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "alpha0.10.08");
+        assert_eq!(super::version_label(), "alpha0.11.00");
     }
 }

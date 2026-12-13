@@ -5,6 +5,28 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## alpha0.11.00 (0.11.0-alpha), 13 december 2026
+
+### free games, claimed for you
+- **a new "free games" page in steam settings**, under weener. epic's weekly free games are claimed for **every
+  signed-in epic account**, and steam's free-to-keep games for your steam account, as soon as they're out. weener only
+  claims while the pc is idle (no game, no full-screen app, cpu and graphics card not busy), one account at a time
+  with a random pause between them. on by default; each account has its own switch.
+- only free orders are completed and payment details are never touched. a captcha, an age check or a security check
+  is left to you: the page shows "needs you" with **finish in steam's browser**. an account weener has no epic store
+  sign-in for gets **sign in for <account>** (once; after that it claims by itself).
+- **low-quality free games are hidden** in steam's library with steam's own "hide this game": a score from steam's
+  reviews, critics (opencritic), epic's player rating, whether the game is on steam and its normal price. only games
+  you got for free (from your epic order history) and never installed or played; games you bought are never hidden,
+  and a game you unhide stays visible. the page lists what weener hid, with its score and an unhide button.
+- based on [epic-free-games-claim](https://github.com/spin311/epic-free-games-claim) by spin311, rebuilt inside steam.
+
+### also
+- weener's pages in steam settings use steam's own controls on regular steam too (the free games page showed plain
+  switches and buttons there).
+
+---
+
 ## alpha0.10.08 (0.10.8-alpha), 13 december 2026
 
 ### fixes

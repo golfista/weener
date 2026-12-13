@@ -6,6 +6,7 @@ import { reportUiError } from './boot/early'; // first of all: startup errors re
 import { mobxTrace } from './debug/mobxTrace'; // first: hooks MobX before Steam creates it (debug flag only)
 import { mobxRecoveries, startMobxGuard } from './steam/mobxGuard';
 import { openGuide, startOnboarding } from './pages/Onboarding';
+import { applyFreeHider, hiddenByWeener, startFreeHider, unhideFree } from './epic/freeHider';
 import { showMoveContent } from './epic/moveDialog';
 import { epicCloudStatus } from './epic/cloud';
 import { openEpicAccountChooser } from './epic/accountChooser';
@@ -96,6 +97,8 @@ import { VERSION_LABEL as VERSION } from './version';
     navigate,
     syncLibrary,
     openEpicFriends,
+    /** The free-games hider (testing): what weener hid, unhide one, run it now. */
+    freeHider: { hidden: hiddenByWeener, unhide: unhideFree, apply: applyFreeHider },
     epicInviteToChat,
     debugEpicRequests: setEpicRequests,
     openAddEpicFriendWindow,
@@ -138,6 +141,7 @@ import { VERSION_LABEL as VERSION } from './version';
   startMobxGuard();
   // weener's first-run guide (once, after Steam has settled).
   startOnboarding();
+  startFreeHider();
   // Steam Input per Epic game from Epic's "Controller Support" tag.
   startControllerSupport();
   // Fortnite's overlay notifications at the bottom left, Fortnite only.

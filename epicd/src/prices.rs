@@ -30,9 +30,10 @@ fn country() -> String {
     if c.is_empty() { "US".into() } else { c }
 }
 
-/// A title reduced to lower-case letters and digits ("Hades™" == "hades").
+/// A title reduced to lower-case letters and digits ("Hades™" == "hades"); "&" counts as "and"
+/// ("Hood: Outlaws & Legends" == "Hood Outlaws and Legends").
 pub fn norm(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    s.replace('&', "and").chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 fn agent() -> ureq::Agent {
@@ -100,6 +101,23 @@ pub fn steam_for(title: &str) -> Value {
     })
 }
 
+/// Like steam_for, but None when Steam couldn't be asked (no answer, an error page): only Some(Null)
+/// means the game isn't on Steam.
+pub fn steam_checked(title: &str) -> Option<Value> {
+    let want = norm(title);
+    if want.is_empty() {
+        return Some(Value::Null);
+    }
+    let cc = country();
+    let s = get_json(&format!("https://store.steampowered.com/api/storesearch/?term={}&cc={cc}&l=english", enc(title)))?;
+    if !s["items"].as_array().into_iter().flatten().any(|i| i["name"].as_str().is_some_and(|n| norm(n) == want)) {
+        return Some(Value::Null);
+    }
+    let v = steam_for(title);
+    // on Steam, but its reviews couldn't be read: not known yet
+    if v.is_null() { None } else { Some(v) }
+}
+
 /// The same game on the Epic Games Store: `{ url, price, original, discount }`, or null.
 pub fn epic_for(title: &str) -> Value {
     let want = norm(title);
@@ -131,6 +149,7 @@ mod tests {
     fn titles_match_loosely() {
         assert_eq!(super::norm("Hades™"), super::norm("HADES"));
         assert_ne!(super::norm("Hades II"), super::norm("Hades"));
+        assert_eq!(super::norm("Hood: Outlaws & Legends"), super::norm("Hood Outlaws and Legends"));
     }
 }
 

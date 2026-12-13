@@ -24,16 +24,40 @@ fn page_ids(state: &State) -> HashSet<String> {
         .collect()
 }
 
-/// Opens `url` in an invisible web view called `name`; returns its CDP target id.
+/// One hidden page opening at a time (the new page is told apart from the ones before it).
+static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The host of an address ("store.epicgames.com").
+fn host_of(url: &str) -> String {
+    url.split("://").nth(1).and_then(|r| r.split(['/', '?', '#', ':']).next()).unwrap_or("").to_ascii_lowercase()
+}
+
+/// The registered site of a host ("store.epicgames.com" → "epicgames.com"): a page may land on another
+/// host of the same site (Epic's account pages).
+fn site(host: &str) -> String {
+    let parts: Vec<&str> = host.split('.').collect();
+    parts[parts.len().saturating_sub(2)..].join(".")
+}
+
+/// Opens `url` in an invisible web view called `name`; returns its CDP target id: a page that wasn't
+/// there before and is on `url`'s site (not a pop-up or another page that opened meanwhile).
 pub fn open(state: &State, name: &str, url: &str) -> Result<String, String> {
+    let _one = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+    let want = host_of(url);
     let before = page_ids(state);
     let r = state.eval(&format!("!!(window.__weener && __weener.hiddenPage && __weener.hiddenPage.open({}, {}))", json!(name), json!(url)))?;
     if r["result"]["value"] != Value::Bool(true) {
         return Err("Steam's UI couldn't open a hidden page".into());
     }
-    let until = Instant::now() + Duration::from_secs(8);
+    let started = Instant::now();
+    let until = started + Duration::from_secs(15);
     while Instant::now() < until {
-        if let Some(id) = page_ids(state).into_iter().find(|id| !before.contains(id)) {
+        let found = state.cdp.call("Target.getTargets", json!({}), None).ok().and_then(|t| t["targetInfos"].as_array().cloned()).into_iter().flatten().find(|t| {
+            t["type"].as_str() == Some("page")
+                && t["targetId"].as_str().is_some_and(|id| !before.contains(id))
+                && (t["url"].as_str().is_some_and(|u| site(&host_of(u)) == site(&want)) || started.elapsed() > Duration::from_secs(3))
+        });
+        if let Some(id) = found.and_then(|t| t["targetId"].as_str().map(str::to_string)) {
             return Ok(id);
         }
         std::thread::sleep(Duration::from_millis(150));

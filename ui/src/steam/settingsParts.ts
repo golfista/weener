@@ -55,13 +55,16 @@ export function settingsParts(): SettingsParts {
       if (!v || (typeof v !== 'function' && typeof v !== 'object')) continue;
       const src = source(v);
       if (!src) continue;
-      if (!found.ToggleField && /^class extends \w+\{OnToggleChange\(/.test(src) && src.includes('this.checked') && src.length < 400) found.ToggleField = v;
-      else if (!found.Primary && src.includes('`DialogButton`,`_DialogLayout`,`Primary`') && src.length < 400) found.Primary = v;
-      else if (!found.Button && src.includes('`DialogButton`,`_DialogLayout`,`Secondary`') && src.length < 400) found.Button = v;
+      // Patterns cover both of Steam's builds: the beta's Vite code (`let{`, backtick strings,
+      // anonymous classes) and the stable client's webpack code (`const{`, "double quotes",
+      // named classes extending a module member such as `e.pF`).
+      if (!found.ToggleField && /^class(?: [\w$]+)? extends [\w$.]+\{OnToggleChange\(/.test(src) && src.includes('this.checked') && src.length < 400) found.ToggleField = v;
+      else if (!found.Primary && /[`"]DialogButton[`"],[`"]_DialogLayout[`"],[`"]Primary[`"]/.test(src) && src.length < 400) found.Primary = v;
+      else if (!found.Button && /[`"]DialogButton[`"],[`"]_DialogLayout[`"],[`"]Secondary[`"]/.test(src) && src.length < 400) found.Button = v;
       else if (!found.Field && src.includes('childrenLayout') && src.includes('inlineWrap') && src.includes('bottomSeparator') && !src.includes('fieldChildren') && src.length > 800) found.Field = v;
-      else if (!found.ButtonField && src.includes('fieldChildren') && src.includes('accessibilityNameOrder') && !/^function\(e,t\)\{let\{accessibilityId:/.test(src) && src.length < 1500) found.ButtonField = v;
+      else if (!found.ButtonField && src.includes('fieldChildren') && src.includes('accessibilityNameOrder') && !/^function\s*\(\w+,\w+\)\{(?:let|const)\{accessibilityId:/.test(src) && src.length < 1500) found.ButtonField = v;
       else if (!found.TextField && src.includes('bShowClearAction') && src.includes('DialogInput') && src.includes('m_CopiedAnimation')) found.TextField = v;
-      else if (!found.Focusable && /^function \w+\(e\)\{let\{"flow-children":\w+,onActivate:/.test(src)) found.Focusable = v;
+      else if (!found.Focusable && /^function [\w$]+\([\w$]+\)\{(?:let|const)\{"flow-children":[\w$]+,onActivate:/.test(src)) found.Focusable = v;
     }
     if (complete(found)) break;
   }
