@@ -10,7 +10,7 @@
 // menu, Do Not Disturb, presence go to Epic, never to Steam).
 
 import type { JsxPatch } from '../steam/jsxhook';
-import { epicWindowContext, isEpicStandInId, isOpeningEpicChat, setEpicWindowActive } from './steamFriendsList';
+import { epicChatsView, epicWindowContext, isEpicStandInId, isOpeningEpicChat, setEpicWindowActive } from './steamFriendsList';
 import { epicLogo } from './logo';
 import { steamReact } from '../steam/modules';
 import { useContext, useEffect } from '../h';
@@ -159,7 +159,7 @@ function EpicAwareList(p: { __orig: any; __props: any }) {
   const React = steamReact();
   const store = inEpic ? epicStore() : null;
   if (!store) return React.createElement(p.__orig, p.__props);
-  return React.createElement(p.__orig, { ...p.__props, friends: store, __weenerEpicList: true });
+  return React.createElement(p.__orig, { ...p.__props, friends: store, chats: epicChatsView(p.__props.chats), __weenerEpicList: true });
 }
 
 /** Big Picture's Quick Access tab lists (`{ tabs, activeTab, … }`): the Epic Friends tab after Friends. */

@@ -30,7 +30,7 @@ import { anyEpicGameRunning, onLaunchChanged } from '../epic/launching';
 import { epicGame } from '../epic/state';
 import { epicOwners } from '../epic/ownership';
 import { setLaunchAccountChooser } from '../epic/installs';
-import { walletBalanceClass } from '../steam/classes';
+import { steamAvatarClasses, walletBalanceClass } from '../steam/classes';
 import { inBigPicture, openEpicAccountChooser } from '../epic/accountChooser';
 import { epicLogo } from '../epic/logo';
 import { findSteamParts, openGuide } from '../pages/Onboarding';
@@ -117,13 +117,15 @@ function pillAvatar(create: any, active: any, offline: boolean, presence: string
     return create('div', { style: { width: 24, height: 24, borderRadius: 2, background: '#202227', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }, children: epicLogo(create, 18, 'logo') }, 'a');
   const url = active ? epicPictureUrl(active.id) : undefined;
   if (!url) return create('div', { style: { position: 'relative', display: 'flex' }, children: [create(Avatar, { account: active, size: 24, dim: offline }, 'img'), badge] }, 'a');
+  // Steam's avatar frame classes for this Steam build (stable Steam's differ from the beta's)
+  const ac = steamAvatarClasses();
   return create(
     'div',
     {
-      className: `smhvevvCFp8- avatarHolder no-drag X-Small ${presence}`,
+      className: `${ac.holder} avatarHolder no-drag X-Small ${presence}`,
       children: [
-        create('div', { className: 'EeWmhKXgAF8- avatarStatus right' }, 's'),
-        create('img', { className: 'SZjygYPGg9E- avatar', draggable: false, src: url, style: offline ? { filter: 'grayscale(1)', opacity: 0.6 } : undefined }, 'i'),
+        create('div', { className: `${ac.status} avatarStatus right` }, 's'),
+        create('img', { className: `${ac.avatar} avatar`, draggable: false, src: url, style: offline ? { filter: 'grayscale(1)', opacity: 0.6 } : undefined }, 'i'),
         badge,
       ],
       style: { position: 'relative' },

@@ -5,6 +5,28 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## alpha0.10.07 (0.10.7-alpha), 13 december 2026
+
+### fixes first
+- **weener works on regular steam again** (not only the steam beta): since 0.10.05 weener showed nothing at all on
+  steam's regular client, which still loads its interface the older way. it now finds steam's parts on both.
+- **the epic friends window is the same on both**: only epic chats under "unread messages" (a steam friend's chat
+  showed there), and the favourites strip for pinning epic friends shows on regular steam too.
+
+### new
+- **sign in with steam skips steam's "sign in" page**: when you pick "sign in with steam" on epic's sign-in, weener
+  confirms steam's page for you, out of sight. if steam itself isn't signed in, its window shows so you can sign in.
+- **no more flash of the sign-in code**: epic's last sign-in page now shows a loading screen instead.
+- **the setup guide can finish before you add an epic account**: your epic games launcher games are imported as soon
+  as you sign in (before, the import ran with no account and nothing could be moved).
+
+### fixes
+- **the installer closes everything weener runs** before it updates (a weener program still running made it fail
+  with "being used by another process"), and replaces a file that's still in use.
+- **the crash-report question shows above big picture** (it opened behind it).
+
+---
+
 ## alpha0.10.06 (0.10.6-alpha), 13 december 2026
 
 ### fixes

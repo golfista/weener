@@ -66,7 +66,7 @@ use serde_json::{Value, json};
 use cdp::Cdp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The version as weener shows it: "alpha0.10.06" for 0.10.6-alpha (user, 2026-12-09).
+/// The version as weener shows it: "alpha0.10.07" for 0.10.7-alpha (user, 2026-12-09).
 pub fn version_label() -> String {
     label_of(VERSION)
 }
@@ -586,18 +586,25 @@ fn inject(cdp: &Cdp, session: &str, bundle: &str) -> Option<String> {
         }
     };
 
-    let probe = "JSON.stringify({ ui: !!(window.__weener && window.__weener.readyAt), main: !!(window.g_PopupManager && g_PopupManager.GetExistingPopup('SP Desktop_uid0')) })";
+    // `webpack`: Steam's stable client (a webpack build) has already run its runtime in this document.
+    // weener has to see its modules being run (ui/src/steam/modules.ts), so like a late attach the UI
+    // is reloaded once and the bundle runs at document start (stable Steam, second PC, 2026-12-12).
+    let probe = "JSON.stringify({ ui: !!(window.__weener && window.__weener.readyAt), main: !!(window.g_PopupManager && g_PopupManager.GetExistingPopup('SP Desktop_uid0')), webpack: !!(window.webpackChunksteamui && window.webpackChunksteamui.push !== Array.prototype.push) })";
     let state = cdp
         .call("Runtime.evaluate", json!({ "expression": probe, "returnByValue": true }), Some(session))
         .ok()
         .and_then(|r| r["result"]["value"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()))
         .unwrap_or(Value::Null);
-    let (ui_loaded, main_window) = (state["ui"] == json!(true), state["main"] == json!(true));
+    let (ui_loaded, main_window, webpack_ran) = (state["ui"] == json!(true), state["main"] == json!(true), state["webpack"] == json!(true));
 
     if ui_loaded {
         log("UI bundle already running in this document");
-    } else if main_window {
-        log("Steam's main window already exists: reloading Steam's UI once so weener loads first");
+    } else if main_window || webpack_ran {
+        log(if main_window {
+            "Steam's main window already exists: reloading Steam's UI once so weener loads first"
+        } else {
+            "Steam's webpack UI already started: reloading Steam's UI once so weener loads first"
+        });
         if let Err(e) = cdp.call("Page.reload", json!({}), Some(session)) {
             log(&format!("Page.reload failed: {e}"));
         }
@@ -699,6 +706,6 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "alpha0.10.06");
+        assert_eq!(super::version_label(), "alpha0.10.07");
     }
 }

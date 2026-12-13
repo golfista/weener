@@ -242,7 +242,10 @@ pub const REDIRECT_URL: &str = "https://www.epicgames.com/id/api/redirect?client
 /// Epic's redirect page shows the authorization code (full access to the account) as text. Every
 /// sign-in tab gets a script that keeps that page invisible from its first paint (user,
 /// 2026-12-08); epicd still reads the code from the page's text.
-const HIDE_CODE_PAGE: &str = "(()=>{if(location.href.startsWith('https://www.epicgames.com/id/api/redirect')){const s=document.createElement('style');s.textContent='html,body{visibility:hidden!important;background:#171d25!important}';(document.head||document.documentElement).appendChild(s);}})()";
+/// Instead of the code, a loading screen (user, 2026-12-13: "i can see the account token for a
+/// second"): at document start the page has no root element yet (the old script threw there and the
+/// code showed until the page was read), so the style goes in as soon as there is one.
+const HIDE_CODE_PAGE: &str = r#"(()=>{if(!location.href.startsWith('https://www.epicgames.com/id/api/redirect'))return;const css='html{background:#171d25!important}body{background:#171d25!important;margin:0!important;min-height:100vh}body>*{display:none!important}body::before{content:"Signing in to Epic\2026";position:fixed;left:0;right:0;top:calc(50% + 28px);text-align:center;color:#8f98a0;font:14px "Motiva Sans",Arial,sans-serif}body::after{content:"";position:fixed;left:calc(50% - 16px);top:calc(50% - 24px);width:32px;height:32px;border-radius:50%;border:3px solid #3d4450;border-top-color:#1a9fff;animation:weenerspin .8s linear infinite}@keyframes weenerspin{to{transform:rotate(360deg)}}';const put=()=>{const r=document.documentElement;if(!r)return false;if(document.getElementById('weener-hide'))return true;const s=document.createElement('style');s.id='weener-hide';s.textContent=css;(document.head||r).appendChild(s);return true};if(!put()){const o=new MutationObserver(()=>{if(put())o.disconnect()});o.observe(document,{childList:true,subtree:true})}})()"#;
 
 /// The sessions that keep the code page hidden, detached when sign-in ends.
 struct CodePageGuard<'a> {
@@ -333,6 +336,8 @@ pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)
     // Left alone: no page on Epic's sign-in (or one of the sign-in providers it sends people to)
     // for a while means the person went elsewhere.
     let mut last_on_login = Instant::now();
+    let mut steam_confirmed: std::collections::HashSet<String> = Default::default();
+    let mut steam_shown: std::collections::HashSet<String> = Default::default();
     while Instant::now() < deadline {
         if cdp.is_closed() {
             return Err("Steam closed".into());
@@ -346,6 +351,29 @@ pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)
         let targets = cdp.call("Target.getTargets", json!({}), None)?;
         guard.cover(&targets);
         let found = targets["targetInfos"].as_array().and_then(|ts| ts.iter().find(|t| t["url"].as_str().is_some_and(|u| u.starts_with(REDIRECT_PREFIX))).cloned());
+        // Sign in with Steam: Steam's own "Sign In" page for Epic is confirmed for the person (user,
+        // 2026-12-13: "when signing in with steam into epic games it skips the authorize screen").
+        for t in targets["targetInfos"].as_array().into_iter().flatten() {
+            let url = t["url"].as_str().unwrap_or_default();
+            // The pop-up Epic opens for Steam goes out of sight at once (user: "can you make it not
+            // show the pop up", "for steam sign in only"); it comes back if Steam wants a password.
+            let tid = t["targetId"].as_str().unwrap_or_default();
+            if steam_popup(t) && !steam_shown.contains(tid) {
+                hide_popup(cdp, tid);
+            }
+            if steam_openid_for_epic(url) && !steam_confirmed.contains(url) {
+                let r = confirm_steam_openid(cdp, tid);
+                if r.starts_with("needs") {
+                    // the person signs in to Steam in it; tried again once that's done
+                    if steam_shown.insert(tid.to_string()) {
+                        log(&format!("sign-in: Steam's sign-in page for Epic: {r}"));
+                    }
+                } else {
+                    steam_confirmed.insert(url.to_string());
+                    log(&format!("sign-in: Steam's sign-in page for Epic: {r}"));
+                }
+            }
+        }
         let ui_url = browser_url();
         if targets["targetInfos"].as_array().into_iter().flatten().any(|t| t["url"].as_str().is_some_and(on_sign_in_page)) || ui_url.as_deref().is_some_and(on_sign_in_page) {
             last_on_login = Instant::now();
@@ -394,6 +422,95 @@ pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)
         std::thread::sleep(Duration::from_millis(250));
     }
     Err("Timed out waiting for Epic sign-in".into())
+}
+
+/// The pop-up Epic's "Sign in with Steam" opens: a page another page opened, on Steam's OpenID page
+/// for Epic or on Epic's own Steam sign-in address before it gets there.
+fn steam_popup(t: &Value) -> bool {
+    let url = t["url"].as_str().unwrap_or_default();
+    let opened = t["openerId"].as_str().is_some_and(|o| !o.is_empty());
+    let epic_steam = url.strip_prefix("https://www.epicgames.com/id/").is_some_and(|p| p.to_ascii_lowercase().contains("steam"));
+    opened && (steam_openid_for_epic(url) || epic_steam)
+}
+
+/// Moves a pop-up off the screen (script in the pop-up itself: window.moveTo works for windows a page
+/// opened). Run on every check while it's open, so each page it loads goes away too.
+const MOVE_AWAY: &str = "(()=>{try{if(window.screenX>-10000)window.moveTo(-32000,-32000)}catch(e){}})()";
+
+fn hide_popup(cdp: &Cdp, target_id: &str) {
+    let Ok(a) = cdp.call("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None) else { return };
+    let Some(session) = a["sessionId"].as_str() else { return };
+    let _ = cdp.call("Runtime.evaluate", json!({ "expression": MOVE_AWAY }), Some(session));
+    let _ = cdp.call("Target.detachFromTarget", json!({ "sessionId": session }), None);
+}
+
+/// Steam's OpenID sign-in page asked for by Epic (its realm and return address are Epic's).
+fn steam_openid_for_epic(url: &str) -> bool {
+    let Some(q) = url.strip_prefix("https://steamcommunity.com/openid/login?") else { return false };
+    let host_of = |v: &str| -> Option<String> {
+        let rest = v.strip_prefix("https://")?;
+        Some(rest.split(['/', '?', '#', ':']).next()?.to_ascii_lowercase())
+    };
+    let epic = |h: &str| h == "epicgames.com" || h.ends_with(".epicgames.com");
+    let (mut realm, mut ret) = (false, false);
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let v = percent_decode(v);
+        match k {
+            "openid.realm" => realm = host_of(&v).is_some_and(|h| epic(&h)),
+            "openid.return_to" => ret = host_of(&v).is_some_and(|h| epic(&h)),
+            _ => {}
+        }
+    }
+    realm && ret
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(x) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(x);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Presses Steam's "Sign In" on that page, only when Steam's browser is already signed in to Steam
+/// (the page then shows the account and one button; with a password box nothing is touched).
+fn confirm_steam_openid(cdp: &Cdp, target_id: &str) -> String {
+    let Ok(attached) = cdp.call("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None) else { return "not reachable".into() };
+    let session = attached["sessionId"].as_str().unwrap_or_default().to_string();
+    let js = r#"new Promise((done) => {
+        const t0 = Date.now();
+        const tick = () => {
+            if (document.querySelector('input[type=password]')) {
+                // Steam wants its own sign-in: the pop-up comes back where the person can see it
+                try { if (window.screenX < -10000) window.moveTo(Math.max(0, (screen.availWidth - window.outerWidth) / 2), Math.max(0, (screen.availHeight - window.outerHeight) / 2)); } catch (e) {}
+                return done('needs a Steam sign-in; left to the person');
+            }
+            const form = document.getElementById('openidForm');
+            const btn = document.getElementById('imageLogin') || (form && form.querySelector('input[type=submit],button[type=submit]'));
+            if (form && btn) { btn.click(); return done('confirmed'); }
+            if (Date.now() - t0 > 8000) return done('no Sign In button found');
+            setTimeout(tick, 250);
+        };
+        tick();
+    })"#;
+    let r = cdp
+        .call("Runtime.evaluate", json!({ "expression": js, "awaitPromise": true, "returnByValue": true }), Some(&session))
+        .ok()
+        .and_then(|r| r["result"]["value"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "couldn't run".into());
+    let _ = cdp.call("Target.detachFromTarget", json!({ "sessionId": session }), None);
+    r
 }
 
 fn read_page_text(cdp: &Cdp, target_id: &str) -> Result<String, String> {
@@ -499,6 +616,20 @@ mod tests {
         assert_eq!(domain["domain"], ".epicgames.com");
         assert_eq!(domain["expires"], 2.0e9);
         assert_eq!(domain["sameSite"], "None");
+    }
+}
+
+#[cfg(test)]
+mod steam_openid_tests {
+    #[test]
+    fn only_epics_steam_sign_in() {
+        let epic = "https://steamcommunity.com/openid/login?openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0&openid.mode=checkid_setup&openid.return_to=https%3A%2F%2Fwww.epicgames.com%2Fid%2Flogin%2Fsteam%3Fx%3D1&openid.realm=https%3A%2F%2Fwww.epicgames.com";
+        assert!(super::steam_openid_for_epic(epic));
+        let other = "https://steamcommunity.com/openid/login?openid.return_to=https%3A%2F%2Fevil.example%2Fepicgames.com&openid.realm=https%3A%2F%2Fevil.example";
+        assert!(!super::steam_openid_for_epic(other));
+        let mixed = "https://steamcommunity.com/openid/login?openid.return_to=https%3A%2F%2Fwww.epicgames.com.evil.example%2F&openid.realm=https%3A%2F%2Fwww.epicgames.com";
+        assert!(!super::steam_openid_for_epic(mixed));
+        assert!(!super::steam_openid_for_epic("https://steamcommunity.com/login/home/"));
     }
 }
 

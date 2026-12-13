@@ -78,6 +78,37 @@ pub fn error_box(title: &str, text: &str) {
     }
 }
 
+/// Keeps this process's message box (`#32770` with that title) above other topmost windows until done.
+#[cfg(windows)]
+fn keep_on_top(title: &[u16], done: &std::sync::atomic::AtomicBool) {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{BringWindowToTop, FindWindowW, GetWindowThreadProcessId, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos};
+    let class: Vec<u16> = "#32770".encode_utf16().chain(std::iter::once(0)).collect();
+    let me = unsafe { GetCurrentProcessId() };
+    let mut raised = 0u32;
+    for _ in 0..600 {
+        if done.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let hwnd = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
+        if !hwnd.is_null() {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == me {
+                unsafe {
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    BringWindowToTop(hwnd);
+                    if raised < 3 {
+                        SetForegroundWindow(hwnd);
+                    }
+                }
+                raised += 1;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(if raised < 10 { 200 } else { 1000 }));
+    }
+}
+
 /// A question the person answers (Yes / No), in front of other windows. True for Yes.
 pub fn ask_box(title: &str, text: &str, error: bool) -> bool {
     #[cfg(windows)]
@@ -86,7 +117,15 @@ pub fn ask_box(title: &str, text: &str, error: bool) -> bool {
         let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
         let m: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let icon = if error { MB_ICONERROR } else { MB_ICONQUESTION };
-        unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_YESNO | icon | MB_TOPMOST | MB_SETFOREGROUND) == IDYES }
+        // Big Picture is a topmost full-screen window too and stayed above the question (second PC,
+        // 2026-12-13): while the question is open it is put back on top of the topmost windows.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = done.clone();
+        let title_w = t.clone();
+        std::thread::spawn(move || keep_on_top(&title_w, &watch));
+        let yes = unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_YESNO | icon | MB_TOPMOST | MB_SETFOREGROUND) == IDYES };
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        yes
     }
     #[cfg(unix)]
     {

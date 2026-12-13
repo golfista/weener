@@ -21,7 +21,7 @@ import { ensureEpicStranger, epicInviteToChat, isEpicWindowActive, resetEpicFrie
 import { setFortniteFinder } from './steamChat';
 setFortniteFinder(() => epicGameByName('Fortnite'));
 import { epicMessageAlert, isPreparedEpicChat, redrawChatWindows, rescanEpicChats } from './steamChat';
-import { epicFriendsStore, epicWindowContext, fakeAccountId, setEpicChatOpener, setEpicWindowActive, steamFriendsParts, updateEpicFriend } from './steamFriendsList';
+import { epicChatsView, epicFriendsStore, epicWindowContext, fakeAccountId, setEpicChatOpener, setEpicWindowActive, steamFriendsParts, updateEpicFriend } from './steamFriendsList';
 import { EpicAvatar, onEpicPicturesChanged } from './avatars';
 
 // Steam's hashed classes inside a friend row / label (from its Friends List, Steam build of
@@ -230,7 +230,8 @@ function epicListPortals(mods: any, parts: any, st: any, withDesktop: boolean) {
     null,
     ...all.map(({ t, pop, key }) => {
       if (!t.container) t.container = new parts.Container(t.win);
-      const list = h(parts.List, { __weener: true, popup: pop, friends: st, chats: parts.chats, tabset: parts.tabset, container: t.container });
+      // Steam's chat store as a view whose "Unread Messages" holds only Epic chats (epicChatsView).
+      const list = h(parts.List, { __weener: true, popup: pop, friends: st, chats: epicChatsView(parts.chats), tabset: parts.tabset, container: t.container });
       // Marked as the Epic window (Steam's game groups are swapped for Epic's inside it).
       return mods.ReactDOM.createPortal(h(epicWindowContext().Provider, { value: true }, h(parts.Frame, { ownerWindow: t.win }, list)), t.el, key);
     }),
@@ -362,7 +363,9 @@ function showEpicFriends(account: any) {
       keepTitle();
       const head = win.document.querySelector('title') || win.document.head;
       if (head) new win.MutationObserver(keepTitle).observe(head, { childList: true, characterData: true, subtree: true });
-      // Steam-only parts of Steam's Friends List (group chats, the favourites strip and its tip).
+      // Steam-only parts of Steam's Friends List (group chats).
+      // The favourites strip (.quickAccessFriends) stays: Epic friends can be pinned there (kept by weener,
+      // never sent to Steam), on the beta and on stable alike (user, 2026-12-13: the same on both).
       const css = win.document.createElement('style');
       css.textContent = '.FriendsListChatSection, .ChatRoomListContainerParent { display: none !important; }';
       win.document.head.appendChild(css);

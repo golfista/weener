@@ -358,8 +358,9 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
     if staged_legendary.exists() {
         std::fs::rename(&staged_legendary, &legendary).or_else(|_| std::fs::copy(&staged_legendary, &legendary).map(|_| ())).map_err(|e| format!("couldn't install legendary: {e}"))?;
     }
-    write(&dll, loader)?;
-    write(&weener.join("epicd.exe"), epicd)?;
+    remove_old_files(&[steam, &weener]);
+    replace_file(&dll, loader)?;
+    replace_file(&weener.join("epicd.exe"), epicd)?;
     write(&weener.join("LICENSE"), LICENSE)?;
     write(&weener.join("NOTICE"), NOTICE)?;
     write(&weener.join("weener.ico"), ICON)?;
@@ -497,6 +498,31 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("couldn't write {}: {e}", path.display()))
 }
 
+/// A program file that may still be running (epicd.exe, secur32.dll): Windows won't overwrite it but
+/// lets it be renamed, so the old one moves aside (`<name>.old-<time>`, deleted by the next install)
+/// and the new one is written. ("couldn't write …\epicd.exe: … being used by another process (os
+/// error 32)" on a friend's PC, 2026-12-13.)
+fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if std::fs::write(path, bytes).is_ok() {
+        return Ok(());
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let aside = path.with_file_name(format!("{}.old-{stamp}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    std::fs::rename(path, &aside).map_err(|e| format!("couldn't replace {}: {e}", path.display()))?;
+    write(path, bytes)
+}
+
+/// Program files an earlier install moved aside (replace_file), if nothing uses them any more.
+fn remove_old_files(dirs: &[&Path]) {
+    for d in dirs {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().contains(".old-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 fn is_weeners_loader(dll: &Path) -> bool {
     std::fs::read(dll).map(|b| b.windows(21).any(|w| w == b"weener_loader_version")).unwrap_or(false)
 }
@@ -613,26 +639,45 @@ fn start_steam(steam: &Path) {
 
 /// Closes Steam its own way (`steam.exe -shutdown`) and waits for it and epicd to exit.
 fn close_steam(steam: &Path) -> Result<(), String> {
-    if !running(&["steam.exe", "steamwebhelper.exe", "epicd.exe"]) {
-        return Ok(());
-    }
-    if running(&["steam.exe"]) {
-        let _ = Command::new(steam.join("steam.exe")).arg("-shutdown").spawn();
-    }
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(90) {
-        std::thread::sleep(Duration::from_millis(500));
-        if !running(&["steam.exe", "steamwebhelper.exe"]) {
-            // epicd exits when Steam's pipe closes; give it a moment, then end it.
-            std::thread::sleep(Duration::from_millis(800));
-            if running(&["epicd.exe"]) {
-                let _ = run_hidden(Path::new("taskkill"), &["/IM", "epicd.exe", "/F"]);
-                std::thread::sleep(Duration::from_millis(500));
+    if running(&["steam.exe", "steamwebhelper.exe"]) {
+        if running(&["steam.exe"]) {
+            let _ = Command::new(steam.join("steam.exe")).arg("-shutdown").spawn();
+        }
+        let start = Instant::now();
+        while running(&["steam.exe", "steamwebhelper.exe"]) {
+            if start.elapsed() > Duration::from_secs(90) {
+                return Err("steam didn't close within 90 seconds. close it (steam menu → exit) and try again.".into());
             }
-            return Ok(());
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        // epicd exits when Steam's pipe closes: a moment for it
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    close_weener_processes(&steam.join("weener"));
+    Ok(())
+}
+
+/// Everything running from weener's folder (user, 2026-12-13: "it has to close everything related"):
+/// every epicd.exe (the daemon, a game launcher, the Spacewar helper, the step that runs after Steam
+/// exits) and weener's own legendary.exe; a legendary from another app (Heroic has one) and the games
+/// are left alone. Waits until they're gone (their files stay locked until then), 15 s at most.
+fn close_weener_processes(weener: &Path) {
+    #[cfg(windows)]
+    {
+        let dir = weener.to_string_lossy().replace('\'', "''");
+        let ps = format!("$d = '{dir}\\'; $p = Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }}; $p | Stop-Process -Force -ErrorAction SilentlyContinue; $t = [DateTime]::Now; while ((Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }}) -and ([DateTime]::Now - $t).TotalSeconds -lt 15) {{ Start-Sleep -Milliseconds 250 }}");
+        let _ = run_hidden(Path::new("powershell"), &["-NoProfile", "-NonInteractive", "-Command", &ps]);
+        // anything epicd left that the path check couldn't see (another account's process): by name
+        if running(&["epicd.exe"]) {
+            let _ = run_hidden(Path::new("taskkill"), &["/IM", "epicd.exe", "/F"]);
+            let t = Instant::now();
+            while running(&["epicd.exe"]) && t.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
         }
     }
-    Err("steam didn't close within 90 seconds. close it (steam menu → exit) and try again.".into())
+    #[cfg(not(windows))]
+    let _ = weener;
 }
 
 /// Runs a program without a console window; its output (stdout).

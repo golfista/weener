@@ -17,7 +17,7 @@ import { applyPreorderDates, epicControllerInfoPatch, epicFeaturesPatch, epicInf
 import { call, ipcEndpoint, on } from './ipc';
 import { installJsxHook, patchStats, profilePatches, registerPatch, setPatchesOff } from './steam/jsxhook';
 import { waitForSteamModules } from './steam/modules';
-import { steamChunkExports, steamModules } from './steam/modules';
+import { steamChunkExports, steamModuleSource, steamModules } from './steam/modules';
 import { openLaunchAccountWindow } from './patches/epicAccount';
 import { openWeenerSettings, settingsPagePatch } from './patches/settingsPage';
 import { learnSettingsButtonPatch, loadSettingsParts, settingsParts } from './steam/settingsParts';
@@ -82,6 +82,8 @@ import { VERSION_LABEL as VERSION } from './version';
     call,
     on,
     stats: patchStats,
+    /** Where Steam's modules came from: 'vite' (beta) or 'webpack, N modules ran' (stable client). */
+    steamModules: steamModuleSource,
     sync: syncStatus,
     clientTrace,
     downloadDebug,
@@ -292,6 +294,6 @@ import { VERSION_LABEL as VERSION } from './version';
       console.error('[weener] boot failed', e);
       // into epicd.log, with what was found of Steam's modules
       const m: any = steamModules();
-      reportUiError('boot', `${String((e && e.message) || e)} (modules found: ${m ? 'all' : 'not all'}, chunks loaded: ${steamChunkExports().length}, Steam UI: ${String((window as any).__STEAM_UI_VERSION__ || (document.documentElement && document.documentElement.getAttribute('data-steamui-version')) || '?')})`);
+      reportUiError('boot', `${String((e && e.message) || e)} (modules found: ${m ? 'all' : 'not all'}, chunks loaded: ${steamChunkExports().length}, Steam UI: ${String((window as any).__STEAM_UI_VERSION__ || (window as any).CLSTAMP || (document.documentElement && document.documentElement.getAttribute('data-steamui-version')) || '?')})`);
     });
 })();

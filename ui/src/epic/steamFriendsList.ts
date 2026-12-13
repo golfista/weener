@@ -377,6 +377,53 @@ export function isEpicStandInId(accountId: number): boolean {
   return byAccount.has(Number(accountId));
 }
 
+/**
+ * Steam's chat store as the Epic window's Friends List sees it: its "Unread Messages" group
+ * (`chats.FriendChatStore.GetFriendsWithUnreadMessages`) lists only Epic friends' chats, so a Steam
+ * friend's unread chat isn't shown among Epic friends (seen on stable Steam, second PC 2026-12-13;
+ * the same code path on the beta). Everything else is Steam's own store, untouched (a read-only view).
+ */
+const UNREAD_LISTS = new Set(['GetFriendsWithUnreadMessages', 'GetUnfilteredFriendsWithUnreadMessages']);
+const chatViews = new WeakMap<object, any>();
+function chatFriendId(c: any): number {
+  try {
+    return Number((c && (c.m_unAccountIDFriend ?? c.accountid ?? (c.friend && c.friend.accountid))) || 0);
+  } catch {
+    return 0;
+  }
+}
+function passThrough(target: any, prop: PropertyKey) {
+  const v = Reflect.get(target, prop, target);
+  return typeof v === 'function' ? v.bind(target) : v;
+}
+export function epicChatsView(chats: any): any {
+  if (!chats || typeof chats !== 'object') return chats;
+  let view = chatViews.get(chats);
+  if (view) return view;
+  const fcs = chats.FriendChatStore;
+  const fcsView =
+    fcs &&
+    new Proxy(fcs, {
+      get(target, prop) {
+        if (typeof prop === 'string' && UNREAD_LISTS.has(prop) && typeof target[prop] === 'function') {
+          return (...args: any[]) => {
+            const out = target[prop](...args);
+            return Array.isArray(out) ? out.filter((c: any) => isEpicStandInId(chatFriendId(c))) : out;
+          };
+        }
+        return passThrough(target, prop);
+      },
+    });
+  view = new Proxy(chats, {
+    get(target, prop) {
+      if (prop === 'FriendChatStore' && fcsView) return fcsView;
+      return passThrough(target, prop);
+    },
+  });
+  chatViews.set(chats, view);
+  return view;
+}
+
 /** Puts an Epic friend's presence into its Steam player object (and Steam's groups). */
 export function updateEpicFriend(f: { id: string; name: string; partySize?: number | null; session?: string | null; platform?: string | null; productName?: string | null; alias?: string | null; original?: string | null; links?: Array<{ type: string; name: string }> | null; avatar?: string | null; avatarColors?: [string, string] | null; online: boolean; away: boolean; playing: boolean; product?: string | null; status?: string }) {
   if (!store) return;

@@ -626,7 +626,9 @@ function Finished() {
         });
       }),
     ];
-    void finishUp(add, (total) => setProg({ done: 0, total, phase: 'import' }));
+    void finishUp(add, (total) => setProg({ done: 0, total, phase: 'import' })).then((r: any) => {
+      if (r && r.waiting) setProg(null);
+    });
     return () => offs.forEach((o) => o && o());
   }, []);
   return (
@@ -653,7 +655,7 @@ function Finished() {
   );
 }
 
-async function finishUp(add: (l: string) => void, started: (total: number) => void = () => {}) {
+async function finishUp(add: (l: string) => void, started: (total: number) => void = () => {}): Promise<any> {
   // a skipped creator page saves nothing (no code, nothing entered automatically)
   if (!skipped.has(CREATOR_PAGE)) {
     const code = choices.creatorCode.trim();
@@ -670,11 +672,39 @@ async function finishUp(add: (l: string) => void, started: (total: number) => vo
   const byName = new Map(allEpicGames().map((g) => [g.appName, g.appId]));
   add(`Importing ${games.length} game(s) from the Epic Games Launcher…`);
   started(games.length);
-  await call('launcher.migrate', {
+  const r: any = await call('launcher.migrate', {
     games: games.map(([appName, lib]) => ({ appName, appId: byName.get(appName) || 0, base: lib.replace(/\\+$/, '') + '\\steamapps\\epic' })),
     closeLauncher: choices.closeLauncher,
     removeStartup: choices.closeLauncher,
   }).catch((e: any) => add(`Couldn't import: ${String((e && e.message) || e)}`));
+  // no Epic account yet: epicd keeps the import and it runs after the first sign-in
+  if (r && r.waiting) add('Your Epic Games Launcher games are imported as soon as you sign in to an Epic account that owns them.');
+  return r;
+}
+
+/** An import that waited for the first sign-in (epicd's launcher.resumeImport): runs it now, with
+ *  the games' Steam ids, and shows Steam's Move Content window for the moves. */
+let resumeWatched = false;
+function watchPendingImport() {
+  if (resumeWatched) return;
+  resumeWatched = true;
+  on('launcher.resumeImport', async (e: any) => {
+    const list: any[] = (e && Array.isArray(e.games) ? e.games : []).filter((g: any) => g && g.appName && g.base);
+    if (!list.length) return;
+    await appIdsWhenReady(list.map((g) => g.appName), [], 60000);
+    const byName = new Map(allEpicGames().map((g) => [g.appName, g.appId]));
+    const off = on('launcher.migrated', (m: any) => {
+      off && off();
+      const names: string[] = m && Array.isArray(m.movedAppNames) ? m.movedAppNames : [];
+      if (!m || !m.moves) return;
+      void appIdsWhenReady(names, (m.movedAppIds || []).map(Number).filter(Boolean)).then((moved) => moved.length && showMoveContent(moved));
+    });
+    await call('launcher.migrate', {
+      games: list.map((g) => ({ appName: g.appName, appId: byName.get(g.appName) || 0, base: g.base })),
+      closeLauncher: !!e.removeStartup,
+      removeStartup: !!e.removeStartup,
+    }).catch(() => off && off());
+  });
 }
 
 const META: Array<{ title: string; description?: string; body: () => any }> = [
@@ -757,6 +787,7 @@ export function openGuide(fromStart = false): boolean {
 
 /** First run: once Steam has settled and the guide hasn't been seen. */
 export function startOnboarding() {
+  watchPendingImport();
   setTimeout(async () => {
     const s: any = await call('settings.get').catch(() => null);
     if (s && s.onboardingDone) return;

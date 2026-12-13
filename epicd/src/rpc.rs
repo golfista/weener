@@ -611,6 +611,15 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             // would write it back over weener's changes); the guide's tick is only "remove it from
             // Windows startup" (second-PC tester, 2026-12-09).
             let startup = p["removeStartup"].as_bool() == Some(true);
+            // No Epic account yet (the guide can be finished without one): nothing can be imported
+            // (every game needs an owner), so nothing is touched now; the import waits and the UI runs
+            // it after the first sign-in (second-PC tester, 2026-12-13).
+            if state.accounts.lock().unwrap().active().is_none() {
+                let _ = std::fs::write(state.data_dir.join("launcher-import-pending.json"), serde_json::to_string_pretty(&json!({ "games": p["games"], "removeStartup": startup })).unwrap_or_default());
+                log(&format!("launcher migrate: no Epic account yet; {} game(s) wait for the first sign-in", games.len()));
+                return Ok(json!({ "started": false, "waiting": true }));
+            }
+            let _ = std::fs::remove_file(state.data_dir.join("launcher-import-pending.json"));
             let state = state.clone();
             std::thread::spawn(move || {
                 let fail = |msg: String| {
@@ -1304,6 +1313,7 @@ fn finish_login(state: &Arc<State>, browser_add: bool, auth: impl FnOnce(&std::p
             state.emit("accounts.changed", accounts_json(state));
             refresh_library_async(state.clone());
             crate::sac::apply_after_sign_in(state.clone());
+            resume_launcher_import(state.clone());
         }
         Err(e) => {
             let _ = std::fs::remove_dir_all(&pending);
@@ -2124,6 +2134,18 @@ fn game_json(g: &Value) -> Value {
         "owners": [],
         "installed": null,
     })
+}
+
+/// A launcher import that waited for the first sign-in (launcher.migrate without an account): once
+/// the new account's library is in, the UI is asked to run it (it knows the games' Steam ids).
+fn resume_launcher_import(state: Arc<State>) {
+    let file = state.data_dir.join("launcher-import-pending.json");
+    let Some(pending) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+    std::thread::spawn(move || {
+        let _ = refresh_library(&state);
+        log("launcher migrate: signed in; resuming the waiting import");
+        state.emit("launcher.resumeImport", pending);
+    });
 }
 
 /// Imports Epic Games Launcher installs in place (nothing is downloaded), each under an
