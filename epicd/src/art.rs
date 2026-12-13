@@ -100,7 +100,7 @@ fn inputs(game: &Value, sgdb: bool) -> String {
     // The server's revision of the game's links: new links on the server re-resolve the cache.
     let epic_first = if epic_key_art_first(game) {
         let rev = server_art(game).and_then(|a| a["rev"].as_str().map(str::to_string)).unwrap_or_default();
-        format!("|epic-key-art=5|srv={rev}")
+        format!("|epic-key-art=6|srv={rev}")
     } else {
         String::new()
     };
@@ -128,14 +128,9 @@ fn epic_key_art(agent: &ureq::Agent, game: &Value) -> serde_json::Map<String, Va
             assets.insert("capsule".into(), asset(b, ext_of(u), Some((600, 900))));
         }
     }
-    // The game's own app icon (Fortnite's "F"), for the list until the game's .exe gives one
-    // (user, 2026-12-12: "for my friend it did not setup the actual fortnite icon": not installed,
-    // the list showed a crop of the key art).
-    if let Some(u) = images["AndroidIcon"].as_str() {
-        if let Some(b) = get_bytes(agent, u).filter(|b| b.starts_with(b"\x89PNG")) {
-            assets.insert("icon".into(), asset(b, "png", Some((256, 256))));
-        }
-    }
+    // No icon from Epic's catalog: its AndroidIcon follows the season (purple in Chapter 7) and
+    // Fortnite's icon is always the default blue "F" (user, 2026-12-13), which weener's art server
+    // gives (or the installed game's own .exe).
     if let Some(u) = images["DieselGameBox"].as_str() {
         if let Some(b) = get_bytes(agent, u) {
             let mut a = asset(b, ext_of(u), Some((920, 430)));
@@ -200,7 +195,7 @@ fn server_art(game: &Value) -> Option<Value> {
 
 /// Only the stores' own image hosts are downloaded from links the server gives.
 fn allowed_art_url(url: &str) -> bool {
-    ["https://cdn1.epicgames.com/", "https://cdn2.unrealengine.com/", "https://image.api.playstation.com/"]
+    ["https://cdn1.epicgames.com/", "https://cdn2.unrealengine.com/", "https://image.api.playstation.com/", "https://stats.cantv.us/art/"]
         .iter()
         .any(|p| url.starts_with(p))
         && url.len() < 500
@@ -356,8 +351,11 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
         };
         if fresh {
             // Installed since: the game's own icon replaces the cached one (no other art changes).
+            // Not Fortnite's: its icon is always the server's default blue "F" (a seasonal .exe icon
+            // would bring a season's colour back; user, 2026-12-13).
             let mut v = v;
-            if let Some(b) = exe_icon(cache_dir, game) {
+            let keep_server_icon = epic_key_art_first(game) && v["source"] == "weener" && v["assets"]["icon"].is_object();
+            if let Some(b) = exe_icon(cache_dir, game).filter(|_| !keep_server_icon) {
                 if v["assets"]["icon"]["fp"].as_str() != Some(fingerprint(&b).as_str()) {
                     if let Some(assets) = v["assets"].as_object_mut() {
                         assets.insert("icon".into(), asset(b, "png", None));
@@ -474,7 +472,8 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
 
     // The game's own icon (its .exe's, what Windows and the Epic launcher show) wins for the
     // library list once the game is installed; kept after an uninstall.
-    if let Some(b) = exe_icon(cache_dir, game) {
+    let keep_server_icon = epic_key_art_first(game) && out["source"] == "weener" && out["assets"]["icon"].is_object();
+    if let Some(b) = exe_icon(cache_dir, game).filter(|_| !keep_server_icon) {
         if let Some(assets) = out["assets"].as_object_mut() {
             assets.insert("icon".into(), asset(b, "png", None));
         }

@@ -66,7 +66,7 @@ use serde_json::{Value, json};
 use cdp::Cdp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The version as weener shows it: "alpha0.10.07" for 0.10.7-alpha (user, 2026-12-09).
+/// The version as weener shows it: "alpha0.10.08" for 0.10.8-alpha (user, 2026-12-09).
 pub fn version_label() -> String {
     label_of(VERSION)
 }
@@ -706,6 +706,6 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "alpha0.10.07");
+        assert_eq!(super::version_label(), "alpha0.10.08");
     }
 }

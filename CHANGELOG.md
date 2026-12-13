@@ -5,6 +5,14 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## alpha0.10.08 (0.10.8-alpha), 13 december 2026
+
+### fixes
+- **fortnite's icon is always the default blue "F"** in steam's library list and on desktop shortcuts. on pcs where
+  fortnite isn't installed it showed epic's seasonal app icon (purple this season).
+
+---
+
 ## alpha0.10.07 (0.10.7-alpha), 13 december 2026
 
 ### fixes first
