@@ -24,7 +24,7 @@ the only page weener adds is **steam settings → weener**, where your epic acco
 and yes, **weener is vibecoded**. so are fortnite and the epic launcher, and you can tell not much effort went into them either. the difference is weener didn't need much effort, **because steam actually works**.
 
 > [!WARNING]
-> **alpha (alpha0.10.05), windows only.** weener is an unofficial project, not made or endorsed by valve or epic
+> **alpha (alpha0.10.06), windows only.** weener is an unofficial project, not made or endorsed by valve or epic
 > games (tim would never). it changes how the steam client runs and talks to epic's services in ways epic doesn't
 > document for other apps (see [epic accounts](#epic-accounts-and-sign-in)). use it at your own risk, and check the
 > [status table](#status) before relying on a feature.
@@ -282,7 +282,11 @@ found a security problem? please open a private security advisory on this reposi
 ## privacy
 
 weener sends **usage stats** for its public stats page, [stats.cantv.us](https://stats.cantv.us) (on by default; turn
-it off in steam settings → weener → share usage stats, or on the guide's first page). every 5 minutes while steam
+it off in steam settings → weener → share usage stats, or on the guide's first page). **crash reports**: when weener
+doesn't start or a game launch fails, it asks whether to send one; with the switch on, errors after weener has started
+are sent without asking. a report has weener's version, the error and the last lines of its log, with epic account ids, your windows user name and e-mail addresses
+masked and log lines that name people (sign-ins, friends, invites, presence) left out. only the author can read them;
+they're kept 30 days. every 5 minutes while steam
 runs: a random id that changes every day, weener's version, the epic game running through weener, if any (its epic
 app name and catalog ids, which are public; the page takes names and pictures from epic's catalog), and **epic's
 proof that you're signed in** (an id token, signed by epic).

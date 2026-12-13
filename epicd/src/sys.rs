@@ -57,7 +57,9 @@ pub fn disk_free(path: &Path) -> u64 {
     }
 }
 
-/// An error the user must see (the game couldn't start, …).
+/// An error the user must see (the game couldn't start, …). (Launch errors now use ask_box, with
+/// the question whether to send a crash report.)
+#[allow(dead_code)]
 pub fn error_box(title: &str, text: &str) {
     #[cfg(windows)]
     {
@@ -73,6 +75,23 @@ pub fn error_box(title: &str, text: &str) {
         if !shown {
             eprintln!("{title}: {text}");
         }
+    }
+}
+
+/// A question the person answers (Yes / No), in front of other windows. True for Yes.
+pub fn ask_box(title: &str, text: &str, error: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
+        let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let m: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let icon = if error { MB_ICONERROR } else { MB_ICONQUESTION };
+        unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_YESNO | icon | MB_TOPMOST | MB_SETFOREGROUND) == IDYES }
+    }
+    #[cfg(unix)]
+    {
+        let _ = error;
+        Command::new("zenity").args(["--question", "--title", title, "--text", text]).status().is_ok_and(|s| s.success())
     }
 }
 

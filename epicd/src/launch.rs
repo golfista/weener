@@ -24,7 +24,8 @@ pub fn main(app: &str) -> i32 {
         Ok(()) => 0,
         Err(msg) => {
             log(&format!("launch {app} failed: {msg}"));
-            message_box("weener", &msg);
+            // the error, and whether to send a report of it
+            crate::crash::ask_after_error("weener", &msg, "launch", &format!("launch {app} failed: {msg}"));
             1
         }
     }
@@ -565,6 +566,4 @@ fn cloud_sync(legendary: &Legendary, cfg: &Path, data: &Path, app: &str, dir: Di
     ok
 }
 
-fn message_box(title: &str, text: &str) {
-    crate::sys::error_box(title, text);
-}
+

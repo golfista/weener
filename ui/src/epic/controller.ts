@@ -4,7 +4,8 @@
 //
 // A non-Steam shortcut gets Steam Input for every controller by default, so a game that reads
 // controllers itself sees them twice. For an installed Epic game whose Epic store page has the
-// "Controller Support" tag (epicd links.rs), weener sets Disable Steam Input, which is what Steam does
+// "Controller Support" tag (epicd links.rs), weener used to set Disable Steam Input (no longer, see
+// apply() below), which is what Steam does
 // for games that support controllers: the game reads Xbox / PlayStation / Switch controllers itself;
 // a Steam Controller still goes through Steam Input (Steam keeps that one). Games without controller
 // support keep Steam's default (Steam Input translates for them).
@@ -76,26 +77,50 @@ async function badges() {
   }
 }
 
+// Steam Input (user, 2026-12-12: "fn needs steaminput for switch and generic controllers", then "if
+// its easier just enable steam input"): weener no longer turns Steam Input off. Fortnite gets Enable
+// Steam Input (Switch and generic controllers need it; Steam's per-game setting is one switch for every
+// controller type), other games keep Steam's default. Where weener itself had set Disable Steam Input
+// (the games in DONE_KEY), it goes back once; a choice made in Properties since is never touched.
+const DONE2_KEY = 'weener.steamInput2';
+function done2(): Set<number> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(DONE2_KEY) || '[]'));
+  } catch {
+    return new Set();
+  }
+}
+function markDone2(id: number) {
+  const s = done2();
+  s.add(id);
+  try {
+    localStorage.setItem(DONE2_KEY, JSON.stringify([...s]));
+  } catch {}
+}
+
 let running = false;
 async function apply() {
   if (running) return;
   running = true;
   try {
-    const skip = done();
+    const weenerSet = done();
+    const skip = done2();
     for (const g of allEpicGames()) {
-      if (!g.installed || skip.has(g.appId)) continue;
-      const links: any = await call('games.links', { appName: g.appName }).catch(() => null);
-      if (!links || typeof links.controller !== 'boolean') continue; // Epic didn't say: ask again later
-      if (!links.controller) {
-        markDone(g.appId); // no controller support: Steam's default (Steam Input) stays
-        continue;
-      }
+      if (!g.installed || !g.appId || skip.has(g.appId)) continue;
       const now = await currentSetting(g.appId);
-      if (now === 1) {
-        (window as any).SteamClient.Apps.SetThirdPartyControllerConfiguration(g.appId, 0);
-        console.log(`[weener] controller: ${g.title} reads controllers itself; Steam Input off for it`);
+      if (now === null) continue; // Steam didn't say: ask again later
+      const apps = (window as any).SteamClient.Apps;
+      if (g.appName === 'Fortnite') {
+        // default, or the Disable weener set itself: Enable
+        if (now === 1 || (now === 0 && weenerSet.has(g.appId))) {
+          apps.SetThirdPartyControllerConfiguration(g.appId, 2);
+          console.log('[weener] controller: Fortnite: Steam Input on (Switch and generic controllers)');
+        }
+      } else if (now === 0 && weenerSet.has(g.appId)) {
+        apps.SetThirdPartyControllerConfiguration(g.appId, 1);
+        console.log(`[weener] controller: ${g.title}: back to Steam's default Steam Input`);
       }
-      if (now !== null) markDone(g.appId);
+      markDone2(g.appId);
     }
   } finally {
     running = false;

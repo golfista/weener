@@ -419,7 +419,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
         <div style={S.group}>Privacy</div>
         <ToggleRow
           label="Share usage stats"
-          description="Counts how many people use weener and which Epic games they play through it, for weener's public stats page (stats.cantv.us). Every 5 minutes: a random id that changes every day, weener's version, the Epic game running, and Epic's proof that you're signed in, so only real players count, each account once. The stats service sees your Epic account id and name when it checks the proof and keeps only a scrambled fingerprint, never the id or name. Turning it off sends one last message saying so (only weener's version: no id, no account), then nothing."
+          description="Counts how many people use weener and which Epic games they play through it, for weener's public stats page (stats.cantv.us). Every 5 minutes: a random id that changes every day, weener's version, the Epic game running, and Epic's proof that you're signed in, so only real players count, each account once. The stats service sees your Epic account id and name when it checks the proof and keeps only a scrambled fingerprint, never the id or name. Turning it off sends one last message saying so (only weener's version: no id, no account), then nothing. Crash reports: when weener doesn't start or a game launch fails, it asks whether to send one; while it's on, errors after weener has started are sent without asking. A report has the error and weener's last log lines, with account ids, your Windows user name and e-mail addresses masked and lines naming people left out."
           checked={s.shareStats !== false}
           onChange={(v) => void set('shareStats', v)}
         />

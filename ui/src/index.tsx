@@ -2,8 +2,7 @@
 // Runs at document start (before Steam's library.js) via Page.addScriptToEvaluateOnNewDocument,
 // so the element hook is in place before Steam renders its windows.
 
-import { openLaunchAccountWindow } from './patches/epicAccount';
-import { steamChunkExports } from './steam/modules';
+import { reportUiError } from './boot/early'; // first of all: startup errors reach epicd's log
 import { mobxTrace } from './debug/mobxTrace'; // first: hooks MobX before Steam creates it (debug flag only)
 import { mobxRecoveries, startMobxGuard } from './steam/mobxGuard';
 import { openGuide, startOnboarding } from './pages/Onboarding';
@@ -18,6 +17,8 @@ import { applyPreorderDates, epicControllerInfoPatch, epicFeaturesPatch, epicInf
 import { call, ipcEndpoint, on } from './ipc';
 import { installJsxHook, patchStats, profilePatches, registerPatch, setPatchesOff } from './steam/jsxhook';
 import { waitForSteamModules } from './steam/modules';
+import { steamChunkExports, steamModules } from './steam/modules';
+import { openLaunchAccountWindow } from './patches/epicAccount';
 import { openWeenerSettings, settingsPagePatch } from './patches/settingsPage';
 import { learnSettingsButtonPatch, loadSettingsParts, settingsParts } from './steam/settingsParts';
 import { syncLibrary, syncStatus } from './library/sync';
@@ -289,5 +290,8 @@ import { VERSION_LABEL as VERSION } from './version';
     .catch((e) => {
       state.error = String(e);
       console.error('[weener] boot failed', e);
+      // into epicd.log, with what was found of Steam's modules
+      const m: any = steamModules();
+      reportUiError('boot', `${String((e && e.message) || e)} (modules found: ${m ? 'all' : 'not all'}, chunks loaded: ${steamChunkExports().length}, Steam UI: ${String((window as any).__STEAM_UI_VERSION__ || (document.documentElement && document.documentElement.getAttribute('data-steamui-version')) || '?')})`);
     });
 })();

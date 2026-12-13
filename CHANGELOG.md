@@ -5,6 +5,24 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## alpha0.10.06 (0.10.6-alpha), 13 december 2026
+
+### fixes
+- **weener's ui didn't start on some pcs with 0.10.05** (nothing of weener showed in steam). the start-up order is
+  back as it was in 0.10.04, and if weener's ui still can't start, its log now says why.
+- **the installer finds steam** when your windows account isn't an administrator (it asked for admin and then
+  couldn't see steam) or when steam was moved.
+- **fortnite gets steam input** for switch and generic controllers (weener had turned steam input off for games with
+  controller support); other games keep steam's own default again.
+
+### crash reports
+- **when weener doesn't start or a game launch fails, it asks whether to send a crash report.** with "share usage
+  stats" on (the default), errors after weener has started are sent without asking. a report has weener's version,
+  the error and its last log lines, with epic account ids, your windows user name and e-mail addresses masked and
+  lines that name people left out. only the author can read them; they're kept 30 days.
+
+---
+
 ## alpha0.10.05 (0.10.5-alpha), 13 december 2026
 
 ### steam friends see you in game

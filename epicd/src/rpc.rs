@@ -89,7 +89,21 @@ fn log_once_a_minute(method: &str, error: &str) -> bool {
 
 fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String> {
     match method {
+        // weener's UI failed to start or threw while starting (ui/src/boot/early.ts): into the log
+        "uiError" => {
+            let stage = p["stage"].as_str().unwrap_or("?");
+            let msg: String = p["message"].as_str().unwrap_or("").chars().take(1500).collect();
+            log(&format!("UI error ({stage}): {}", msg.replace('\n', " | ")));
+            // before the UI said hello it didn't start: ask; after, quietly (with stats on)
+            if crate::UI_HELLO.load(std::sync::atomic::Ordering::SeqCst) {
+                crate::crash::report(&format!("ui-{stage}"), &msg);
+            } else {
+                crate::crash::ask_and_report(&format!("ui-{stage}"), &msg);
+            }
+            Ok(json!(true))
+        }
         "hello" => {
+            crate::UI_HELLO.store(true, std::sync::atomic::Ordering::SeqCst);
             log(&format!("UI says hello: {p}"));
             Ok(json!({ "epicd": VERSION }))
         }

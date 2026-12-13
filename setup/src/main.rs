@@ -89,12 +89,24 @@ fn main() {
     if mode == Mode::Uninstall && relaunch_from_temp() {
         return;
     }
-    let steam = sys::steam_dir();
+    // The elevated copy gets the folder the first one found (`--steam <dir>`): as another Windows
+    // account (a non-admin user entering an administrator's password) it can't look it up the same way.
+    let steam = std::env::args()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|w| w[0] == "--steam")
+        .map(|w| std::path::PathBuf::from(&w[1]))
+        .filter(|p| p.join("steam.exe").exists())
+        .or_else(sys::steam_dir);
     // Steam's folder is normally writable by its user; when it isn't, ask Windows for admin once.
     if let Some(dir) = steam.as_ref() {
         if !writable(dir) && !std::env::args().any(|a| a == "--elevated") {
             let mut args: Vec<String> = std::env::args().skip(1).collect();
             args.push("--elevated".into());
+            if !args.iter().any(|a| a == "--steam") {
+                args.push("--steam".into());
+                args.push(dir.to_string_lossy().into_owned());
+            }
             if sys::run_as_admin(&std::env::current_exe().unwrap_or_default(), &args) {
                 return;
             }
@@ -661,10 +673,18 @@ mod sys {
         }
     }
 
+    /// Steam's folder: the one this Windows user's Steam records, else the machine-wide install
+    /// entry, else Steam's standard folders. (Only the first was read: a non-admin Windows account
+    /// whose setup elevated as an administrator found no Steam at all; a friend's PC, 2026-12-12.)
     pub fn steam_dir() -> Option<PathBuf> {
-        let p = reg_string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")?;
-        let p = PathBuf::from(p.replace('/', "\\"));
-        p.join("steam.exe").exists().then_some(p)
+        let candidates = [
+            reg_string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+            reg_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+            reg_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+            std::env::var("ProgramFiles(x86)").ok().map(|p| format!("{p}\\Steam")),
+            std::env::var("ProgramFiles").ok().map(|p| format!("{p}\\Steam")),
+        ];
+        candidates.into_iter().flatten().map(|p| PathBuf::from(p.replace('/', "\\"))).find(|p| p.join("steam.exe").exists())
     }
 
     fn set_string(key: &str, name: &str, value: &str) {

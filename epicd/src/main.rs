@@ -10,6 +10,7 @@
 mod accounts;
 mod avatar;
 mod cloud;
+mod crash;
 mod art;
 mod cdp;
 mod dev;
@@ -65,7 +66,7 @@ use serde_json::{Value, json};
 use cdp::Cdp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The version as weener shows it: "alpha0.10.05" for 0.10.5-alpha (user, 2026-12-09).
+/// The version as weener shows it: "alpha0.10.06" for 0.10.6-alpha (user, 2026-12-09).
 pub fn version_label() -> String {
     label_of(VERSION)
 }
@@ -82,6 +83,8 @@ const IPC_BINDING: &str = "__weener_ipc";
 const SHARED_JS_CONTEXT: &str = "SharedJSContext";
 
 pub static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// weener's UI said hello since the last injection.
+pub static UI_HELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Args {
     cdp_read: usize,
@@ -127,6 +130,11 @@ pub fn log(msg: &str) {
 }
 
 fn main() {
+    // Crash reports (crash.rs): weener's folder is this program's own.
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
+        crash::init(&dir);
+    }
+    crash::install_panic_hook();
     // `epicd.exe launch <AppName>`: Steam's Play button for an Epic game.
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(String::as_str) == Some("launch") {
@@ -596,7 +604,18 @@ fn inject(cdp: &Cdp, session: &str, bundle: &str) -> Option<String> {
     } else {
         match cdp.call("Runtime.evaluate", json!({ "expression": bundle }), Some(session)) {
             Ok(r) if r.get("exceptionDetails").is_some() => log(&format!("UI bundle threw: {}", r["exceptionDetails"])),
-            Ok(_) => log("UI bundle injected before Steam's main window"),
+            Ok(_) => {
+                log("UI bundle injected before Steam's main window");
+                // A UI that never says hello (0.10.05 on a friend's PC, 2026-12-12): said in the log.
+                UI_HELLO.store(false, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(75));
+                    if !UI_HELLO.load(std::sync::atomic::Ordering::SeqCst) {
+                        log("PROBLEM: weener's UI didn't start within 75 s (no hello); see \"UI error\" lines above");
+                        crash::ask_and_report("ui-no-start", "weener's UI didn't start within 75 s (no hello)");
+                    }
+                });
+            }
             Err(e) => log(&format!("Runtime.evaluate failed: {e}")),
         }
     }
@@ -680,6 +699,6 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "alpha0.10.05");
+        assert_eq!(super::version_label(), "alpha0.10.06");
     }
 }
