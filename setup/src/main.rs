@@ -52,9 +52,17 @@ enum Mode {
     Uninstall,
 }
 
+/// The light web installer (feature "web"): downloads and starts the newest full installer.
+const WEB: bool = cfg!(feature = "web");
+/// The newest release, as GitHub's API describes it (its assets carry their SHA-256).
+const LATEST_RELEASE: &str = "https://api.github.com/repos/golfista/weener/releases/latest";
+
 fn mode() -> Mode {
     if std::env::args().any(|a| a == "--uninstall") {
         return Mode::Uninstall;
+    }
+    if WEB {
+        return Mode::Latest;
     }
     let name = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).unwrap_or_default();
     // "weener-0.10.0-alpha-setup.exe": a version right after "weener-". Browsers rename repeats to
@@ -71,7 +79,8 @@ fn main() {
     }
     let steam = sys::steam_dir();
     // Steam's folder is normally writable by its user; when it isn't, ask Windows for admin once.
-    if let Some(dir) = &steam {
+    // (the web installer writes nothing there: the full installer it starts asks for itself)
+    if let Some(dir) = steam.as_ref().filter(|_| !WEB) {
         if !writable(dir) && !std::env::args().any(|a| a == "--elevated") {
             let mut args: Vec<String> = std::env::args().skip(1).collect();
             args.push("--elevated".into());
@@ -120,12 +129,17 @@ fn main() {
                     let note = match (&mode, &steam) {
                         (_, None) => "steam isn't installed for this windows user. <a data-url=\"https://store.steampowered.com/about/\">get steam</a>, start it once, then run this again.".to_string(),
                         (Mode::Pinned, _) => format!("installs weener {VERSION} into your steam folder. steam closes for a moment.<br>free and open source: <a data-url=\"https://github.com/golfista/weener/blob/main/LICENSE\">gpl-3.0</a> · not affiliated with valve or epic games"),
+                        _ if WEB => "downloads the newest weener (about 12 mb) and installs it into your steam folder. steam closes for a moment.<br>free and open source: <a data-url=\"https://github.com/golfista/weener/blob/main/LICENSE\">gpl-3.0</a> · not affiliated with valve or epic games".to_string(),
                         _ => "installs the newest weener into your steam folder. steam closes for a moment.<br>free and open source: <a data-url=\"https://github.com/golfista/weener/blob/main/LICENSE\">gpl-3.0</a> · not affiliated with valve or epic games".to_string(),
                     };
                     let m = if mode == Mode::Uninstall { "uninstall" } else { "install" };
                     let _ = p.send_event(Ui::Js(format!("weener.setup({})", serde_json::json!({ "mode": m, "note": note }))));
                     if demo() {
                         let _ = p.send_event(Ui::Js("setTimeout(() => { const b = document.querySelector('.panel.on .go'); if (b) b.click(); }, 5000)".into()));
+                    }
+                    // started by the web installer: the person already pressed install there
+                    if std::env::args().any(|a| a == "--auto") && mode != Mode::Uninstall && steam.is_some() {
+                        let _ = p.send_event(Ui::Js("setTimeout(() => { const b = document.getElementById('go'); if (b && !b.disabled) b.click(); }, 300)".into()));
                     }
                     if steam.is_none() && mode != Mode::Uninstall {
                         let _ = p.send_event(Ui::Js("document.getElementById('go').disabled = true; document.getElementById('go').style.opacity = .4".into()));
@@ -140,6 +154,16 @@ fn main() {
                             if demo() {
                                 return demo_run(&js, &[("downloading legendary", 18.0), ("checking legendary", 29.0), ("closing steam", 33.0), ("installing weener", 55.0), ("getting the newest weener", 66.0), ("adding your games", 80.0), ("finishing up", 90.0), ("starting steam", 100.0)], "weener is installed", "steam is starting. a short guide opens to sign in to epic.");
                             }
+                            if WEB {
+                                match web_install(&js) {
+                                    Ok(()) => {
+                                        let _ = p.send_event(Ui::Close);
+                                    }
+                                    Err(e) => js(format!("weener.fail({})", serde_json::json!(e))),
+                                }
+                                return;
+                            }
+                            let _ = &dir;
                             match install(&dir, mode, &js) {
                                 Ok(note) => js(format!("weener.done('weener is installed', {})", serde_json::json!(note))),
                                 Err(e) => js(format!("weener.fail({})", serde_json::json!(e))),
@@ -234,6 +258,22 @@ fn step(js: &dyn Fn(String), label: &str, pct: f64, detail: &str) {
     js(format!("weener.step({}, {pct:.1}, {})", serde_json::json!(label), serde_json::json!(detail)));
 }
 
+/// A step that downloads: also its speed and the time left (user, 2026-12-12: "show the download
+/// speed and estimated time"), from the bytes so far since `started`.
+fn step_download(js: &dyn Fn(String), label: &str, pct: f64, got: u64, total: u64, started: Instant) {
+    let secs = started.elapsed().as_secs_f64().max(0.001);
+    let rate = got as f64 / secs; // bytes per second
+    let detail = format!("{:.1} of {:.1} mb", got as f64 / 1048576.0, total as f64 / 1048576.0);
+    let speed = if got == 0 || secs < 0.5 { String::new() } else if rate >= 1048576.0 { format!("{:.1} mb/s", rate / 1048576.0) } else { format!("{:.0} kb/s", rate / 1024.0) };
+    let eta = if total > got && rate > 0.0 && secs >= 0.5 {
+        let left = ((total - got) as f64 / rate).ceil() as u64;
+        if left >= 60 { format!("{} min {} s left", left / 60, left % 60) } else { format!("{left} s left") }
+    } else {
+        String::new()
+    };
+    js(format!("weener.step({}, {pct:.1}, {}, {}, {})", serde_json::json!(label), serde_json::json!(detail), serde_json::json!(speed), serde_json::json!(eta)));
+}
+
 /// The stats page's install/uninstall count (user, 2026-12-10, for the private dashboard): one small
 /// message when setup finishes, `{ type, kind | keep, v }`, no id. Not sent when the person switched
 /// stats off (settings.json `shareStats: false`), nor in --demo. Errors are ignored.
@@ -267,9 +307,10 @@ fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, Stri
         step(js, "legendary is already here", 30.0, "");
     } else {
         step(js, "downloading legendary", 2.0, "the open-source epic client weener uses for downloads");
+        let started = Instant::now();
         let bytes = download(LEGENDARY_URL, &|got, total| {
             let pct = if total > 0 { got as f64 / total as f64 } else { 0.0 };
-            step(js, "downloading legendary", 2.0 + pct * 26.0, &format!("{:.1} of {:.1} mb", got as f64 / 1048576.0, total as f64 / 1048576.0));
+            step_download(js, "downloading legendary", 2.0 + pct * 26.0, got, total, started);
         })?;
         step(js, "checking legendary", 29.0, "sha-256");
         if sha256_hex(&bytes) != LEGENDARY_SHA256 {
@@ -329,12 +370,21 @@ fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, Stri
     let dll_hash = sha256_hex(LOADER);
     let record = serde_json::json!({ "version": version, "installedAt": iso_now(), "installer": "weener-setup", "dllSha256": dll_hash });
     let _ = std::fs::write(weener.join("install.json"), serde_json::to_vec_pretty(&record).unwrap());
+    // weener's folder is written by Steam's own user (epicd, the game launcher, its logs), also when
+    // the Steam folder itself isn't writable without admin (the setup then ran elevated and the folder
+    // inherited "read only" for users; a launch waiting on its files could hang; 2026-12-12). Users
+    // may modify it, like Steam's own installer sets its folder. data\accounts keeps its own locked
+    // list (it doesn't inherit).
+    #[cfg(windows)]
+    {
+        let _ = run_hidden(Path::new("icacls"), &[&weener.to_string_lossy(), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q"]);
+    }
     let size_kb = (EPICD.len() + LOADER.len() + std::fs::metadata(&legendary).map(|m| m.len() as usize).unwrap_or(0)) / 1024;
     sys::write_uninstall_entry(UNINSTALL_KEY, &version, &weener, &uninstaller, size_kb as u32);
 
     // 7. Steam again.
     step(js, "starting steam", 100.0, "");
-    let _ = Command::new(steam.join("steam.exe")).spawn();
+    start_steam(&steam);
     if !stats_off(&weener) {
         report(serde_json::json!({ "type": "install", "kind": kind, "v": version }));
     }
@@ -373,7 +423,7 @@ fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Resu
     sys::delete_key(UNINSTALL_KEY);
     sys::delete_key(OLD_INNO_KEY);
     step(js, "starting steam", 100.0, "");
-    let _ = Command::new(steam.join("steam.exe")).spawn();
+    start_steam(&steam);
     if counted {
         report(serde_json::json!({ "type": "uninstall", "keep": keep_data, "v": VERSION }));
     }
@@ -423,6 +473,43 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn is_weeners_loader(dll: &Path) -> bool {
     std::fs::read(dll).map(|b| b.windows(21).any(|w| w == b"weener_loader_version")).unwrap_or(false)
+}
+
+/// The web installer's whole job: the newest release's full installer (weener-<version>-setup.exe)
+/// from GitHub, checked against the SHA-256 GitHub publishes for it, saved to %TEMP% and started
+/// with --auto (it then installs on its own, asking for admin itself when Steam's folder needs it).
+fn web_install(js: &dyn Fn(String)) -> Result<(), String> {
+    step(js, "finding the newest weener", 1.0, "github.com/golfista/weener");
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).user_agent(format!("weener-setup/{VERSION}")).build().new_agent();
+    let mut res = agent.get(LATEST_RELEASE).header("Accept", "application/vnd.github+json").call().map_err(|e| format!("couldn't reach github: {e}"))?;
+    let rel: serde_json::Value = serde_json::from_reader(res.body_mut().as_reader()).map_err(|e| format!("github's answer: {e}"))?;
+    let tag = rel["tag_name"].as_str().unwrap_or("");
+    let asset = rel["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("weener-") && n.ends_with("-setup.exe") && n["weener-".len()..].starts_with(|c: char| c.is_ascii_digit())))
+        .ok_or("the newest release has no installer")?;
+    let name = asset["name"].as_str().unwrap_or("weener-setup-full.exe").to_string();
+    let url = asset["browser_download_url"].as_str().filter(|u| u.starts_with("https://github.com/golfista/weener/releases/download/")).ok_or("the installer's address isn't github's")?;
+    let want = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase).ok_or("github sent no sha-256 for the installer")?;
+    let label = format!("downloading weener {}", tag.trim_start_matches('v'));
+    let started = Instant::now();
+    let bytes = download(url, &|got, total| {
+        let pct = if total > 0 { got as f64 / total as f64 } else { 0.0 };
+        step_download(js, &label, 2.0 + pct * 90.0, got, total, started);
+    })?;
+    step(js, "checking the download", 94.0, "sha-256");
+    if sha256_hex(&bytes) != want {
+        return Err("the download doesn't match github's sha-256; nothing was installed. try again.".into());
+    }
+    let dir = std::env::temp_dir().join(format!("weener-setup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't save the installer: {e}"))?;
+    let path = dir.join(&name);
+    std::fs::write(&path, &bytes).map_err(|e| format!("couldn't save the installer: {e}"))?;
+    step(js, "starting the installer", 100.0, &name);
+    std::process::Command::new(&path).arg("--auto").spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
+    Ok(())
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -481,6 +568,19 @@ fn download(url: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
 fn running(names: &[&str]) -> bool {
     let out = run_hidden(Path::new("tasklist"), &["/FO", "CSV", "/NH"]).to_lowercase();
     names.iter().any(|n| out.contains(&format!("\"{n}\"")))
+}
+
+/// Starts Steam as the person would: through Explorer, so it never inherits the setup's
+/// administrator rights (the setup asks for them when the Steam folder isn't writable). A Steam run
+/// once as administrator, then normally, ended with "Disk write error" on a Steam app's manifest and
+/// Steam's redistributables asking to install again (user, 2026-12-12, a friend's PC).
+fn start_steam(steam: &Path) {
+    let exe = steam.join("steam.exe");
+    #[cfg(windows)]
+    if Command::new("explorer.exe").arg(&exe).spawn().is_ok() {
+        return;
+    }
+    let _ = Command::new(exe).spawn();
 }
 
 /// Closes Steam its own way (`steam.exe -shutdown`) and waits for it and epicd to exit.

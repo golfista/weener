@@ -46,6 +46,7 @@ mod wallet;
 mod uri;
 mod sac;
 mod sgdb;
+mod steamas;
 mod sys;
 
 use std::fs::File;
@@ -64,7 +65,7 @@ use serde_json::{Value, json};
 use cdp::Cdp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The version as weener shows it: "alpha0.10.04" for 0.10.4-alpha (user, 2026-12-09).
+/// The version as weener shows it: "alpha0.10.05" for 0.10.5-alpha (user, 2026-12-09).
 pub fn version_label() -> String {
     label_of(VERSION)
 }
@@ -131,6 +132,17 @@ fn main() {
     if argv.get(1).map(String::as_str) == Some("launch") {
         let app = argv.get(2).cloned().unwrap_or_default();
         std::process::exit(launch::main(&app));
+    }
+    // `epicd steam-as <pid>`: connected to Steam as Spacewar while an Epic game runs (steamas.rs).
+    if argv.get(1).map(String::as_str) == Some("steam-as") {
+        let pid: u32 = argv.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+        if let Some(logs) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("logs").join("launch.log"))) {
+            let _ = LOG_PATH.set(logs);
+        }
+        log(&format!("steam-as: showing friends you're in game as Spacewar (app {}) while the game runs", steamas::APP_ID));
+        let code = steamas::run(pid);
+        log(&format!("steam-as: ended ({})", match code { 0 => "game closed", 2 => "couldn't load Steam's steamclient64.dll", 4 => "Steam's client interface missing", 5 | 6 => "Steam didn't accept the connection", _ => "error" }));
+        std::process::exit(code);
     }
     // `epicd uri <link>`: an Epic launcher link (com.epicgames.launcher://…), see uri.rs.
     // Apply preset ids to one account folder + data folder (for copies; the real run needs Steam
@@ -393,6 +405,14 @@ fn main() {
         }
     }
     log(&format!("legendary {}", if state.legendary.available() { "found" } else { "missing" }));
+    // weener can't work without writing its data folder (settings, launch steps, art); say so loudly
+    {
+        let probe = state.data_dir.join(".write-test");
+        if std::fs::write(&probe, b"").is_err() {
+            log(&format!("PROBLEM: weener can't write {} (Steam's user has no write access there; reinstall weener or give Users modify rights on <Steam>\\weener)", state.data_dir.display()));
+        }
+        let _ = std::fs::remove_file(&probe);
+    }
     jobs::start_worker(state.clone());
     // Steam's local network game transfer and remote downloads for Epic games (lan.rs).
     match args.lan {
@@ -660,6 +680,6 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "alpha0.10.04");
+        assert_eq!(super::version_label(), "alpha0.10.05");
     }
 }

@@ -15,6 +15,8 @@ import { openModal } from '../patches/epicAccount';
 import { VERSION_LABEL } from '../version';
 import { call, on } from '../ipc';
 import { loginStatus, onLoginStatus, startEpicSignIn } from '../epic/login';
+import { suggestedSgdbUsername } from '../epic/state';
+import { Spinner } from '../epic/spinner';
 import { openEpicAccountChooser } from '../epic/accountChooser';
 import { EpicAvatar } from '../epic/avatars';
 import { setAskAccountOnLaunch } from '../epic/installs';
@@ -41,6 +43,7 @@ interface Settings {
   showInSteamOnEpic?: boolean;
   shareStats?: boolean;
   askAccountOnLaunch?: boolean;
+  steamAsSpacewar?: boolean;
   hideEpicInNonSteam?: boolean;
   hideRestartWhenNotNeeded?: boolean;
   /** Steam account (SteamID64) -> the Epic account used with it. */
@@ -203,6 +206,26 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
   const { steamIds, steamNames } = useSteamLogins();
   const [key, setKey] = useState('');
   const [saved, setSaved] = useState('');
+  const [sgdbName, setSgdbName] = useState<string | null>(null);
+  const [sgdbNameMsg, setSgdbNameMsg] = useState('');
+  const sgdbSetup = (username?: string) => {
+    setSaved('Signing in to SteamGridDB with Steam…');
+    call('sgdb.setup', username ? { username } : {}, 150000)
+      .then((r: any) => {
+        if (r && r.needsUsername) {
+          setSgdbName((n) => (n === null ? suggestedSgdbUsername() || String(r.suggested || '') : n));
+          setSaved('');
+          return;
+        }
+        setSgdbName(null);
+        return call('settings.get').then((v: Settings) => (setKey((v && v.steamGridDbKey) || ''), setSaved('SteamGridDB is set up with your own key.')));
+      })
+      .catch((e: any) => {
+        const msg = String((e && e.message) || e);
+        if (username && msg.startsWith('SteamGridDB:')) return setSgdbNameMsg(msg), setSaved('');
+        setSaved(msg);
+      });
+  };
 
   // Steam's controls may need one more look among Steam's chunks: redraw once they're found.
   useEffect(() => {
@@ -305,7 +328,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
         {waiting ? (
           // The add under way, like a profile of its own: it becomes the account once signed in;
           // Cancel (or leaving Epic's sign-in) puts the account you were using back.
-          <ButtonRow label="Adding an Epic account…" description={"Sign in to Epic in Steam's browser. Cancel, or leaving the sign-in, goes back to " + ((accounts.find((a) => a.active) || ({} as any)).displayName || 'your account') + '.'} onClick={() => void call('accounts.loginCancel')}>
+          <ButtonRow label={<span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>{h(Spinner, { size: 16 })}{login && login.state === 'signing-in' ? 'Signing in…' : 'Adding an Epic account…'}</span>} description={"Sign in to Epic in Steam's browser. Cancel, or leaving the sign-in, goes back to " + ((accounts.find((a) => a.active) || ({} as any)).displayName || 'your account') + '.'} onClick={() => void call('accounts.loginCancel')}>
             Cancel
           </ButtonRow>
         ) : null}
@@ -326,7 +349,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
         <ToggleRow
           label="Choose the Epic account when launching"
           description="When two or more of your signed-in Epic accounts own a game, Play asks which account to use (Steam's Change account window) and switches to it."
-          checked={s.askAccountOnLaunch === true}
+          checked={s.askAccountOnLaunch !== false}
           onChange={(v) => void set('askAccountOnLaunch', v).then(() => setAskAccountOnLaunch(v))}
         />
         <ToggleRow
@@ -337,6 +360,12 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
         />
 
         <div style={S.group}>Friends & status</div>
+        <ToggleRow
+          label="Show Steam friends that I'm in game"
+          description="While an Epic game runs, Steam shows you playing Spacewar (Valve's test app), like Plutonium does, so Steam friends see you in game and get Steam's notification."
+          checked={s.steamAsSpacewar !== false}
+          onChange={(v) => void set('steamAsSpacewar', v)}
+        />
         <ToggleRow
           label="Show that I'm in Steam"
           description='Your Epic friends see "Online - In Steam" while Steam is open. Off: just Online or Away.'
@@ -360,15 +389,21 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
         <ButtonRow
           label="SteamGridDB"
           description={saved || "Covers, heroes, logos and icons for Epic games that aren't on Steam come from SteamGridDB when a key is set, otherwise from the Epic store. Art you set yourself is never replaced."}
-          onClick={() => (
-              setSaved('Signing in to SteamGridDB with Steam…'),
-              call('sgdb.setup')
-                .then(() => call('settings.get').then((v: Settings) => (setKey((v && v.steamGridDbKey) || ''), setSaved('SteamGridDB is set up with your own key.'))))
-                .catch((e: any) => setSaved(String((e && e.message) || e)))
-          )}
+          onClick={() => sgdbSetup()}
         >
           Get my key
         </ButtonRow>
+        {sgdbName !== null ? (
+          // No SteamGridDB account yet (user, 2026-12-12: "show a text box with the desired username")
+          <Field below label="Pick a SteamGridDB username" description={sgdbNameMsg || "You don't have a SteamGridDB account yet. weener creates it with your Steam sign-in, then sets up your key."}>
+            <div style={{ flex: '1 1 auto', minWidth: 0 }}>
+              <TextInput value={sgdbName} placeholder="Username" onChange={(v) => (setSgdbName(v), setSgdbNameMsg(''))} />
+            </div>
+            <Btn primary disabled={!sgdbName.trim()} onClick={() => sgdbSetup(sgdbName.trim())}>
+              Create account
+            </Btn>
+          </Field>
+        ) : null}
         <Field below label="SteamGridDB API key" description="Or paste your own key (steamgriddb.com → Preferences → API).">
           <div style={{ flex: '1 1 auto', minWidth: 0 }}>
             <TextInput password value={key} placeholder="API key" onChange={(v) => (setKey(v), setSaved(''))} />

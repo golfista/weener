@@ -11,7 +11,13 @@ fn main() {
     });
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=WEENER_BIN_DIR");
+    // The web installer carries no weener files (it downloads the full installer).
+    let web = std::env::var("CARGO_FEATURE_WEB").is_ok();
     for f in ["epicd.exe", "secur32.dll"] {
+        if web {
+            std::fs::write(out.join(f), b"").unwrap();
+            continue;
+        }
         let src = bin.join(f);
         println!("cargo:rerun-if-changed={}", src.display());
         if std::fs::copy(&src, out.join(f)).is_err() {

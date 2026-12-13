@@ -412,7 +412,8 @@ function freshInstall(j: any): boolean {
 }
 let lastJobs: any[] = [];
 /** WEENER → Settings "Choose the Epic account when launching" (loaded from epicd's settings). */
-let askAccountOnLaunch = false;
+// on by default (user, 2026-12-12: "also this on by default"); off only when turned off
+let askAccountOnLaunch = true;
 let skipAskFor = 0;
 type ChooserOpen = (appId: number, launch: () => void, cancel?: () => void) => void;
 let accountChooser: { applies: (appId: number) => boolean; open: ChooserOpen; openWindow: ChooserOpen } | null = null;
@@ -439,7 +440,7 @@ export function chooseLaunchAccount(appId: number, chosen: () => void, cancelled
 }
 function loadLaunchSettings() {
   call('settings.get')
-    .then((s: any) => (askAccountOnLaunch = !!(s && s.askAccountOnLaunch)))
+    .then((s: any) => (askAccountOnLaunch = !(s && s.askAccountOnLaunch === false)))
     .catch(() => setTimeout(loadLaunchSettings, 3000));
 }
 

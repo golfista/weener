@@ -95,7 +95,8 @@ impl Drop for Steps {
 /// own the game, and Steam's Play didn't just ask (its `launch.asked` mark, a minute at most).
 fn ask_account_here(data: &Path, app: &str, owners: &[&str]) -> bool {
     let settings: Value = std::fs::read_to_string(data.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    if settings["askAccountOnLaunch"] != json!(true) {
+    // on by default (user, 2026-12-12); off only when turned off
+    if settings["askAccountOnLaunch"] == json!(false) {
         return false;
     }
     let mark = data.join("launch").join(format!("{}.asked", file_name(app)));
@@ -238,11 +239,42 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
         log(&format!("{title}: launch cancelled"));
         return Ok(());
     }
-    let out = legendary.run(&cfg, &["launch", app, "--json"])?;
-    if !out.ok {
-        return Err(format!("Couldn't start {title}: {}\n\nIf your Epic sign-in expired, sign in again in the WEENER tab.", last_error(&out.stderr)));
+    // Instant launches, also on slow or high-ping connections (user, 2026-12-12: "make sure when steam
+    // signs in it like loads anything it needs for the game to launch instantly"): weener checks every
+    // game's latest build at each Steam start and hourly, so when the installed build is that one,
+    // legendary's own check (a few round trips to Epic) is skipped. Only the one-time sign-in code is
+    // fetched at launch (it lasts minutes and is used once, so it can't be made ahead).
+    let current = game["latestVersion"].as_str().is_some_and(|l| Some(l) == game["installed"]["version"].as_str());
+    let mut largs = vec!["launch", app, "--json"];
+    if current {
+        largs.push("--skip-version-check");
     }
-    let p: Value = serde_json::from_str(out.stdout.trim()).map_err(|e| format!("Unexpected launch data from legendary: {e}"))?;
+    let out = legendary.run(&cfg, &largs)?;
+    if !out.ok {
+        if crate::legendary::network_crash(&out.stderr) {
+            return Err(format!("Couldn't start {title}: Epic couldn't be reached ({}).\n\nCheck your internet connection and press Play again.", last_error(&out.stderr)));
+        }
+        return Err(format!("Couldn't start {title}: {}\n\nIf your Epic sign-in expired, sign in again in Steam Settings → weener.", last_error(&out.stderr)));
+    }
+    let mut p: Value = serde_json::from_str(out.stdout.trim()).map_err(|e| format!("Unexpected launch data from legendary: {e}"))?;
+    // Without Epic's one-time sign-in code (legendary couldn't get it on a slow or dropping
+    // connection) Fortnite's bootstrapper asks the Epic launcher to start it instead, and the game
+    // never starts (a friend's PC, 2026-12-12): asked once more before the game starts.
+    let has_code = |p: &Value| p["egl_parameters"].as_array().into_iter().flatten().any(|x| x.as_str().is_some_and(|s| s.starts_with("-AUTH_PASSWORD=")));
+    if !has_code(&p) {
+        log(&format!("{title}: Epic's sign-in code is missing; asking again"));
+        std::thread::sleep(Duration::from_secs(3));
+        if let Ok(again) = legendary.run(&cfg, &largs) {
+            if let Ok(q) = serde_json::from_str::<Value>(again.stdout.trim()) {
+                if again.ok && has_code(&q) {
+                    p = q;
+                }
+            }
+        }
+        if !has_code(&p) {
+            log(&format!("{title}: starting without Epic's sign-in code (Epic couldn't be reached)"));
+        }
+    }
 
     let strs = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect() };
     let mut argv = strs(&p["launch_command"]);
@@ -251,7 +283,7 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
     argv.extend(strs(&p["game_parameters"]));
     argv.extend(strs(&p["egl_parameters"]));
     argv.extend(strs(&p["user_parameters"]));
-    // Launch options typed in Steam's Properties â†’ General, appended like Steam does.
+    // Launch options typed in Steam's Properties → General, appended like Steam does.
     argv.extend(split_args(settings["launchOptions"].as_str().unwrap_or_default()));
     // One launch's extra arguments from an Epic link (e.g. an island to join), see uri.rs.
     let once = data.join("launch").join(format!("{}.args", file_name(app)));
@@ -263,6 +295,13 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
     let cwd = p["working_directory"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(p["game_directory"].as_str().unwrap_or(".")));
 
     // Everything we start from here on is one session, so we can wait for all of it.
+    // Steam friends see you in game (as Spacewar, like Plutonium; steamas.rs) until this launcher
+    // ends. Started before the launcher joins its game session: inside it, the session waited for the
+    // helper while the helper waited for the launcher, and the launch never finished (second PC,
+    // 2026-12-12: no saves synced, no play time reported).
+    if crate::steamas::enabled(&data) {
+        crate::steamas::spawn(std::process::id());
+    }
     let session = crate::sys::GameSession::begin();
     if !session.active() {
         log("couldn't track the game session; falling back to waiting for the first process only");
@@ -285,6 +324,7 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
     let started_ms = now_ms();
     let mut child = cmd.spawn().map_err(|e| format!("Couldn't start {title}: {e}"))?;
     steps.set("running");
+
     // Steam's STOP: close the game's windows the way a person would, then keep waiting for it.
     let playing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let watcher = {

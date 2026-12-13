@@ -95,7 +95,8 @@ setInterval(() => {
     // account-wide, so another PC signed in to the same Steam account showed this PC's Fortnite as
     // "Playing Fortnite on Steam" for its Epic account (2026-12-09).
     const running: any[] = ((window as any).SteamUIStore && (window as any).SteamUIStore.RunningApps) || [];
-    const steamGame = running.find((a) => a && Number(a.appid) && !isEpicApp(Number(a.appid)));
+    // 480 is Spacewar, weener's own stand-in while an Epic game runs (steamas.rs), never a game to report
+    const steamGame = running.find((a) => a && Number(a.appid) && Number(a.appid) !== 480 && !isEpicApp(Number(a.appid)));
     if (steamGame) name = String(steamGame.display_name || '');
   } catch {}
   // Told again every minute too: a restarted epicd (an update, a crash) forgot the game and

@@ -3,12 +3,14 @@
 <head>
 <meta charset="utf-8">
 <style>
-  :root { --text: #c7d5e0; --dim: #8f98a0; --blue: #1a9fff; --blue2: #66c0f4; --ok: #5ba32b; --bad: #ff6b6b; }
+  /* AMOLED black with Steam's accent colours, flat (user, 2026-12-12: "amoled black with steam accent
+     colors and no gradients") */
+  :root { --text: #c7d5e0; --dim: #8f98a0; --blue: #1a9fff; --blue2: #66c0f4; --ok: #5ba32b; --bad: #ff6b6b; --line: #1c1f24; }
   * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
   button, input, label { font: inherit; }
   html, body { height: 100%; overflow: hidden; }
   body {
-    background: radial-gradient(520px 340px at 75% -10%, #23435f 0%, transparent 65%), linear-gradient(180deg, #172230 0%, #0f151d 100%);
+    background: #000;
     color: var(--text);
     font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     display: flex; flex-direction: column;
@@ -21,7 +23,7 @@
   .bar button.x:hover { background: #c42b1c; color: #fff; }
 
   main { flex: 1; display: flex; flex-direction: column; align-items: center; padding: 6px 40px 26px; text-align: center; }
-  .logo { width: 92px; height: 92px; margin-top: 8px; filter: drop-shadow(0 10px 24px #0009); animation: bob 2.6s ease-in-out infinite; }
+  .logo { width: 92px; height: 92px; margin-top: 8px; animation: bob 2.6s ease-in-out infinite; }
   @keyframes bob { 0%, 100% { transform: translateY(0) } 50% { transform: translateY(-5px) } }
   h1 { color: #fff; font-size: 34px; font-weight: 800; letter-spacing: -1px; margin-top: 8px; }
   .sub { color: var(--dim); font-size: 14px; margin-top: 1px; }
@@ -31,11 +33,12 @@
   .panel.on { opacity: 1; transform: none; pointer-events: auto; }
 
   .go { flex: none; width: 260px; height: 54px; border: 0; border-radius: 12px; color: #fff; font: 700 18px "Segoe UI", sans-serif; letter-spacing: .3px;
-        background: linear-gradient(90deg, #47bfff 0%, #1a6cd8 100%); box-shadow: 0 12px 30px -12px #1a9fffcc, inset 0 1px 0 #ffffff40;
-        transition: transform .15s ease, filter .15s ease; cursor: pointer; }
-  .go:hover { transform: translateY(-2px); filter: brightness(1.08); }
-  .go:active { transform: translateY(0); filter: brightness(.95); }
-  .go.red { background: linear-gradient(90deg, #ff7a7a 0%, #c43d3d 100%); box-shadow: 0 12px 30px -12px #ff5a5acc, inset 0 1px 0 #ffffff40; }
+        background: var(--blue);
+        transition: transform .15s ease, background .15s ease; cursor: pointer; }
+  .go:hover { transform: translateY(-2px); background: var(--blue2); }
+  .go:active { transform: translateY(0); background: #1587e0; }
+  .go.red { background: #c43d3d; }
+  .go.red:hover { background: #d94a4a; }
   .note { color: var(--dim); font-size: 12px; margin-top: 14px; line-height: 1.6; }
   .note a { color: var(--blue2); text-decoration: none; cursor: pointer; }
   .note a:hover { color: #fff; }
@@ -44,14 +47,14 @@
   .ghost { margin-top: 10px; background: transparent; border: 0; color: var(--dim); font-size: 13px; cursor: pointer; }
   .ghost:hover { color: #fff; }
 
-  .track { width: 340px; height: 10px; border-radius: 99px; background: #ffffff14; overflow: hidden; margin-top: 18px; box-shadow: inset 0 1px 2px #0006; }
-  .fill { height: 100%; width: 0%; border-radius: 99px; background: linear-gradient(90deg, #47bfff, #1a6cd8); transition: width .6s cubic-bezier(.2, .8, .2, 1); position: relative; overflow: hidden; }
-  .fill::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, #ffffff55, transparent); transform: translateX(-100%); animation: shine 1.4s ease-in-out infinite; }
-  @keyframes shine { to { transform: translateX(100%) } }
+  .track { width: 340px; height: 10px; border-radius: 99px; background: var(--line); overflow: hidden; margin-top: 18px; }
+  .fill { height: 100%; width: 0%; border-radius: 99px; background: var(--blue); transition: width .6s cubic-bezier(.2, .8, .2, 1); }
+  /* speed and time left while something downloads */
+  .rate { display: flex; justify-content: space-between; width: 340px; margin-top: 8px; color: var(--blue2); font-size: 12px; font-variant-numeric: tabular-nums; min-height: 18px; }
   .step { color: #fff; font-size: 16px; font-weight: 600; min-height: 24px; transition: opacity .2s; }
   .detail { color: var(--dim); font-size: 12px; margin-top: 10px; min-height: 18px; }
 
-  .check { flex: none; width: 58px; height: 58px; border-radius: 50%; background: var(--ok); display: grid; place-items: center; box-shadow: 0 10px 30px -8px #5ba32baa; transform: scale(.6); transition: transform .45s cubic-bezier(.2, 1.6, .4, 1); }
+  .check { flex: none; width: 58px; height: 58px; border-radius: 50%; background: var(--ok); display: grid; place-items: center; transform: scale(.6); transition: transform .45s cubic-bezier(.2, 1.6, .4, 1); }
   .panel.on .check { transform: scale(1); }
   .check svg { width: 30px; height: 30px; stroke: #fff; stroke-width: 4; fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 40; stroke-dashoffset: 40; transition: stroke-dashoffset .5s .25s ease; }
   .panel.on .check svg { stroke-dashoffset: 0; }
@@ -89,6 +92,7 @@
       <div class="panel" id="p-work">
         <div class="step" id="step">starting…</div>
         <div class="track"><div class="fill" id="fill"></div></div>
+        <div class="rate"><span id="speed"></span><span id="eta"></span></div>
         <div class="detail" id="detail"></div>
       </div>
       <!-- done -->
@@ -119,11 +123,13 @@
       if (o.mode === 'uninstall') { document.getElementById('barname').textContent = 'uninstall weener'; show('uninstall'); }
       else show('install');
     },
-    step(label, pct, detail) {
+    step(label, pct, detail, speed, eta) {
       show('work');
       document.getElementById('step').textContent = label;
       document.getElementById('fill').style.width = Math.max(2, Math.min(100, pct)) + '%';
       document.getElementById('detail').textContent = detail || '';
+      document.getElementById('speed').textContent = speed || '';
+      document.getElementById('eta').textContent = eta || '';
     },
     done(title, note) { document.getElementById('donetext').textContent = title; document.getElementById('donenote').textContent = note; show('done'); },
     fail(msg) { document.getElementById('err').textContent = msg; show('error'); },

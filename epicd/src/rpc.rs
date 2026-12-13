@@ -133,6 +133,11 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             Ok(json!({ "started": true, "loginUrl": login::LOGIN_URL }))
         }
         // The sign-in's Cancel: ends it; an add puts the active account's website session back.
+        // Steam's main browser address during a sign-in (login.rs: when its pages aren't debug targets)
+        "accounts.browserUrl" => {
+            crate::login::note_browser_url(p["url"].as_str().unwrap_or(""));
+            Ok(json!(true))
+        }
         "accounts.loginCancel" => {
             if LOGIN_WATCHING.load(std::sync::atomic::Ordering::SeqCst) {
                 login::CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -490,7 +495,19 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // Onboarding: SteamGridDB in one click (the person's own key, read from the site while
         // signed in with Steam in Steam's browser). The key is stored, never returned or logged.
         "sgdb.setup" => {
-            let key = crate::sgdb::fetch_own_key(state)?;
+            let key = match crate::sgdb::fetch_own_key(state, p["username"].as_str().unwrap_or("")) {
+                Ok(k) => k,
+                // no SteamGridDB account yet: the setup shows a username box
+                // (offered with the Steam name from loginusers.vdf: the UI's own source can be missing
+                // before Steam's friends part has loaded; second PC, 2026-12-12)
+                Err(e) if e == crate::sgdb::NEEDS_USERNAME => {
+                    let steam = state.weener_dir.parent().map(|s| s.join("config").join("loginusers.vdf"));
+                    let name = steam.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| recent_persona(&t)).unwrap_or_default();
+                    let suggested: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(25).collect();
+                    return Ok(json!({ "needsUsername": true, "suggested": suggested }));
+                }
+                Err(e) => return Err(e),
+            };
             let file = state.data_dir.join("settings.json");
             {
                 let _guard = state.library_lock.lock().unwrap();
@@ -623,6 +640,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 let lib = read_library(&state);
                 let mut queued = 0;
                 let mut moved_ids: Vec<u64> = Vec::new();
+                let mut moved_names: Vec<String> = Vec::new();
                 // What the import did, for WEENER's "Undo import" (user, 2026-12-09): the backup,
                 // the startup value and each game's folder before the move.
                 let mut journal = json!({ "at": crate::accounts::now(), "backup": backup.map(|d| d.to_string_lossy().to_string()), "runValue": run_value, "removedStartup": startup, "games": [] });
@@ -643,12 +661,13 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                         Ok(_) => {
                             queued += 1;
                             moved_ids.push(*app_id);
+                            moved_names.push(app.clone());
                         }
                         Err(e) => log(&format!("launcher migrate: couldn't move {app}: {e}")),
                     }
                 }
                 log(&format!("launcher migrate: {} game(s), {queued} move(s) queued", games.len()));
-                state.emit("launcher.migrated", json!({ "games": games.len(), "moves": queued, "movedAppIds": moved_ids }));
+                state.emit("launcher.migrated", json!({ "games": games.len(), "moves": queued, "movedAppIds": moved_ids, "movedAppNames": moved_names }));
             });
             Ok(json!({ "started": true }))
         }
@@ -1010,11 +1029,23 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let acct = p["accountId"].as_u64().ok_or("accountId missing")?;
             let steam = state.weener_dir.parent().ok_or("no Steam folder")?.to_path_buf();
             let vdf = steam.join("userdata").join(acct.to_string()).join("config").join("shortcuts.vdf");
-            let b = std::fs::read(&vdf).map_err(|e| e.to_string())?;
-            let top = crate::shortcutsvdf::parse(&b)?;
-            let ids: Vec<u32> = crate::shortcutsvdf::entries(&top).iter().map(|e| e.0).collect();
+            // Steam's file, plus what Steam has right now (the UI's `shortcuts`: every shortcut's id,
+            // and weener's by AppName): on a first start Steam hadn't written the file yet, so no
+            // game counted as waiting and Restart Steam wasn't offered (user, 2026-12-12).
+            let top = std::fs::read(&vdf).ok().and_then(|b| crate::shortcutsvdf::parse(&b).ok()).unwrap_or_default();
+            let mut ids: Vec<u32> = crate::shortcutsvdf::entries(&top).iter().map(|e| e.0).collect();
             // weener's shortcuts in this account (what they launch), not the shared shortcuts.json
-            let weener = crate::shortcutsvdf::weener_games(&top);
+            let mut weener = crate::shortcutsvdf::weener_games(&top);
+            for id in p["shortcuts"]["all"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()) {
+                if !ids.contains(&(id as u32)) {
+                    ids.push(id as u32);
+                }
+            }
+            for (app, id) in p["shortcuts"]["weener"].as_object().into_iter().flatten() {
+                let Some(id) = id.as_u64().map(|i| i as u32) else { continue };
+                weener.retain(|(a, _)| a != app);
+                weener.push((app.clone(), id));
+            }
             let plan = crate::presetid::plan(&ids, &weener, &read_library(state));
             let pending: Vec<u32> = plan.iter().filter(|c| c.2 != c.3).map(|c| c.2).collect();
             Ok(json!({ "pending": pending }))
@@ -1103,6 +1134,38 @@ fn start_browser_login(state: Arc<State>, adding: bool) {
     });
 }
 
+/// The Steam name (PersonaName) of the most recently signed-in account in loginusers.vdf's text.
+fn recent_persona(text: &str) -> Option<String> {
+    let mut tokens = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(['"', '{', '}']) {
+        let c = rest.as_bytes()[i];
+        if c == b'"' {
+            let after = &rest[i + 1..];
+            let end = after.find('"').unwrap_or(after.len());
+            tokens.push(after[..end].to_string());
+            rest = &after[(end + 1).min(after.len())..];
+        } else {
+            tokens.push((c as char).to_string());
+            rest = &rest[i + 1..];
+        }
+    }
+    // (PersonaName, MostRecent) per user block, in order
+    let mut users: Vec<(Option<String>, bool)> = Vec::new();
+    for w in tokens.windows(2) {
+        if w[1] == "{" && w[0].len() == 17 && w[0].chars().all(|c| c.is_ascii_digit()) {
+            users.push((None, false));
+        } else if let Some(u) = users.last_mut() {
+            if w[0].eq_ignore_ascii_case("PersonaName") {
+                u.0 = Some(w[1].clone());
+            } else if w[0].eq_ignore_ascii_case("MostRecent") {
+                u.1 = w[1] == "1";
+            }
+        }
+    }
+    users.iter().find(|u| u.1).or(users.first()).and_then(|u| u.0.clone())
+}
+
 /// (SteamID64, AccountName) pairs from loginusers.vdf's text.
 fn login_users(text: &str) -> Vec<(String, String)> {
     let mut tokens = Vec::new();
@@ -1138,6 +1201,9 @@ mod login_users_tests {
     #[test]
     fn reads_ids_and_names() {
         let t = "\"users\"\n{\n\t\"76561198000000001\"\n\t{\n\t\t\"AccountName\"\t\t\"alpha\"\n\t\t\"PersonaName\"\t\t\"A\"\n\t}\n\t\"76561198000000002\"\n\t{\n\t\t\"AccountName\"\t\t\"beta\"\n\t}\n}\n";
+        assert_eq!(super::recent_persona(t).as_deref(), Some("A"));
+        let r = "\"users\"\n{\n\t\"76561198000000001\"\n\t{\n\t\t\"PersonaName\"\t\t\"A\"\n\t\t\"MostRecent\"\t\t\"0\"\n\t}\n\t\"76561198000000002\"\n\t{\n\t\t\"PersonaName\"\t\t\"B\"\n\t\t\"MostRecent\"\t\t\"1\"\n\t}\n}\n";
+        assert_eq!(super::recent_persona(r).as_deref(), Some("B"));
         assert_eq!(super::login_users(t), vec![("76561198000000001".to_string(), "alpha".to_string()), ("76561198000000002".to_string(), "beta".to_string())]);
     }
 }
@@ -1223,6 +1289,7 @@ fn finish_login(state: &Arc<State>, browser_add: bool, auth: impl FnOnce(&std::p
             state.emit("accounts.login", json!({ "state": "done", "displayName": name, "already": already }));
             state.emit("accounts.changed", accounts_json(state));
             refresh_library_async(state.clone());
+            crate::sac::apply_after_sign_in(state.clone());
         }
         Err(e) => {
             let _ = std::fs::remove_dir_all(&pending);

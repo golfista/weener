@@ -278,7 +278,54 @@ impl Drop for CodePageGuard<'_> {
     }
 }
 
+/// Steam's main browser address as the UI last reported it during a sign-in (`accounts.browserUrl`).
+/// Steam can stop listing its browser pages as debug targets (main PC, 2026-12-12: none after a Steam
+/// restart, so a sign-in waited forever; likely the friend's "stuck with the login after setup"); the
+/// address still says where the person is.
+static BROWSER_URL: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+
+pub fn note_browser_url(url: &str) {
+    *BROWSER_URL.lock().unwrap_or_else(|e| e.into_inner()) = Some((url.to_string(), Instant::now()));
+}
+
+fn browser_url() -> Option<String> {
+    BROWSER_URL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(3)).map(|(u, _)| u.clone())
+}
+
+/// Epic's redirect page as Steam's browser would load it: the same address, with Steam's browser's
+/// epicgames.com cookies and its own identity (the user approved this way of reading the code when
+/// the page itself can't be read, 2026-12-12). Only Epic's own redirect address, and only while
+/// Steam's browser is on it.
+fn redirect_with_browser_session(cdp: &Cdp, url: &str) -> Option<String> {
+    if !url.starts_with(REDIRECT_PREFIX) {
+        return None;
+    }
+    let all = cdp.call("Storage.getCookies", json!({}), None).ok()?;
+    let cookie = all["cookies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            let d = c["domain"].as_str().unwrap_or("");
+            d == "epicgames.com" || d == ".epicgames.com" || d == "www.epicgames.com" || d == ".www.epicgames.com"
+        })
+        .filter_map(|c| Some(format!("{}={}", c["name"].as_str()?, c["value"].as_str()?)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if cookie.is_empty() {
+        return None;
+    }
+    let ua = cdp.call("Browser.getVersion", json!({}), None).ok().and_then(|v| v["userAgent"].as_str().map(str::to_string)).unwrap_or_default();
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into();
+    let mut res = agent.get(url).header("Cookie", &cookie).header("User-Agent", &ua).header("Accept", "application/json, text/plain, */*").call().ok()?;
+    let status = res.status().as_u16();
+    let text = res.body_mut().read_to_string().ok()?;
+    log(&format!("sign-in: read Epic's code page with Steam's browser session (HTTP {status})"));
+    Some(text)
+}
+
 pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)) -> Result<String, String> {
+    let mut last_fallback = Instant::now() - Duration::from_secs(10);
     let mut terms_seen: std::collections::HashSet<String> = Default::default();
     let mut terms_shown = false;
     let deadline = Instant::now() + timeout;
@@ -299,17 +346,33 @@ pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)
         let targets = cdp.call("Target.getTargets", json!({}), None)?;
         guard.cover(&targets);
         let found = targets["targetInfos"].as_array().and_then(|ts| ts.iter().find(|t| t["url"].as_str().is_some_and(|u| u.starts_with(REDIRECT_PREFIX))).cloned());
-        if targets["targetInfos"].as_array().into_iter().flatten().any(|t| t["url"].as_str().is_some_and(on_sign_in_page)) {
+        let ui_url = browser_url();
+        if targets["targetInfos"].as_array().into_iter().flatten().any(|t| t["url"].as_str().is_some_and(on_sign_in_page)) || ui_url.as_deref().is_some_and(on_sign_in_page) {
             last_on_login = Instant::now();
         } else if last_on_login.elapsed() > ABANDON_AFTER {
             return Err(ABANDONED.into());
         }
-        if found.is_none() {
+        // The code page isn't a target, but Steam's browser is on it: read it with its session.
+        let fallback = if found.is_none() && last_fallback.elapsed() > Duration::from_secs(2) {
+            match ui_url.as_deref().filter(|u| u.starts_with(REDIRECT_PREFIX)) {
+                Some(u) => {
+                    last_fallback = Instant::now();
+                    redirect_with_browser_session(cdp, u)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if found.is_none() && fallback.is_none() {
             terms_shown = false;
         }
-        if let Some(t) = found {
-            let target_id = t["targetId"].as_str().unwrap_or_default().to_string();
-            let text = read_page_text(cdp, &target_id)?;
+        let page = match (&found, fallback) {
+            (Some(t), _) => Some(read_page_text(cdp, t["targetId"].as_str().unwrap_or_default())?),
+            (None, Some(text)) => Some(text),
+            _ => None,
+        };
+        if let Some(text) = page {
             if let Some(code) = code_from_text(&text) {
                 return Ok(code);
             }

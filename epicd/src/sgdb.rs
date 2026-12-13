@@ -36,7 +36,8 @@ fn openid_url() -> String {
     )
 }
 
-/// What the page script reports back.
+/// What the page script reports back. `USERNAME` (set in front of it): the username the person typed
+/// for a new SteamGridDB account ('' until asked).
 const STEP: &str = r#"(async () => {
   const host = location.hostname;
   if (host === 'steamcommunity.com') {
@@ -53,14 +54,37 @@ const STEP: &str = r#"(async () => {
     const get = async (u, o) => { const r = await fetch(u, Object.assign({ credentials: 'include' }, o || {})); return { ok: r.ok, status: r.status, body: await r.json().catch(() => null) }; };
     const me = await get('/api/public/user');
     if (!me.ok) return { step: 'sgdb-not-signed-in', status: me.status };
+    // A Steam account with no SteamGridDB account yet: the site asks for a username (/register).
+    // weener's setup shows a box for it (user, 2026-12-12: "show a text box with the desired username
+    // if they have not made an account yet"); the name typed there comes back as USERNAME and is
+    // registered the way the site's own form does it (checkname, then POST /register).
+    if (me.body && me.body.success === false && me.body.error === 'no_account') {
+      if (!USERNAME) return { step: 'needs-username' };
+      const c = await get('/api/v2/users/checkname?username=' + encodeURIComponent(USERNAME));
+      if (!(c.body && c.body.success)) return { step: 'name-rejected', reason: c.body && typeof c.body.data === 'string' ? c.body.data : 'That username can\'t be used.' };
+      const cookie = document.cookie.split('; ').find((x) => x.startsWith('XSRF-TOKEN='));
+      const h = { Accept: 'application/json, text/plain, */*', 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' };
+      if (cookie) h['X-XSRF-TOKEN'] = decodeURIComponent(cookie.slice('XSRF-TOKEN='.length));
+      const r = await get('/register', { method: 'POST', headers: h, body: JSON.stringify({ username: typeof c.body.data === 'string' ? c.body.data : USERNAME }) });
+      if (r.body && r.body.success) return { step: 'registered' };
+      return { step: 'name-rejected', reason: r.body && typeof r.body.data === 'string' ? r.body.data : 'SteamGridDB didn\'t accept it (HTTP ' + r.status + ').' };
+    }
     const prefs = await get('/api/public/prefs');
     const p = prefs.body && (prefs.body.data || prefs.body);
     let key = p && p.user && p.user.api_key;
     if (!key) {
-      const made = await get('/api/v2/users/apikey', { method: 'POST' });
+      // The site's own page creates it with axios, which copies the XSRF-TOKEN cookie into an
+      // X-XSRF-TOKEN header; without it a new account got no key (user, 2026-12-12: "this did not
+      // create an api key for some reason (new steamgriddb acc)").
+      const cookie = document.cookie.split('; ').find((c) => c.startsWith('XSRF-TOKEN='));
+      const xsrf = cookie ? decodeURIComponent(cookie.slice('XSRF-TOKEN='.length)) : '';
+      // a friend's new account answered HTTP 401 without these (2026-12-12)
+      const headers = { Accept: 'application/json, text/plain, */*', 'X-Requested-With': 'XMLHttpRequest' };
+      if (xsrf) headers['X-XSRF-TOKEN'] = xsrf;
+      const made = await get('/api/v2/users/apikey', { method: 'POST', headers });
       const d = made.body && made.body.data;
       key = typeof d === 'string' ? d : d && (d.api_key || d.key);
-      if (!key) return { step: 'create-failed', status: made.status };
+      if (!key) return { step: 'create-failed', status: made.status, xsrf: !!xsrf };
     }
     return { step: 'done', key };
   }
@@ -68,7 +92,12 @@ const STEP: &str = r#"(async () => {
 })()"#;
 
 /// Runs the whole flow; returns the person's SteamGridDB API key.
-pub fn fetch_own_key(state: &Arc<State>) -> Result<String, String> {
+/// The error `fetch_own_key` returns when the Steam account has no SteamGridDB account yet and no
+/// username was given: the setup then asks for one.
+pub const NEEDS_USERNAME: &str = "needs-username";
+
+pub fn fetch_own_key(state: &Arc<State>, username: &str) -> Result<String, String> {
+    let script = format!("(() => {{ const USERNAME = {}; return {STEP}; }})()", serde_json::to_string(username.trim()).unwrap_or_else(|_| "\"\"".into()));
     let cdp = &state.cdp;
     // Headless: an invisible Steam web view (hidden.rs), never a window.
     let target = crate::hidden::open(state, "sgdb", &openid_url())?;
@@ -78,16 +107,17 @@ pub fn fetch_own_key(state: &Arc<State>) -> Result<String, String> {
         let start = Instant::now();
         let mut consents = 0;
         let mut last = String::new();
-        while start.elapsed() < Duration::from_secs(60) {
+        // slow connections: Steam's sign-in, SteamGridDB's sign-in, registering and the key can take a while
+        while start.elapsed() < Duration::from_secs(120) {
             std::thread::sleep(Duration::from_millis(800));
-            let r = cdp.call("Runtime.evaluate", json!({ "expression": STEP, "awaitPromise": true, "returnByValue": true }), Some(&session));
+            let r = cdp.call("Runtime.evaluate", json!({ "expression": script, "awaitPromise": true, "returnByValue": true }), Some(&session));
             let v: Value = match r {
                 Ok(v) => v["result"]["value"].clone(),
                 Err(_) => continue, // navigating
             };
             let step = v["step"].as_str().unwrap_or("waiting").to_string();
             if step != last {
-                crate::log(&format!("steamgriddb setup: {step}{}", v["status"].as_u64().map(|s| format!(" (HTTP {s})")).unwrap_or_default()));
+                crate::log(&format!("steamgriddb setup: {step}{}{}", v["status"].as_u64().map(|s| format!(" (HTTP {s})")).unwrap_or_default(), v["xsrf"].as_bool().map(|x| format!(" xsrf token: {x}")).unwrap_or_default()));
                 last = step.clone();
             }
             match step.as_str() {
@@ -100,6 +130,10 @@ pub fn fetch_own_key(state: &Arc<State>) -> Result<String, String> {
                 }
                 "steam-signed-out" => return Err("Steam's browser isn't signed in to Steam Community. Open the Community tab once, then try again.".into()),
                 "create-failed" => return Err("SteamGridDB didn't create an API key".into()),
+                "needs-username" => return Err(NEEDS_USERNAME.into()),
+                "name-rejected" => return Err(format!("SteamGridDB: {}", v["reason"].as_str().unwrap_or("that username can't be used"))),
+                // registered: the next round reads or creates the key
+                "registered" => {}
                 "sgdb-not-signed-in" if start.elapsed() > Duration::from_secs(20) => return Err("SteamGridDB didn't sign you in".into()),
                 // Landed on SteamGridDB's return page without a usable page script: go to the site.
                 "sgdb-not-signed-in" => {}

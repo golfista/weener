@@ -14,7 +14,7 @@
 import type { JsxPatch } from './jsxhook';
 import { call, on } from '../ipc';
 import { findSteamParts } from '../pages/Onboarding';
-import { epicGame, isEpicApp } from '../epic/state';
+import { allEpicGames, epicGame, isEpicApp } from '../epic/state';
 import { h, useEffect, useState } from '../h';
 import { steamModules } from './modules';
 
@@ -162,7 +162,15 @@ export async function loadPendingIds() {
   const accountId = steamAccountId();
   if (!accountId) return;
   try {
-    const r: any = await call('presetIds.pending', { accountId });
+    // Steam's shortcuts as Steam has them now (its file can lag behind on a first start)
+    const all: number[] = [];
+    const weener: Record<string, number> = {};
+    try {
+      const apps: any[] = (window as any).appStore && (window as any).appStore.allApps ? (window as any).appStore.allApps : [];
+      for (const o of apps) if (o && o.appid > 0x7fffffff) all.push(o.appid);
+      for (const g of allEpicGames()) if (g.appId && all.includes(g.appId)) weener[g.appName] = g.appId;
+    } catch {}
+    const r: any = await call('presetIds.pending', { accountId, shortcuts: { all, weener } });
     const next = new Set<number>((r && r.pending) || []);
     const changed = next.size !== pending.size || [...next].some((x) => !pending.has(x));
     pending = next;
@@ -250,6 +258,9 @@ function restartIcon(create: any, className: string) {
 
 /** Steam's orange, with the announcements button's filled look (white icon on solid colour). */
 const PENDING_STYLE = { background: 'rgb(232, 126, 28)', color: '#ffffff' };
+/** Red while a weener update waits for the restart; orange for games and everything else (user,
+ *  2026-12-12: "show this red when a weener update releases, orange for games and everything else"). */
+const UPDATE_STYLE = { background: '#d94126', color: '#ffffff' };
 
 /**
  * weener's button: grey like Steam's bell, orange while games wait for their shared id (user,
@@ -271,7 +282,7 @@ function RestartButton(p: { type: any; create: any; btnCls: string; iconCls: str
     __weenerRestart: true,
     toolTipContent: tip,
     direction: 'bottom',
-    children: p.create('div', { className: p.btnCls, style: orange ? PENDING_STYLE : undefined, onClick: () => void restartSteam(), children: restartIcon(p.create, p.iconCls) }),
+    children: p.create('div', { className: p.btnCls, style: weenerUpdate ? UPDATE_STYLE : orange ? PENDING_STYLE : undefined, onClick: () => void restartSteam(), children: restartIcon(p.create, p.iconCls) }),
   });
 }
 

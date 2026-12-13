@@ -13,6 +13,7 @@ import { applySearchAliases } from './searchAliases';
 import { onAppOverviewChanges, setPlaytimeProvider } from '../steam/clienthooks';
 import { loadAchievements } from '../epic/achievements';
 import { allEpicGames } from '../epic/state';
+import { loadPendingIds } from '../steam/restart';
 
 declare const SteamClient: any;
 declare const appStore: any;
@@ -550,6 +551,11 @@ export async function syncLibrary(): Promise<void> {
         status.errors.push(`${appName}: ${e && e.message ? e.message : e}`);
       }
     }
+
+    // New shortcuts wait for their shared id until Steam restarts: Restart Steam turns orange now,
+    // not at the next minute's check or the next Steam start (user, 2026-12-12: the first start's
+    // sync added every game and no restart was asked for until Steam was restarted again).
+    if (fresh.length) setTimeout(() => void loadPendingIds(), 2000);
 
     // Pass 2: artwork and icons, a few games at a time.
     await pool(ready, 4, async ({ g, appId }) => {

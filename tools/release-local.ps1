@@ -41,10 +41,15 @@ Set-Content -Encoding ascii "$pkg\version.txt" $Version
 Compress-Archive -Path "$pkg\*" -DestinationPath "$out\weener-$Version-windows.zip"
 
 $env:WEENER_BIN_DIR = "$target\release"
+# The full installer (weener's files inside): weener-<version>-setup.exe.
 cargo build --release -p weener-setup
 if ($LASTEXITCODE) { throw 'setup build' }
-Copy-Item "$target\release\weener-setup.exe" "$out\weener-setup.exe"
 Copy-Item "$target\release\weener-setup.exe" "$out\weener-$Version-setup.exe"
+# The light web installer (user, 2026-12-12: "the installer should be light"): weener-setup.exe
+# downloads the newest release's full installer, checks GitHub's SHA-256 and starts it.
+cargo build --release -p weener-setup --features web
+if ($LASTEXITCODE) { throw 'web setup build' }
+Copy-Item "$target\release\weener-setup.exe" "$out\weener-setup.exe"
 Get-ChildItem $out -File | Select-Object Name, Length
 
 

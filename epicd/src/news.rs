@@ -48,7 +48,12 @@ fn read_all(mut res: ureq::http::Response<ureq::Body>) -> Option<Vec<u8>> {
 /// or, when that doesn't answer (said once in epicd.log), from the site itself.
 fn fetch(agent: &ureq::Agent, rel: &str) -> Option<Vec<u8>> {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let quick = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).user_agent("weener/0.1").build().new_agent();
+    // One agent for every request to the cache, so its connection is reused: a new TLS connection
+    // per request cost several round trips each on a high-ping line (second PC, 2026-12-12: 121 s
+    // for Fortnite's news at +250 ms).
+    static QUICK: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    // 60 s: on a very slow line the cache still answers, just late, and the site itself is slower
+    let quick = QUICK.get_or_init(|| ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).user_agent("weener/0.1").build().new_agent());
     if let Some(b) = quick.get(&format!("{CACHE}{rel}")).call().ok().and_then(read_all).filter(|b| !b.is_empty()) {
         WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
         return Some(b);
@@ -292,17 +297,25 @@ fn merge_posts(posts: &mut Vec<Value>, threads: &[Value]) -> usize {
 
 /// Texts for posts that have none yet (newest first, at most `FETCH_BODIES` per call).
 fn fill_bodies(agent: &ureq::Agent, posts: &mut [Value]) {
-    let mut fetched = 0;
-    for p in posts.iter_mut() {
-        if p["body"].as_str().is_some_and(|b| !b.is_empty()) {
-            continue;
-        }
-        if fetched >= FETCH_BODIES {
-            break;
-        }
-        fetched += 1;
-        if let Some(b) = fetch_body(agent, p["slug"].as_str().unwrap_or(""), p["id"].as_str().unwrap_or("")) {
-            p["body"] = json!(b);
+    // the posts without a text yet (newest first), fetched 6 at a time (a slow line waits on round
+    // trips, not bandwidth)
+    let todo: Vec<usize> = posts.iter().enumerate().filter(|(_, p)| !p["body"].as_str().is_some_and(|b| !b.is_empty())).map(|(i, _)| i).take(FETCH_BODIES).collect();
+    for chunk in todo.chunks(6) {
+        let found: Vec<(usize, Option<String>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|&i| {
+                    let slug = posts[i]["slug"].as_str().unwrap_or("").to_string();
+                    let id = posts[i]["id"].as_str().unwrap_or("").to_string();
+                    s.spawn(move || (i, fetch_body(agent, &slug, &id)))
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for (i, b) in found {
+            if let Some(b) = b {
+                posts[i]["body"] = json!(b);
+            }
         }
     }
 }

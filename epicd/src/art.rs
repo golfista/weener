@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(90)))
         .user_agent("weener/0.1 (Steam client mod)")
         .build()
         .new_agent()
@@ -80,6 +80,8 @@ fn steam_appid(agent: &ureq::Agent, title: &str, developer: Option<&str>) -> Opt
 
 /// Re-check sources after this long even when nothing in the library changed.
 const MAX_AGE: u64 = 3 * 24 * 3600;
+/// A lookup that found no cover (offline, a store down) is tried again after this long.
+const RETRY_INCOMPLETE: u64 = 2 * 3600;
 
 /// FNV-1a 64: a stable fingerprint of image bytes.
 pub fn fingerprint(bytes: &[u8]) -> String {
@@ -98,7 +100,7 @@ fn inputs(game: &Value, sgdb: bool) -> String {
     // The server's revision of the game's links: new links on the server re-resolve the cache.
     let epic_first = if epic_key_art_first(game) {
         let rev = server_art(game).and_then(|a| a["rev"].as_str().map(str::to_string)).unwrap_or_default();
-        format!("|epic-key-art=2|srv={rev}")
+        format!("|epic-key-art=5|srv={rev}")
     } else {
         String::new()
     };
@@ -126,6 +128,14 @@ fn epic_key_art(agent: &ureq::Agent, game: &Value) -> serde_json::Map<String, Va
             assets.insert("capsule".into(), asset(b, ext_of(u), Some((600, 900))));
         }
     }
+    // The game's own app icon (Fortnite's "F"), for the list until the game's .exe gives one
+    // (user, 2026-12-12: "for my friend it did not setup the actual fortnite icon": not installed,
+    // the list showed a crop of the key art).
+    if let Some(u) = images["AndroidIcon"].as_str() {
+        if let Some(b) = get_bytes(agent, u).filter(|b| b.starts_with(b"\x89PNG")) {
+            assets.insert("icon".into(), asset(b, "png", Some((256, 256))));
+        }
+    }
     if let Some(u) = images["DieselGameBox"].as_str() {
         if let Some(b) = get_bytes(agent, u) {
             let mut a = asset(b, ext_of(u), Some((920, 430)));
@@ -151,6 +161,10 @@ fn server_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, Optio
     C.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// Whether the last ask reached the server (a failed one keeps the old list, which mustn't count as
+/// new links: "art: new links …" was logged during an outage, second PC 2026-12-12).
+static SERVER_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The server's art list, asked at most every `ART_SERVER_TTL` (or now with `force`).
 fn server_list(force: bool) -> Option<Value> {
     let mut c = server_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -160,11 +174,12 @@ fn server_list(force: bool) -> Option<Value> {
         }
     }
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(8)))
+        .timeout_global(Some(Duration::from_secs(20)))
         .user_agent("weener/0.1 (Steam client mod)")
         .build()
         .new_agent();
     let v = get_json(&agent, ART_SERVER).filter(|v| v["games"].is_object());
+    SERVER_OK.store(v.is_some(), std::sync::atomic::Ordering::Relaxed);
     // said in epicd.log (user, 2026-12-12: "if the server fails tell the weener stuff when fetching
     // and fallback to epic"); art then comes from the stores themselves
     if v.is_none() {
@@ -194,14 +209,15 @@ fn allowed_art_url(url: &str) -> bool {
 /// The server's links downloaded, in the cache's asset format. Kinds: capsule, header, hero, logo.
 fn server_assets(agent: &ureq::Agent, entry: &Value) -> serde_json::Map<String, Value> {
     let mut assets = serde_json::Map::new();
-    for kind in ["capsule", "header", "hero", "logo"] {
+    for kind in ["capsule", "header", "hero", "logo", "icon"] {
         let a = &entry["assets"][kind];
         let Some(url) = a["url"].as_str().filter(|u| allowed_art_url(u)) else { continue };
         let Some(b) = get_bytes(agent, url) else { continue };
-        if kind == "logo" && !b.starts_with(b"\x89PNG") {
+        let png = kind == "logo" || kind == "icon";
+        if png && !b.starts_with(b"\x89PNG") {
             continue;
         }
-        let mut v = asset(b, if kind == "logo" { "png" } else { ext_of(url) }, None);
+        let mut v = asset(b, if png { "png" } else { ext_of(url) }, None);
         // crop: [w, h] or [w, h, top]
         if let Some(c) = a["crop"].as_array() {
             let n: Vec<f64> = c.iter().filter_map(Value::as_f64).collect();
@@ -221,7 +237,7 @@ pub fn start_watch(state: std::sync::Arc<crate::state::State>) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(90));
         loop {
-            if let Some(list) = server_list(true) {
+            if let Some(list) = server_list(true).filter(|_| SERVER_OK.load(std::sync::atomic::Ordering::Relaxed)) {
                 let dir = state.data_dir.join("art");
                 let stale = list["games"].as_object().into_iter().flatten().any(|(app, e)| {
                     let Some(rev) = e["rev"].as_str() else { return false };
@@ -330,8 +346,14 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
     let app = game["appName"].as_str().ok_or("game has no appName")?;
     let cache = cache_dir.join(format!("{app}.json"));
     let now = crate::accounts::now();
-    if let Some(v) = std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-        let fresh = v["inputs"].as_str() == Some(inputs(game, sgdb_key.is_some()).as_str()) && now.saturating_sub(v["resolvedAt"].as_u64().unwrap_or(0)) < MAX_AGE;
+    let old = std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    if let Some(v) = old.clone() {
+        // A record kept after a lookup that came back without the main picture (no connection, a
+        // store down) is tried again at `retryAt`, whatever its inputs say.
+        let fresh = match v["retryAt"].as_u64() {
+            Some(r) => now < r,
+            None => v["inputs"].as_str() == Some(inputs(game, sgdb_key.is_some()).as_str()) && now.saturating_sub(v["resolvedAt"].as_u64().unwrap_or(0)) < MAX_AGE,
+        };
         if fresh {
             // Installed since: the game's own icon replaces the cached one (no other art changes).
             let mut v = v;
@@ -350,7 +372,30 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
     let title = game["title"].as_str().unwrap_or(app);
     let mut out = json!({ "source": "epic", "assets": {} });
 
-    if let Some(id) = steam_appid(&agent, title, game["developer"].as_str()) {
+    // Fortnite: straight from weener's art server, even with a SteamGridDB key (user, 2026-12-12:
+    // "even if it has it, it has to fetch from our servers directly for fortnite"); Epic's catalog
+    // and the PlayStation Store themselves for whatever it can't give (server unreachable). The
+    // Steam and SteamGridDB lookups are skipped; they're used only if all of that failed.
+    if epic_key_art_first(game) {
+        let mut got = server_art(game).map(|e| server_assets(&agent, &e)).unwrap_or_default();
+        if !got.contains_key("capsule") || !got.contains_key("header") || !got.contains_key("icon") {
+            for (k, v) in epic_key_art(&agent, game) {
+                got.entry(k).or_insert(v);
+            }
+        }
+        if !got.contains_key("hero") || !got.contains_key("logo") {
+            for (k, v) in ps_hero_logo(&agent) {
+                got.entry(k).or_insert(v);
+            }
+        }
+        if got.contains_key("capsule") {
+            out = json!({ "source": "weener", "assets": got });
+        }
+    }
+
+    if out["source"] != "epic" {
+        // already found (Fortnite, above)
+    } else if let Some(id) = steam_appid(&agent, title, game["developer"].as_str()) {
         // Steam's own list of the app's art (newer apps keep it under hashed paths), plus the
         // community icon used in the library list.
         let q = format!(r#"{{"ids":[{{"appid":{id}}}],"context":{{"language":"english","country_code":"US"}},"data_request":{{"include_assets":true}}}}"#);
@@ -426,24 +471,6 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
         out["assets"] = Value::Object(assets);
     }
 
-    // Fortnite: Epic's current-season cover and header over whatever was found above.
-    if epic_key_art_first(game) && out["source"] != "epic" {
-        // weener's art server first; the stores themselves for whatever it didn't give
-        let mut got = server_art(game).map(|e| server_assets(&agent, &e)).unwrap_or_default();
-        if !got.contains_key("capsule") || !got.contains_key("header") {
-            for (k, v) in epic_key_art(&agent, game) {
-                got.entry(k).or_insert(v);
-            }
-        }
-        if !got.contains_key("hero") || !got.contains_key("logo") {
-            for (k, v) in ps_hero_logo(&agent) {
-                got.entry(k).or_insert(v);
-            }
-        }
-        if let Some(assets) = out["assets"].as_object_mut() {
-            assets.extend(got);
-        }
-    }
 
     // The game's own icon (its .exe's, what Windows and the Epic launcher show) wins for the
     // library list once the game is installed; kept after an uninstall.
@@ -456,6 +483,26 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
     out["inputs"] = json!(inputs(game, sgdb_key.is_some()));
     out["resolvedAt"] = json!(now);
     let _ = std::fs::create_dir_all(cache_dir);
+    // Without a cover the lookup didn't really work (second PC, 2026-12-12: during an outage
+    // Fortnite's record was saved with only its icon and counted as fresh for 3 days, so Steam kept
+    // the old art): the last good record stays, and it's tried again in 2 hours.
+    if !out["assets"].as_object().is_some_and(|a| a.contains_key("capsule")) {
+        // read again now: a good record can have been written while this lookup ran (second PC)
+        let now_saved = std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let good = |v: &Option<Value>| v.as_ref().is_some_and(|o| o["assets"].as_object().is_some_and(|a| a.contains_key("capsule")));
+        let mut keep = if good(&now_saved) {
+            now_saved.unwrap()
+        } else if good(&old) {
+            old.unwrap()
+        } else {
+            out
+        };
+        keep["retryAt"] = json!(now + RETRY_INCOMPLETE);
+        if keep["assets"].as_object().is_some_and(|a| !a.is_empty()) {
+            let _ = std::fs::write(&cache, keep.to_string());
+        }
+        return Ok(keep);
+    }
     if out["assets"].as_object().is_some_and(|a| !a.is_empty()) {
         let _ = std::fs::write(&cache, out.to_string());
     }

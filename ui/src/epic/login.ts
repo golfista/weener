@@ -8,7 +8,7 @@
 //   browser (it shows the code) and the user is taken back to WEENER.
 
 import { call, on } from '../ipc';
-import { navigate, openInSteamBrowser } from '../steam/router';
+import { mainHistory, navigate, openInSteamBrowser } from '../steam/router';
 
 export interface LoginStatus {
   state: 'waiting' | 'signing-in' | 'done' | 'error' | 'left';
@@ -65,20 +65,72 @@ function focusedPopup(): any {
   return null;
 }
 
+/** While a sign-in waits, Steam's browser address goes to epicd twice a second: Steam can stop
+ *  listing its browser pages as debug targets, and then the address is how epicd knows the person is
+ *  still signing in and when Epic's code page is showing (login.rs; 2026-12-12). */
+let reportUrl: ReturnType<typeof setInterval> | null = null;
+function reportBrowserUrl() {
+  if (reportUrl) clearInterval(reportUrl);
+  reportUrl = setInterval(() => {
+    if (!status || (status.state !== 'waiting' && status.state !== 'signing-in')) {
+      if (reportUrl) clearInterval(reportUrl);
+      reportUrl = null;
+      return;
+    }
+    const url = String((window as any).MainWindowBrowserManager?.m_URL || '');
+    if (url) void call('accounts.browserUrl', { url }).catch(() => {});
+  }, 500);
+}
+
 export function startEpicSignIn(add: boolean, open: (url: string) => void = openInSteamBrowser) {
   status = { state: 'waiting' };
+  reportBrowserUrl();
   openedInBigPicture = open !== openInSteamBrowser;
   // Epic's page opens in Steam's main window: it comes to the front, and the window the person
   // clicked in comes back when the sign-in ends (user, 2026-12-09).
   returnTo = openedInBigPicture ? null : focusedPopup();
   notify();
   call('accounts.login', { browserUrl: (window as any).MainWindowBrowserManager?.m_URL || '', fresh: add })
-    .then((r: any) => (open(r.loginUrl), openedInBigPicture || windowToFront(mainWindow())))
+    .then((r: any) => (open(r.loginUrl), openedInBigPicture || (windowToFront(mainWindow()), setTimeout(watchLeaving, 1000))))
     .catch((e: any) => ((status = { state: 'error', message: String(e && e.message ? e.message : e) }), notify()));
+}
+
+/**
+ * Leaving Steam's browser (Library, Store, …) while Epic's sign-in waits cancels the add, and the
+ * account in use comes back (user, 2026-12-12: "when the user switches to library or exits out of the
+ * epic games sign in page, it goes back to the last account it was signed in of, automatically").
+ */
+let stopWatching: (() => void) | null = null;
+function watchLeaving() {
+  if (stopWatching) stopWatching();
+  const hist = mainHistory(true);
+  if (!hist || typeof hist.listen !== 'function') return;
+  const un = hist.listen((loc: any) => {
+    const l = loc && loc.location ? loc.location : loc;
+    const path = String((l && l.pathname) || '');
+    if (status && status.state === 'waiting' && !path.startsWith('/browser')) {
+      void call('accounts.loginCancel').catch(() => {});
+      if (stopWatching) stopWatching();
+    }
+  });
+  stopWatching = () => {
+    try {
+      un();
+    } catch {}
+    stopWatching = null;
+  };
 }
 
 on('accounts.login', (s: LoginStatus) => {
   if (s.state === 'waiting' && status && status.state === 'waiting') return;
+  if (s.state !== 'waiting' && stopWatching) stopWatching();
+  // The code arrived (Epic's code page): the window the sign-in started from comes back at once,
+  // not when the whole sign-in has finished (user, 2026-12-12: "it has to do it instantly after
+  // 'showing' the auth token").
+  if (returnTo && s.state === 'signing-in') {
+    const w = returnTo;
+    if (!w.closed) windowToFront(w);
+  }
   if (returnTo && ['done', 'error', 'left'].includes(s.state)) {
     const w = returnTo;
     returnTo = null;

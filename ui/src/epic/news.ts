@@ -173,7 +173,8 @@ export function loadEpicNews(appId: number, force = false): Promise<NewsItem[]> 
   const g = epicGame(appId);
   if (!g) return Promise.resolve([]);
   if (!force && requested.has(appId)) return requested.get(appId)!;
-  const p = call('games.news', { appName: g.appName }, 90000)
+  // a first load on a slow, high-ping line can take minutes (second PC, 2026-12-12)
+  const p = call('games.news', { appName: g.appName }, 240000)
     .then((r: any) => take(appId, r))
     .catch(() => news.get(appId) || []);
   requested.set(appId, p);
@@ -187,7 +188,7 @@ function loadOlderEpicNews(appId: number): Promise<NewsItem[]> {
   if (!g || moreHistory.get(appId) === false) return Promise.resolve(news.get(appId) || []);
   let p = olderLoads.get(appId);
   if (!p) {
-    p = call('games.news', { appName: g.appName, older: true }, 120000)
+    p = call('games.news', { appName: g.appName, older: true }, 240000)
       .then((r: any) => take(appId, r))
       .catch(() => news.get(appId) || [])
       .finally(() => olderLoads.delete(appId));

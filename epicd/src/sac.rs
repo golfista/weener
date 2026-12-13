@@ -180,6 +180,32 @@ mod tests {
     }
 }
 
+/// Right after an Epic sign-in: the saved code goes on at once when automatic entry is on and it
+/// hasn't been applied today (a code saved before any account was signed in: the guide's Apply, user
+/// 2026-12-12). Waits a little for the website session to settle.
+pub fn apply_after_sign_in(state: Arc<State>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(15));
+        let settings: Value = std::fs::read_to_string(state.data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+        let code = settings["creatorCode"].as_str().unwrap_or("").trim().to_string();
+        if settings["creatorCodeAuto"].as_bool() != Some(true) || code.is_empty() {
+            return;
+        }
+        let file = state.data_dir.join("sac.json");
+        let last = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["at"].as_u64()).unwrap_or(0);
+        let now = crate::accounts::now();
+        if now.saturating_sub(last) < 24 * 3600 {
+            return;
+        }
+        match apply(&state, &code) {
+            Ok(_) => {
+                let _ = std::fs::write(&file, json!({ "at": now }).to_string());
+            }
+            Err(e) => crate::log(&format!("support-a-creator after sign-in: {e}")),
+        }
+    });
+}
+
 /// When the person turned it on (WEENER → Settings or the guide): the saved code is applied once a
 /// day (Epic ends a code 14 days after it was entered), checked hourly. Last run in
 /// `data\sac.json` (time only).

@@ -5,6 +5,55 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## alpha0.10.05 (0.10.5-alpha), 13 december 2026
+
+### steam friends see you in game
+- **while an epic game runs, steam shows you playing spacewar** (valve's test app, the way plutonium does it), so
+  steam friends see you're in game. a switch in steam settings → weener → friends & status turns it off.
+
+### launching
+- **desktop shortcuts and steam://rungameid links ask which epic account to use too**, now on by default, in their
+  own window that looks like steam's change account window (in big picture, steam's own pop-up). closing it cancels
+  the launch.
+- **launches are faster**: when weener already knows the game is up to date, legendary's own update check is
+  skipped. if epic's one-time sign-in code doesn't come through, weener asks once more instead of starting the game
+  without it.
+
+### slow and unstable connections
+- legendary tries again (up to 3 times) when a request to epic fails, and waits up to 60 s for epic instead of 10 s.
+  the log names the real error, and a launch that fails because epic can't be reached says to check the connection.
+- epic friends reconnect within a minute after the connection drops (it could take 5 minutes).
+- fortnite's news loads much faster on high ping: one connection to weener's server, posts fetched several at a time.
+- art and news come through weener's server (stats.cantv.us) and wait longer for it; if it can't be reached weener
+  says so in its log and goes to epic and the playstation store directly.
+
+### fortnite's art
+- **cover, banner, logo and the "F" icon always come from weener's server**, for the current season, even with a
+  steamgriddb key. a lookup that fails (no connection) no longer replaces good art with nothing.
+
+### setup and sign-in
+- **weener-setup.exe is now a small download (3.8 mb)** that fetches the newest full installer, checks it and starts
+  it; it shows download speed and time left. the installer is now black with steam's colours.
+- **steamgriddb works with a brand-new account**: weener asks for a username, creates the account and its key.
+- **signing in no longer gets stuck when steam hides its browser pages from weener**: weener reads epic's code page
+  with steam's browser session instead.
+- adding an account shows a loading circle, the setup window comes back as soon as epic hands over the code, and
+  leaving the sign-in (going to your library) cancels it and puts your account back.
+- the creator code is saved and entered by itself after you sign in, instead of asking you to sign in first.
+- the launcher import shows its progress and opens steam's move window once the games are in your library.
+- the installer starts steam with your normal rights (not as administrator) and makes weener's folder writable for
+  steam's user, which fixes "disk write error" and launches stuck on pcs where the steam folder needs admin.
+
+### fixes
+- the restart steam button turns orange right after the first library sync (it waited for another restart), and red
+  while a weener update waits.
+- friends who play: no rows with a "?" after switching accounts; your account no longer shows signed out of the epic
+  store after leaving an unfinished add.
+- add epic account works again after steam rebuilds its window; weener's settings buttons keep steam's look.
+- desktop shortcuts show the game's icon; restart steam starts steam again when windows refused the first way.
+
+---
+
 ## alpha0.10.04 (0.10.4-alpha), 12 december 2026
 
 ### fortnite's library art, this season's

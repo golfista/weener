@@ -973,7 +973,11 @@ pub fn start(state: Arc<State>) {
                 Err(e) => {
                     log(&format!("eos: {e}"));
                     forget_token_if_rejected(&e);
-                    wait = (wait * 2).min(600);
+                    // A network failure (no connection, a timeout) is tried again within a minute:
+                    // after an outage chat stayed down 4.5 minutes (second PC, 2026-12-12). Epic
+                    // refusing the sign-in keeps the long backoff (no hammering Epic's logins).
+                    let network = ["URL error", "IO error", "Unable to connect", "timed out", "os error", "Connection"].iter().any(|w| e.contains(w));
+                    wait = (wait * 2).min(if network { 60 } else { 600 });
                 }
             }
             // Waiting for an Epic game to close: reconnect as soon as it does, not after the

@@ -11,7 +11,9 @@
 import { h, useEffect, useState } from '../h';
 import { VERSION_LABEL } from '../version';
 import { call, on } from '../ipc';
-import { startEpicSignIn, windowToFront } from '../epic/login';
+import { loginStatus, onLoginStatus, startEpicSignIn, windowToFront } from '../epic/login';
+import { suggestedSgdbUsername } from '../epic/state';
+import { Spinner } from '../epic/spinner';
 import { EpicAvatar } from '../epic/avatars';
 import { allEpicGames } from '../epic/state';
 import { mainWindow, openInSteamBrowser } from '../steam/router';
@@ -315,12 +317,17 @@ function Accounts() {
   useEffect(
     () =>
       on('accounts.login', (st: any) => {
-        if (!signInFromGuide || !st || !['done', 'error', 'left'].includes(st.state)) return;
-        signInFromGuide = false;
+        if (!signInFromGuide || !st || !['signing-in', 'done', 'error', 'left'].includes(st.state)) return;
+        // back as soon as Epic's code is in (signing-in), not when the whole sign-in ends
+        if (st.state !== 'signing-in') signInFromGuide = false;
         windowToFront(guideWindow);
       }),
     [],
   );
+  const [, redraw] = useState(0);
+  useEffect(() => onLoginStatus(() => redraw((n: number) => n + 1)), []);
+  const ls = loginStatus();
+  const pending = !!ls && (ls.state === 'waiting' || ls.state === 'signing-in');
   const signIn = (add: boolean) => {
     signInFromGuide = true;
     startEpicSignIn(add);
@@ -343,11 +350,23 @@ function Accounts() {
           ) : null}
         </div>
       ))}
-      <div style={{ ...row, marginTop: 8 }}>
-        <button type="button" className={btnPrimary} style={{ width: 'auto', padding: '0 18px' }} onClick={() => signIn(accounts.length > 0)}>
-          + {accounts.length ? 'Add another Epic account' : 'Sign in to Epic Games'}
-        </button>
-      </div>
+      {pending ? (
+        <div style={{ ...row, marginTop: 8, gap: 10 }}>
+          <Spinner size={18} />
+          <span style={{ flex: 1, color: '#dcdedf' }}>{ls!.state === 'signing-in' ? 'Signing in…' : "Waiting for Epic's sign-in in Steam's window…"}</span>
+          {ls!.state === 'waiting' ? (
+            <button type="button" className={btn} style={{ width: 'auto', padding: '0 14px' }} onClick={() => void call('accounts.loginCancel')}>
+              Cancel
+            </button>
+          ) : null}
+        </div>
+      ) : (
+        <div style={{ ...row, marginTop: 8 }}>
+          <button type="button" className={btnPrimary} style={{ width: 'auto', padding: '0 18px' }} onClick={() => signIn(accounts.length > 0)}>
+            + {accounts.length ? 'Add another Epic account' : 'Sign in to Epic Games'}
+          </button>
+        </div>
+      )}
       <div style={{ fontSize: 12, color: '#8b929a' }}>Sign-in happens in Steam's browser; your password never passes through weener.</div>
     </div>
   );
@@ -416,16 +435,30 @@ function SteamStatus() {
 }
 
 function SteamGridDb() {
-  const [state, setState] = useState<'idle' | 'working' | 'done' | 'error'>('idle');
+  const [state, setState] = useState<'idle' | 'working' | 'username' | 'done' | 'error'>('idle');
   const [msg, setMsg] = useState('');
+  // No SteamGridDB account yet: a username box (user, 2026-12-12), offered with the Steam name.
+  const [username, setUsername] = useState('');
   useEffect(() => {
     call('settings.get').then((s: any) => s && s.steamGridDbKey && setState('done'));
   }, []);
-  const go = () => {
+  const go = (name?: string) => {
     setState('working');
-    call('sgdb.setup')
-      .then(() => setState('done'))
-      .catch((e: any) => (setState('error'), setMsg(String((e && e.message) || e))));
+    setMsg('');
+    call('sgdb.setup', name ? { username: name } : {}, 150000)
+      .then((r: any) => {
+        if (r && r.needsUsername) {
+          setUsername((u) => u || suggestedSgdbUsername() || String(r.suggested || ''));
+          setState('username');
+        } else setState('done');
+      })
+      .catch((e: any) => {
+        const m = String((e && e.message) || e);
+        // a name SteamGridDB didn't take: back to the box with its reason
+        if (name && m.startsWith('SteamGridDB:')) return setState('username'), setMsg(m);
+        setState('error');
+        setMsg(m);
+      });
   };
   return (
     <div style={txt}>
@@ -433,12 +466,22 @@ function SteamGridDb() {
       <div style={row}>
         {state === 'done' ? (
           <div style={{ color: '#a1cd44', fontSize: 15 }}>✓ SteamGridDB is set up</div>
+        ) : state === 'username' ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <input className="DialogInput DialogInputPlaceholder DialogTextInputBase" style={{ width: 240 }} value={username} maxLength={25} placeholder="Username" onChange={(e: any) => (setUsername(e.target.value), setMsg(''))} />
+            <button type="button" className={btnPrimary} style={{ width: 'auto', padding: '0 18px' }} disabled={!username.trim()} onClick={() => go(username.trim())}>
+              Create account
+            </button>
+          </div>
         ) : (
-          <button type="button" className={btnPrimary} style={{ width: 'auto', padding: '0 18px' }} disabled={state === 'working'} onClick={go}>
+          <button type="button" className={btnPrimary} style={{ width: 'auto', padding: '0 18px' }} disabled={state === 'working'} onClick={() => go()}>
             {state === 'working' ? 'Setting up…' : 'Set up SteamGridDB'}
           </button>
         )}
       </div>
+      {state === 'username' ? (
+        <div style={{ fontSize: 12, color: msg ? '#d94126' : '#8b929a' }}>{msg || "You don't have a SteamGridDB account yet. Pick a username and weener creates it with your Steam sign-in, then sets up your key."}</div>
+      ) : null}
       {state === 'error' ? <div style={{ fontSize: 12, color: '#8b929a' }}>{msg} You can skip this; Epic's own art is used meanwhile.</div> : null}
     </div>
   );
@@ -479,7 +522,15 @@ function Creator() {
     } catch (e: any) {
       const msg = String((e && e.message) || e);
       if (/isn't a creator code/.test(msg)) setApplied({ state: 'bad', text: `"${code}" isn't a creator code.` });
-      else setApplied({ state: 'error', text: /signed out|no token|isn't signed in/.test(msg) ? 'Sign in to Epic first (previous page), then try again.' : `Couldn't check it right now (${msg}).` });
+      else if (/signed out|no token|isn't signed in|no login|not signed in/i.test(msg)) {
+        // Not signed in to Epic yet: weener does it in the background (user, 2026-12-12: "weener has to
+        // do it on the background for the best experience"): the code is saved with automatic entry
+        // on, and epicd enters it as soon as an Epic account signs in.
+        choices.creatorCode = code;
+        void call('settings.set', { key: 'creatorCode', value: code }).catch(() => {});
+        void call('settings.set', { key: 'creatorCodeAuto', value: true }).catch(() => {});
+        setApplied({ state: 'busy', text: `Saved. weener enters "${code}" by itself as soon as your Epic account is signed in.` });
+      } else setApplied({ state: 'error', text: `Couldn't check it right now (${msg}).` });
     }
   };
   return (
@@ -533,25 +584,49 @@ function Creator() {
   );
 }
 
+/** Steam app ids for these Epic games once the library has them (a first start syncs the library
+ *  while the import runs: ids looked up at once were 0 and no progress showed; user, 2026-12-12). */
+function appIdsWhenReady(names: string[], known: number[], timeoutMs = 120000): Promise<number[]> {
+  const start = Date.now();
+  return new Promise((resolve) => {
+    const tick = () => {
+      const byName = new Map(allEpicGames().map((g) => [g.appName, g.appId]));
+      const ids = names.map((n) => byName.get(n) || 0);
+      if (ids.every(Boolean) || Date.now() - start > timeoutMs) return resolve([...new Set([...known, ...ids].filter(Boolean))]);
+      setTimeout(tick, 1500);
+    };
+    tick();
+  });
+}
+
 function Finished() {
   const [lines, setLines] = useState<string[]>([]);
+  // import progress (user, 2026-12-12: "it did not show any progress bar when importing games")
+  const [prog, setProg] = useState<{ done: number; total: number; phase: 'import' | 'move' | 'done' } | null>(null);
   useEffect(() => {
     const add = (l: string) => setLines((x) => [...x, l]);
     const offs = [
-      on('launcher.import', (e: any) => e && e.state === 'error' && add(`${e.appName}: ${e.message}`)),
+      on('launcher.import', (e: any) => {
+        if (e && e.state === 'error') add(`${e.appName}: ${e.message}`);
+        if (e && (e.state === 'done' || e.state === 'error')) setProg((p) => (p ? { ...p, done: Math.min(p.total, p.done + 1) } : p));
+      }),
       on('launcher.migrateFailed', (e: any) => add(`Import stopped: ${(e && e.message) || 'unknown problem'}`)),
       on('launcher.migrated', (e: any) => {
         add(e.moves ? `${e.moves} game(s) moving to Steam's folders.` : 'Your Epic Games Launcher games are in Steam.');
+        setProg((p) => (p ? { ...p, done: p.total, phase: e.moves ? 'move' : 'done' } : p));
         // Steam's own Move Content dialog with its progress bar (user, 2026-12-10)
-        const ids: number[] = (e && Array.isArray(e.movedAppIds) ? e.movedAppIds : []).map(Number).filter(Boolean);
-        if (ids.length) {
+        const known: number[] = (e && Array.isArray(e.movedAppIds) ? e.movedAppIds : []).map(Number).filter(Boolean);
+        const names: string[] = e && Array.isArray(e.movedAppNames) ? e.movedAppNames : [];
+        if (!e.moves) return;
+        void appIdsWhenReady(names, known).then((ids) => {
+          if (!ids.length) return;
           showMoveContent(ids);
           // the guide has nothing left to do: out of the way of Settings → Storage
           setTimeout(() => closeGuide(true), 600);
-        }
+        });
       }),
     ];
-    void finishUp(add);
+    void finishUp(add, (total) => setProg({ done: 0, total, phase: 'import' }));
     return () => offs.forEach((o) => o && o());
   }, []);
   return (
@@ -562,11 +637,23 @@ function Finished() {
           {l}
         </div>
       ))}
+      {prog && prog.phase !== 'done' ? (
+        <div style={{ marginTop: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#dcdedf' }}>
+            <Spinner size={16} />
+            {prog.phase === 'import' ? `Importing ${prog.done} of ${prog.total}…` : "Moving games: Steam's Move Content window shows the progress."}
+          </div>
+          {/* Steam's progress bar look (Downloads' blue on dark) */}
+          <div style={{ height: 6, background: '#3d4450', borderRadius: 3, marginTop: 6, overflow: 'hidden' }}>
+            <div style={{ height: '100%', width: `${prog.total ? Math.round((prog.done / prog.total) * 100) : 0}%`, background: '#1a9fff', transition: 'width 0.3s' }} />
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
 
-async function finishUp(add: (l: string) => void) {
+async function finishUp(add: (l: string) => void, started: (total: number) => void = () => {}) {
   // a skipped creator page saves nothing (no code, nothing entered automatically)
   if (!skipped.has(CREATOR_PAGE)) {
     const code = choices.creatorCode.trim();
@@ -582,6 +669,7 @@ async function finishUp(add: (l: string) => void) {
   }
   const byName = new Map(allEpicGames().map((g) => [g.appName, g.appId]));
   add(`Importing ${games.length} game(s) from the Epic Games Launcher…`);
+  started(games.length);
   await call('launcher.migrate', {
     games: games.map(([appName, lib]) => ({ appName, appId: byName.get(appName) || 0, base: lib.replace(/\\+$/, '') + '\\steamapps\\epic' })),
     closeLauncher: choices.closeLauncher,

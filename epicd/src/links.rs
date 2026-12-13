@@ -149,7 +149,7 @@ pub fn catalog_item(namespace: &str, item_id: &str) -> Value {
     if let Some(v) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
         return v.clone();
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).http_status_as_error(false).build().into();
     let query = "query($ns:String!,$id:String!){Catalog{catalogItem(namespace:$ns,id:$id){title keyImages{type url}}}}";
     let item = agent
         .post(CATALOG)

@@ -120,3 +120,17 @@ export function showsAsInstalled(appId: number): boolean {
   const g = games.get(appId);
   return !g || g.installed;
 }
+
+/** The signed-in Steam account's name (Steam's friends store), '' if not known yet. */
+export function steamPersonaName(): string {
+  try {
+    return String((window as any).g_FriendsUIApp.FriendStore.m_self.m_persona.m_strPlayerName || '');
+  } catch {
+    return '';
+  }
+}
+
+/** A username to offer for a new SteamGridDB account: the Steam name with letters, digits and _ only. */
+export function suggestedSgdbUsername(): string {
+  return steamPersonaName().normalize('NFKD').replace(/[^A-Za-z0-9_]/g, '').slice(0, 25);
+}
