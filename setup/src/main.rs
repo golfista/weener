@@ -72,6 +72,18 @@ fn mode() -> Mode {
 }
 
 fn main() {
+    // Testing the light installer's download without installing: `--check-download <file>` writes
+    // the newest release's version and file sizes (or the error) to that file.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--check-download") {
+        let out = args.get(i + 1).cloned().unwrap_or_else(|| std::env::temp_dir().join("weener-setup-check.txt").to_string_lossy().into_owned());
+        let text = match web_files(&|_| {}) {
+            Ok((e, l, v)) => format!("ok version={v} epicd={} bytes sha256={} secur32={} bytes", e.len(), sha256_hex(&e), l.len()),
+            Err(e) => format!("error: {e}"),
+        };
+        let _ = std::fs::write(out, text);
+        return;
+    }
     let mode = mode();
     // The uninstaller lives in the folder it deletes: it runs from a copy in %TEMP%.
     if mode == Mode::Uninstall && relaunch_from_temp() {
@@ -79,8 +91,7 @@ fn main() {
     }
     let steam = sys::steam_dir();
     // Steam's folder is normally writable by its user; when it isn't, ask Windows for admin once.
-    // (the web installer writes nothing there: the full installer it starts asks for itself)
-    if let Some(dir) = steam.as_ref().filter(|_| !WEB) {
+    if let Some(dir) = steam.as_ref() {
         if !writable(dir) && !std::env::args().any(|a| a == "--elevated") {
             let mut args: Vec<String> = std::env::args().skip(1).collect();
             args.push("--elevated".into());
@@ -154,17 +165,15 @@ fn main() {
                             if demo() {
                                 return demo_run(&js, &[("downloading legendary", 18.0), ("checking legendary", 29.0), ("closing steam", 33.0), ("installing weener", 55.0), ("getting the newest weener", 66.0), ("adding your games", 80.0), ("finishing up", 90.0), ("starting steam", 100.0)], "weener is installed", "steam is starting. a short guide opens to sign in to epic.");
                             }
-                            if WEB {
-                                match web_install(&js) {
-                                    Ok(()) => {
-                                        let _ = p.send_event(Ui::Close);
-                                    }
-                                    Err(e) => js(format!("weener.fail({})", serde_json::json!(e))),
-                                }
-                                return;
-                            }
-                            let _ = &dir;
-                            match install(&dir, mode, &js) {
+                            // the light installer: the newest release's files, installed right here
+                            // (it started a second installer before: two windows, and a pattern
+                            // antivirus software dislikes; user, 2026-12-12)
+                            let result = if WEB {
+                                web_files(&js).and_then(|(epicd, loader, version)| install_with(&dir, Mode::Pinned, &js, &epicd, &loader, &version))
+                            } else {
+                                install(&dir, mode, &js)
+                            };
+                            match result {
                                 Ok(note) => js(format!("weener.done('weener is installed', {})", serde_json::json!(note))),
                                 Err(e) => js(format!("weener.fail({})", serde_json::json!(e))),
                             }
@@ -289,7 +298,12 @@ fn report(event: serde_json::Value) {
 }
 
 fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, String> {
-    if EPICD.is_empty() || LOADER.is_empty() {
+    install_with(steam, mode, js, EPICD, LOADER, VERSION)
+}
+
+/// The install itself, with weener's two program files (`epicd`, `loader`) and their version.
+fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loader: &[u8], this_version: &str) -> Result<String, String> {
+    if epicd.is_empty() || loader.is_empty() {
         return Err("this setup was built without weener's files. download it again from github.".into());
     }
     let weener = steam.join("weener");
@@ -332,8 +346,8 @@ fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, Stri
     if staged_legendary.exists() {
         std::fs::rename(&staged_legendary, &legendary).or_else(|_| std::fs::copy(&staged_legendary, &legendary).map(|_| ())).map_err(|e| format!("couldn't install legendary: {e}"))?;
     }
-    write(&dll, LOADER)?;
-    write(&weener.join("epicd.exe"), EPICD)?;
+    write(&dll, loader)?;
+    write(&weener.join("epicd.exe"), epicd)?;
     write(&weener.join("LICENSE"), LICENSE)?;
     write(&weener.join("NOTICE"), NOTICE)?;
     write(&weener.join("weener.ico"), ICON)?;
@@ -348,7 +362,7 @@ fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, Stri
     step(js, "installing weener", 60.0, "");
 
     // 4. A newer signed release, for weener-setup.exe (epicd checks the signature and every file).
-    let mut version = VERSION.to_string();
+    let mut version = this_version.to_string();
     if mode == Mode::Latest {
         step(js, "getting the newest weener", 66.0, "signed release, sha-256 checked");
         let out = run_hidden(&weener.join("epicd.exe"), &["install-latest", &steam.to_string_lossy()]);
@@ -367,7 +381,7 @@ fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, Stri
     if let Ok(me) = std::env::current_exe() {
         let _ = std::fs::copy(me, &uninstaller);
     }
-    let dll_hash = sha256_hex(LOADER);
+    let dll_hash = sha256_hex(loader);
     let record = serde_json::json!({ "version": version, "installedAt": iso_now(), "installer": "weener-setup", "dllSha256": dll_hash });
     let _ = std::fs::write(weener.join("install.json"), serde_json::to_vec_pretty(&record).unwrap());
     // weener's folder is written by Steam's own user (epicd, the game launcher, its logs), also when
@@ -379,7 +393,7 @@ fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, Stri
     {
         let _ = run_hidden(Path::new("icacls"), &[&weener.to_string_lossy(), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q"]);
     }
-    let size_kb = (EPICD.len() + LOADER.len() + std::fs::metadata(&legendary).map(|m| m.len() as usize).unwrap_or(0)) / 1024;
+    let size_kb = (epicd.len() + loader.len() + std::fs::metadata(&legendary).map(|m| m.len() as usize).unwrap_or(0)) / 1024;
     sys::write_uninstall_entry(UNINSTALL_KEY, &version, &weener, &uninstaller, size_kb as u32);
 
     // 7. Steam again.
@@ -388,7 +402,7 @@ fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, Stri
     if !stats_off(&weener) {
         report(serde_json::json!({ "type": "install", "kind": kind, "v": version }));
     }
-    Ok(if version != VERSION { format!("weener {version} (the newest). steam is starting: a short guide opens to sign in to epic.") } else { "steam is starting. a short guide opens to sign in to epic.".into() })
+    Ok(if version != this_version { format!("weener {version} (the newest). steam is starting: a short guide opens to sign in to epic.") } else { "steam is starting. a short guide opens to sign in to epic.".into() })
 }
 
 fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Result<(), String> {
@@ -475,41 +489,43 @@ fn is_weeners_loader(dll: &Path) -> bool {
     std::fs::read(dll).map(|b| b.windows(21).any(|w| w == b"weener_loader_version")).unwrap_or(false)
 }
 
-/// The web installer's whole job: the newest release's full installer (weener-<version>-setup.exe)
-/// from GitHub, checked against the SHA-256 GitHub publishes for it, saved to %TEMP% and started
-/// with --auto (it then installs on its own, asking for admin itself when Steam's folder needs it).
-fn web_install(js: &dyn Fn(String)) -> Result<(), String> {
+/// The light installer's files: the newest release's zip (weener-<version>-windows.zip) from GitHub,
+/// checked against the SHA-256 GitHub publishes for it, and the epicd.exe and secur32.dll inside it,
+/// with their version.
+fn web_files(js: &dyn Fn(String)) -> Result<(Vec<u8>, Vec<u8>, String), String> {
     step(js, "finding the newest weener", 1.0, "github.com/golfista/weener");
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).user_agent(format!("weener-setup/{VERSION}")).build().new_agent();
     let mut res = agent.get(LATEST_RELEASE).header("Accept", "application/vnd.github+json").call().map_err(|e| format!("couldn't reach github: {e}"))?;
     let rel: serde_json::Value = serde_json::from_reader(res.body_mut().as_reader()).map_err(|e| format!("github's answer: {e}"))?;
-    let tag = rel["tag_name"].as_str().unwrap_or("");
+    let version = rel["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
     let asset = rel["assets"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("weener-") && n.ends_with("-setup.exe") && n["weener-".len()..].starts_with(|c: char| c.is_ascii_digit())))
-        .ok_or("the newest release has no installer")?;
-    let name = asset["name"].as_str().unwrap_or("weener-setup-full.exe").to_string();
-    let url = asset["browser_download_url"].as_str().filter(|u| u.starts_with("https://github.com/golfista/weener/releases/download/")).ok_or("the installer's address isn't github's")?;
-    let want = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase).ok_or("github sent no sha-256 for the installer")?;
-    let label = format!("downloading weener {}", tag.trim_start_matches('v'));
+        .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("weener-") && n.ends_with("-windows.zip")))
+        .ok_or("the newest release has no zip")?;
+    let url = asset["browser_download_url"].as_str().filter(|u| u.starts_with("https://github.com/golfista/weener/releases/download/")).ok_or("the zip's address isn't github's")?;
+    let want = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase).ok_or("github sent no sha-256 for the zip")?;
+    let label = format!("downloading weener {version}");
     let started = Instant::now();
     let bytes = download(url, &|got, total| {
         let pct = if total > 0 { got as f64 / total as f64 } else { 0.0 };
-        step_download(js, &label, 2.0 + pct * 90.0, got, total, started);
+        step_download(js, &label, 1.0 + pct * 1.0, got, total, started);
     })?;
-    step(js, "checking the download", 94.0, "sha-256");
     if sha256_hex(&bytes) != want {
         return Err("the download doesn't match github's sha-256; nothing was installed. try again.".into());
     }
-    let dir = std::env::temp_dir().join(format!("weener-setup-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't save the installer: {e}"))?;
-    let path = dir.join(&name);
-    std::fs::write(&path, &bytes).map_err(|e| format!("couldn't save the installer: {e}"))?;
-    step(js, "starting the installer", 100.0, &name);
-    std::process::Command::new(&path).arg("--auto").spawn().map_err(|e| format!("couldn't start the installer: {e}"))?;
-    Ok(())
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("the download isn't a zip: {e}"))?;
+    let mut take = |name: &str| -> Result<Vec<u8>, String> {
+        let idx = (0..zip.len()).find(|&i| zip.by_index(i).ok().is_some_and(|f| f.name().ok().is_some_and(|full| full.rsplit(['/', '\\']).next().is_some_and(|n: &str| n.eq_ignore_ascii_case(name))))).ok_or(format!("{name} isn't in the download"))?;
+        let mut f = zip.by_index(idx).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut out).map_err(|e| e.to_string())?;
+        Ok(out)
+    };
+    let epicd = take("epicd.exe")?;
+    let loader = take("secur32.dll")?;
+    Ok((epicd, loader, if version.is_empty() { VERSION.to_string() } else { version }))
 }
 
 fn sha256_hex(b: &[u8]) -> String {

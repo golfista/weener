@@ -32,8 +32,9 @@ what changed in each weener release. the newest is at the top. downloads are on 
   steamgriddb key. a lookup that fails (no connection) no longer replaces good art with nothing.
 
 ### setup and sign-in
-- **weener-setup.exe is now a small download (3.8 mb)** that fetches the newest full installer, checks it and starts
-  it; it shows download speed and time left. the installer is now black with steam's colours.
+- **weener-setup.exe is now a small download (4 mb)** that downloads the newest weener, checks it against github's
+  sha-256 and installs it, all in one window, with download speed and time left. the installer is now black with
+  steam's colours.
 - **steamgriddb works with a brand-new account**: weener asks for a username, creates the account and its key.
 - **signing in no longer gets stuck when steam hides its browser pages from weener**: weener reads epic's code page
   with steam's browser session instead.
