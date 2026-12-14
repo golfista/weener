@@ -308,6 +308,23 @@ fn is_free(g: &Value, f: &Free) -> bool {
     f.free.contains(ns) && !f.paid.contains(ns) && !owners.is_empty() && owners.iter().all(|o| f.read.contains(*o))
 }
 
+/// The library's free Epic games (same rule as the hider: $0 or claimed, bought by no signed-in account,
+/// every owner's history read) that are not installed and have no Epic play time: `[{ appName, title }]`.
+/// For "Hide free games you've never played" (user, 2026-12-13: "can you make an option for egs to hide
+/// games with no playtime" → "no only free ones"); the UI also checks Steam's own play time.
+pub fn free_unplayed(state: &State) -> Value {
+    let free = free_namespaces(state);
+    let lib = crate::rpc::read_library(state);
+    let out: Vec<Value> = lib["games"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g["appName"].is_string() && is_free(g, &free) && !g["installed"].is_object() && !played_on_epic(g))
+        .map(|g| json!({ "appName": g["appName"], "title": g["title"] }))
+        .collect();
+    json!(out)
+}
+
 /// The library's free Epic games that score low enough to hide: `[{ appName, title, score, … }]`. The
 /// UI hides them in Steam (never installed or played ones, never ones the person unhid). Scores are
 /// worked out a few at a time in the background (`refresh`); unscored games aren't listed yet.

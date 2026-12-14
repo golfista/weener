@@ -144,8 +144,12 @@ everything tim's launcher does, minus tim's launcher.
 - unreal editor for fortnite is its own library entry. pre-orders show steam's pre-purchase state with the release
   date.
 
-**free games, claimed for you** (steam settings → free games)
-- epic's weekly free games (and its holiday mystery games) are claimed for **every signed-in epic account**, and
+**free games** (steam settings → free games)
+- **the free games claimer is an optional add-on**, off until you turn it on. it isn't part of weener's open source:
+  turning it on downloads it from weener's server (stats.cantv.us), and weener runs it only if it carries weener's
+  signature. it's a program by golfista that runs on your pc with your windows account's rights, like any app you
+  install; it works through weener's requests, never through steam's debug connection.
+- with it on, epic's weekly free games (and its holiday mystery games) are claimed for **every signed-in epic account**, and
   steam's free-to-keep games for your steam account, as soon as they're out. only while the pc is idle: no game
   running, no full-screen app, cpu and graphics card not busy. accounts go one at a time with a random pause between
   them.
@@ -154,8 +158,7 @@ everything tim's launcher does, minus tim's launcher.
 - **low-quality free games are hidden** in steam's library (steam's own "hide this game", in its hidden collection):
   a score from steam's reviews, critics (opencritic), epic's player rating, whether the game is on steam and its
   normal price. only games you got for free and never installed or played; games you bought are never hidden, and a
-  game you unhide stays visible. based on [epic-free-games-claim](https://github.com/spin311/epic-free-games-claim)
-  by spin311 (gpl-3.0), rebuilt inside steam.
+  game you unhide stays visible. this part is in weener itself, with or without the add-on.
 - games the epic games launcher already installed are picked up without downloading anything again. the first-start
   guide can also move them into your steam library folders. the epic games launcher itself is never uninstalled:
   weener backs up its files first and keeps it working, in case you ever miss it (you won't).
@@ -294,7 +297,7 @@ found a security problem? please open a private security advisory on this reposi
 
 ## privacy
 
-**free games**: to claim for an epic account that isn't the active one, weener puts that account's kept epic store
+**free games**: the claimer add-on is downloaded only when you turn it on. to claim for an epic account that isn't the active one, weener puts that account's kept epic store
 sign-in into steam's browser for the claim and puts the active account's back right after. to know which games were
 free, it reads each account's epic order history (amounts and game ids only) and keeps, on this pc, which games came
 through $0 orders. the list of free games comes from weener's server (stats.cantv.us), which reads epic's and steam's

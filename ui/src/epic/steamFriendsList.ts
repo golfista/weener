@@ -163,9 +163,12 @@ function patchLookup() {
       const orig = target.ShowFriendChatDialog.bind(target);
       target.ShowFriendChatDialog = (...args: any[]) => {
         const id = epicOf(...args);
+        if (!id) return orig(...args);
+        // In Big Picture: in the Quick Access menu's chat pane, as Steam opens its own friends' chats
+        // there (a notification's Epic chat opened as a floating desktop chat window; 2026-12-14).
+        if (openInBigPictureQam(id)) return;
         // An Epic friend: Steam's own chat window, on an Epic-backed conversation.
-        if (id) openEpicChatInSteam(id, () => openingEpic(() => orig(...args)));
-        else return orig(...args);
+        openEpicChatInSteam(id, () => openingEpic(() => orig(...args)));
       };
     }
   }
@@ -338,7 +341,9 @@ function openingEpic<T>(fn: () => T): T {
   }
 }
 export function isOpeningEpicChat(): boolean {
-  return epicChatOpening;
+  // also the seconds after an Epic chat was sent to Big Picture's Quick Access pane: Steam asks for
+  // its Friends tab again when the chat tab activates (bigPictureFriends.ts keeps it on the Epic tab)
+  return epicChatOpening || !!(qamRouted && Date.now() - qamRouted.at < 4000);
 }
 
 /** The browser context of an in-game overlay whose Epic friends window is in front, if any. */
@@ -347,9 +352,143 @@ export function setOverlayChatContext(fn: () => any) {
   overlayChatContext = fn;
 }
 
+/** An Epic chat being opened in Big Picture's Quick Access pane (its panel then opens it itself). */
+let qamRouted: { aid: number; at: number } | null = null;
+/** Opens Big Picture's friends on the Epic sub-tab (bigPictureFriends.ts registers it). */
+let openEpicSubTab: (ms: number) => boolean = () => false;
+export function setEpicSubTabOpener(fn: (ms: number) => boolean) {
+  openEpicSubTab = fn;
+}
+
+/**
+ * Big Picture: opens an Epic friend's chat the way Steam's Big Picture opens a friend's chat (its
+ * `ShowFriendChatDialog(window, steamID)` in Steam's UI, not exported): the Quick Access menu on
+ * Friends (bigPictureFriends.ts turns it to the Epic tab for an Epic chat), the chat pane expanded,
+ * and `FriendChatOpen` posted for the panel, which opens the friend's chat inside itself (its
+ * `OpenChatDialog` comes back through ShowFriendChatDialog and goes through, see `qamRouted`).
+ * False outside Big Picture.
+ */
+function openInBigPictureQam(epicId: string): boolean {
+  const ui = (window as any).SteamUIStore;
+  try {
+    if (!ui || typeof ui.IsGamepadUIWindowActive !== 'function' || !ui.IsGamepadUIWindowActive()) return false;
+    const inst = ui.ActiveWindowInstance;
+    if (!inst || !inst.MenuStore || !inst.params || !inst.params.browserInfo) return false;
+    const aid = fakeAccountId(epicId);
+    // the panel's own calls coming back (through both of Steam's ShowFriendChatDialog layers, each
+    // wrapped here): let every one through for a few seconds. Clearing it on the first one sent the
+    // second layer round again, in a loop that froze Steam's UI (2026-12-14).
+    if (qamRouted && qamRouted.aid === aid && Date.now() - qamRouted.at < 4000) return false;
+    const self = store && store.m_self;
+    if (!prepareEpicChat(aid, epicId, self, self ? self.__epicId : '')) return false;
+    qamRouted = { aid, at: Date.now() };
+    // Quick Access on Friends, its Epic sub-tab (bigPictureFriends.ts), kept while the chat settles
+    openingEpic(() => openEpicSubTab(2500));
+    const post = (message: string, extra: any = {}) => window.parent.postMessage({ message, ...extra }, 'https://steamloopback.host');
+    post('QamFriendsExpanded');
+    // a moment later (the Epic tab's panel mounts after the menu opens), and again once Steam's own
+    // switch to its Friends tab has been put back: the Epic panel then opens the chat in its pane
+    const pid = inst.params.browserInfo.m_unPID;
+    // (the pane's width is the friends UI's own switch, as Steam's panel sets it when its chat opens)
+    const expand = () => {
+      try {
+        const ui = (window as any).g_FriendsUIApp && (window as any).g_FriendsUIApp.UIStore;
+        if (ui && typeof ui.SetQAMFriendsChatExpanded === 'function') ui.SetQAMFriendsChatExpanded(true);
+      } catch {}
+    };
+    for (const ms of [250, 700, 1300]) setTimeout(() => (expand(), post('QamFriendsExpanded'), post('FriendChatOpen', { pid, accountID: aid })), ms);
+    return true;
+  } catch (e) {
+    console.warn('[weener] big picture chat', e);
+    return false;
+  }
+}
+
+/**
+ * An Epic friend's `OpenChatDialog(context)`, as Steam calls it: in that browser context when one is
+ * given (Big Picture's friends panel passes its own: the chat opens in its Quick Access pane, like a
+ * Steam friend's, instead of nowhere; 2026-12-14), else Steam's chat window as before.
+ */
+function openEpicChatIn(epicId: string, ctx?: any) {
+  const ui = (window as any).SteamUIStore;
+  const bigPicture = !!(ui && typeof ui.IsGamepadUIWindowActive === 'function' && ui.IsGamepadUIWindowActive());
+  // On the desktop the context is the Epic window's own: Steam would open another chat window for it,
+  // so Steam's chat window (its default context) as always.
+  if (!bigPicture || !ctx || typeof ctx !== 'object' || !('m_unPID' in ctx)) return openEpicChatInSteam(epicId);
+  const aid = fakeAccountId(epicId);
+  const app = (window as any).g_FriendsUIApp;
+  // the panel's own call: straight through (not sent round the Quick Access menu again), shown under
+  // the Epic sub-tab (a chat opened from a notification comes this way too)
+  qamRouted = { aid, at: Date.now() };
+  openEpicSubTab(2500);
+  openEpicChatInSteam(epicId, () =>
+    openingEpic(() => {
+      app.ShowFriendChatDialog(ctx, aid, true);
+      if (app.UIStore && typeof app.UIStore.SetQAMFriendsChatExpanded === 'function') app.UIStore.SetQAMFriendsChatExpanded(true);
+    }),
+  );
+  // Steam puts the controller's focus in the chat's text box after opening it; switching the list to
+  // the Epic tab then pulled it back to the list (the previous friend stayed highlighted; PC2,
+  // 2026-12-14). Into the text box again once the tab has switched, as Steam does.
+  // (only while this chat is still the one shown: the person may have moved on)
+  const focusChat = () => {
+    try {
+      const U = app.UIStore;
+      const ts = U && typeof U.GetDefaultTabSetForContext === 'function' ? U.GetDefaultTabSetForContext(ctx) : null;
+      const chat = ts && ts.activeTab && ts.activeTab.m_chat;
+      if (!chat || Number(chat.accountid_partner || chat.accountid) !== aid) return;
+      if (typeof U.FocusChatTextEntryByAccountID === 'function') U.FocusChatTextEntryByAccountID(ctx, aid);
+    } catch {}
+  };
+  setTimeout(focusChat, 350);
+  setTimeout(focusChat, 1100);
+}
+
 /** Opens Steam's own chat window for an Epic friend (prepared so it talks to Epic). */
+/**
+ * The friend's message notifications in Steam's notification list lose their "new" dot once their
+ * chat is opened, as a Steam friend's do (PC2, 2026-12-14: "the unread dot stays after opening").
+ * Only weener's own Epic items (the friend's stand-in Steam id); never removed, only marked seen.
+ */
+function markEpicNotificationsSeen(aid: number) {
+  try {
+    const ns = (window as any).NotificationStore;
+    const tray: any[] = ns && ns.m_rgNotificationTray;
+    if (!Array.isArray(tray)) return;
+    const sid = (BigInt('76561197960265728') + BigInt(aid)).toString();
+    let changed = false;
+    for (const g of tray) {
+      const n = g && g.eType === 8 && g.notifications && g.notifications[0];
+      if (!n || !n.bNewIndicator || !n.data || typeof n.data.steamid !== 'function') continue;
+      const id = n.data.steamid();
+      const idStr = id && typeof id === 'object' && typeof id.ConvertTo64BitString === 'function' ? id.ConvertTo64BitString() : String(id);
+      if (idStr !== sid) continue;
+      n.bNewIndicator = false;
+      changed = true;
+    }
+    if (changed && ns.m_cbkNotificationTray && typeof ns.m_cbkNotificationTray.Dispatch === 'function') ns.m_cbkNotificationTray.Dispatch(tray);
+  } catch {}
+}
+
+/**
+ * Steam's desktop chat context (where its chat window opens): the first one that isn't Big Picture's
+ * (UI mode 4). After leaving Big Picture Steam keeps Big Picture's context too, and the first one was
+ * sometimes that one: the chat opened nowhere on the desktop (PC2, regular Steam, 2026-12-14).
+ */
+function desktopChatContext(app: any): any {
+  try {
+    const all: any[] = (app.UIStore && typeof app.UIStore.GetAllBrowserContexts === 'function' && app.UIStore.GetAllBrowserContexts()) || [];
+    const ui = (window as any).SteamUIStore;
+    const inBigPicture = !!(ui && typeof ui.IsGamepadUIWindowActive === 'function' && ui.IsGamepadUIWindowActive());
+    return (inBigPicture ? null : all.find((c) => c && c.m_eUIMode !== 4)) || all[0] || null;
+  } catch {
+    return null;
+  }
+}
+
 export function openEpicChatInSteam(epicId: string, open?: () => void) {
   const aid = fakeAccountId(epicId);
+  markEpicNotificationsSeen(aid);
   const self = store && store.m_self;
   if (self && !byAccount.has(self.accountid)) byAccount.set(self.accountid, self); // "you" in the chat
   const fc = prepareEpicChat(aid, epicId, self, self ? self.__epicId : '');
@@ -360,7 +499,7 @@ export function openEpicChatInSteam(epicId: string, open?: () => void) {
   // tabs of Steam's chat window.
   // From the Epic friends window inside a game's overlay: that overlay, like Steam's own list does
   // (the desktop's context opened a second chat window outside the game; user, 2026-12-11).
-  const ctx = overlayChatContext() || (app.UIStore && app.UIStore.GetAllBrowserContexts && app.UIStore.GetAllBrowserContexts()[0]) || { m_unPID: 0, m_nBrowserID: -1 };
+  const ctx = overlayChatContext() || desktopChatContext(app) || { m_unPID: 0, m_nBrowserID: -1 };
   try {
     openingEpic(() => app.ShowFriendChatDialog(ctx, aid, true));
   } catch (e) {
@@ -443,8 +582,9 @@ export function updateEpicFriend(f: { id: string; name: string; partySize?: numb
     } catch {}
     pl.__epicId = f.id;
     pl.m_eFriendRelationship = 3; // friend
-    // Never through Steam: an Epic friend's chat opens the Epic conversation.
-    pl.OpenChatDialog = () => openEpicChatInSteam(f.id);
+    // Never through Steam: an Epic friend's chat opens the Epic conversation (in the browser context
+    // Steam passes, e.g. Big Picture's Quick Access pane).
+    pl.OpenChatDialog = (ctx?: any) => openEpicChatIn(f.id, ctx);
     players.set(f.id, pl);
   }
   // Unchanged since last time: nothing to do (every change makes a shown list re-sort).
@@ -748,6 +888,85 @@ export const epicPlatformIconPatch: JsxPatch = {
     return create(platformIconWrapper, { __props: { ...props, __weenerPlat: undefined }, __create: create }, key);
   },
 };
+
+/**
+ * Big Picture's friend-message toast for an Epic friend (messages and party invites; user, 2026-12-12:
+ * "in the big picture overlay with the big picture styling and platform icons", 2026-12-14: "start
+ * with that"): Epic's logo where Steam draws its chat icon, right before the name, and the platform
+ * they're on when it isn't a PC (PlayStation, Xbox, Switch, phone), as in the friends list. Steam's
+ * toast component is found by what it takes, `{ steamID, bodySuffixToken:
+ * "#Notification_FriendMessage_RollupCount" }` (only Big Picture's toast passes that token with a
+ * steamID; the same on regular and beta Steam).
+ */
+export const epicToastPlatformPatch: JsxPatch = {
+  id: 'epic-toast-platform',
+  apply(type, props, key, create) {
+    if (!props || props.__weenerToast || props.bodySuffixToken !== '#Notification_FriendMessage_RollupCount' || !props.steamID) return;
+    let aid: number | undefined;
+    try {
+      const s = props.steamID;
+      aid = typeof s.GetAccountID === 'function' ? s.GetAccountID() : undefined;
+    } catch {}
+    const pl: any = aid !== undefined ? byAccount.get(Number(aid)) : undefined;
+    if (!pl || !pl.__epicId) return;
+    return create(type, { ...props, icon: epicNotificationIcon(pl, create), __weenerToast: true }, key);
+  },
+};
+
+/**
+ * The icon in Steam's slot before an Epic friend's name in Big Picture's notifications. The slot holds
+ * one icon (a second one ran into the name). On a console or phone only that platform's logo (user,
+ * 2026-12-14: "always show the ps, xbox, switch, or phone icon since steam is not in consoles so it
+ * makes sense not to show egs but rather platform icon only"); on a PC Epic's logo.
+ */
+function epicNotificationIcon(pl: any, create: (t: any, p: any, k?: any) => any) {
+  const kind = String(pl.__epicPlatform || '');
+  const main = kind === 'mobile' ? phoneLogo(create, 16, 'phone') : kind ? platformLogo(create, kind, 16, 'platform') : null;
+  return create('span', {
+    title: main ? PLATFORM_NAMES[kind] || (kind === 'mobile' ? 'Phone' : kind) : 'Epic Games',
+    style: { display: 'inline-block', width: 16, height: 16, opacity: 0.9 },
+    children: main || platformLogo(create, 'epic', 16, 'epic'),
+  });
+}
+
+/**
+ * Big Picture's Quick Access → Notifications row for an Epic friend's messages: the same icon as the
+ * toast where Steam puts its chat icon (PC2, 2026-12-14: the rows showed Steam's chat icon while the
+ * toasts had the platform). Steam's row is found by what it takes, `{ location, steamID, count,
+ * bNewIndicator, children: [<header { icon, title, location, timestamp }>, body] }`.
+ */
+export const epicNotificationRowPatch: JsxPatch = {
+  id: 'epic-notification-row',
+  apply(type, props, key, create) {
+    if (!props || props.__weenerNoteRow || !props.steamID || !('bNewIndicator' in props) || !('count' in props) || !Array.isArray(props.children)) return;
+    let aid: number | undefined;
+    try {
+      const s = props.steamID;
+      aid = typeof s.GetAccountID === 'function' ? s.GetAccountID() : undefined;
+    } catch {}
+    const pl: any = aid !== undefined ? byAccount.get(Number(aid)) : undefined;
+    if (!pl || !pl.__epicId) return;
+    const React = steamReact();
+    const [head, ...rest] = props.children;
+    if (!React || !head || !head.props || !('icon' in head.props) || !('title' in head.props)) return;
+    const children = [React.cloneElement(head, { icon: epicNotificationIcon(pl, create) }), ...rest];
+    return create(type, { ...props, children, __weenerNoteRow: true }, key);
+  },
+};
+
+/** Testing only (`__weener.testEpicToast`): shows an Epic friend on `kind` for 15 s. */
+export function testEpicPlatform(epicId: string, kind: string) {
+  const pl: any = byAccount.get(fakeAccountId(epicId));
+  if (!pl) return;
+  const before = pl.__epicPlatform;
+  pl.__epicPlatform = kind;
+  setTimeout(() => (pl.__epicPlatform = before), 15000);
+}
+
+/** A phone outline, for friends on Epic's mobile apps (Steam's own phone icon isn't exported). */
+function phoneLogo(create: (t: any, p: any, k?: any) => any, size: number, key?: string) {
+  return create('svg', { viewBox: '0 0 24 24', width: size, height: size, fill: 'none', stroke: '#ffffff', strokeWidth: 2, role: 'img', style: { display: 'block' }, children: [create('rect', { key: 'r', x: 6, y: 2, width: 12, height: 20, rx: 2.5 }), create('line', { key: 'l', x1: 10.5, y1: 18.5, x2: 13.5, y2: 18.5 })] }, key);
+}
 
 export const epicFriendRowPatch: JsxPatch = {
   id: 'epic-friend-row',
@@ -1069,7 +1288,7 @@ function partyChatPlayer(partyId: string): number {
       const info = g && fn ? (window as any).appInfoStore.GetAppInfo(g.appId) : null;
       if (info && info.icon_url) setPicture(pl.m_persona, info.icon_url);
     } catch {}
-    pl.OpenChatDialog = () => openEpicChatInSteam(key);
+    pl.OpenChatDialog = (ctx?: any) => openEpicChatIn(key, ctx);
   }
   return aid;
 }

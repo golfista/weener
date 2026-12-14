@@ -32,9 +32,10 @@ THIRD-PARTY SOFTWARE
 - legendary (https://github.com/legendary-gl/legendary), GPL-3.0: downloaded by the installer as
   a separate, unmodified program and run as a subprocess. Its source and licence are at its
   repository.
-- epic-free-games-claim (https://github.com/spin311/epic-free-games-claim) by spin311, GPL-3.0:
-  weener's free-games claimer follows its claim steps (Epic's store-page states, the checkout's
-  confirmation dialogs, Steam's free-license form), rewritten in weener's own code.
+- The free games claimer is not part of weener: it is a separate, closed-source add-on that
+  weener downloads only when the person turns it on. weener alpha0.11.00 included a claimer under
+  GPL-3.0 that followed epic-free-games-claim (https://github.com/spin311/epic-free-games-claim) by
+  spin311, GPL-3.0; that release keeps its licence and credit.
 - Millennium (https://github.com/SteamClientHomebrew/Millennium), MIT: used as a reference only;
   any code taken from it keeps its MIT notice where it is used.
 - Platform and brand logos (Epic Games, PlayStation, Xbox, Nintendo, Steam) are trademarks of their

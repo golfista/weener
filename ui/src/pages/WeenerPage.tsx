@@ -138,7 +138,7 @@ function ToggleRow(props: { key?: any; label: string; description: string; check
 }
 
 /** Steam's DialogButton (primary or not), sized to its text. */
-function Btn(props: { primary?: boolean; disabled?: boolean; onClick: () => void; children?: any }) {
+function Btn(props: { key?: any; primary?: boolean; disabled?: boolean; onClick: () => void; children?: any }) {
   const P = settingsParts();
   const B = props.primary ? P.Primary : P.Button;
   // Steam's own size and look (as in its other settings pages); only the fallback gets a style.
@@ -388,7 +388,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
         <div style={S.group}>Artwork</div>
         <ButtonRow
           label="SteamGridDB"
-          description={saved || "Covers, heroes, logos and icons for Epic games that aren't on Steam come from SteamGridDB when a key is set, otherwise from the Epic store. Art you set yourself is never replaced."}
+          description={saved || "Needed for the pictures of some Epic games and games from other stores that aren't on Steam: their covers, heroes, logos and icons. Without a key they only get Epic's store art. Art you set yourself is never replaced."}
           onClick={() => sgdbSetup()}
         >
           Get my key
@@ -516,8 +516,15 @@ function Advanced() {
   const [shown, setShown] = useState(false);
   const [info, setInfo] = useState<any>(null);
   const [msg, setMsg] = useState('');
+  const [canUninstall, setCanUninstall] = useState<boolean | null>(null);
+  const [uninstallMsg, setUninstallMsg] = useState('');
+  const [everyone, setEveryone] = useState<any>(null);
+  const [everyoneMsg, setEveryoneMsg] = useState('');
   useEffect(() => {
-    if (shown) void call('launcher.importInfo').then(setInfo).catch(() => setInfo(null));
+    if (!shown) return;
+    void call('weener.allUsersInfo').then(setEveryone).catch(() => setEveryone(null));
+    void call('launcher.importInfo').then(setInfo).catch(() => setInfo(null));
+    void call('weener.uninstallInfo').then((r: any) => setCanUninstall(!!(r && r.available))).catch(() => setCanUninstall(false));
   }, [shown]);
   if (!shown)
     return (
@@ -548,6 +555,62 @@ function Advanced() {
         onClick={undo}
       >
         Undo import…
+      </ButtonRow>
+      {/* user, 2026-12-14: "add an option in advanced settings in weener to upgrade to all users tho which
+          will prompt this": the installer's "everyone on this pc", Windows' administrator prompt */}
+      <ButtonRow
+        label="Install for everyone on this PC"
+        description={
+          everyoneMsg ||
+          (everyone && everyone.everyone
+            ? "weener is installed for everyone on this PC: weener and your Epic games are in Windows' Installed apps for every user, like Steam."
+            : everyone && !everyone.available
+              ? "weener's installer isn't in this install: run weener's setup and pick \u201ceveryone on this pc\u201d."
+              : "weener is installed for you only. For everyone, weener and your Epic games are listed in Windows' Installed apps for every user of this PC, like Steam. Windows asks for administrator rights.")
+        }
+        disabled={!everyone || everyone.everyone || !everyone.available}
+        onClick={() => {
+          setEveryoneMsg('Windows is asking for administrator rights…');
+          void call('weener.allUsers', {}, 30000)
+            .then(async () => {
+              // done once the installer's step has run (Windows' prompt waits for the person)
+              for (let i = 0; i < 90; i++) {
+                await new Promise((r) => setTimeout(r, 2000));
+                const r: any = await call('weener.allUsersInfo').catch(() => null);
+                if (r && r.everyone) {
+                  setEveryone(r);
+                  setEveryoneMsg('');
+                  void call('library.refresh').catch(() => {});
+                  return;
+                }
+              }
+              setEveryoneMsg("Still installed for you only: Windows didn't give administrator rights. Try again.");
+            })
+            .catch((e: any) => setEveryoneMsg(String((e && e.message) || e)));
+        }}
+      >
+        Install for everyone…
+      </ButtonRow>
+      {/* user, 2026-12-13: "in advanced options add a uninstall option", "with a confirm, saying that this
+          will delete weener and you will no longer have updating for your egs/third party games" */}
+      <ButtonRow
+        label="Uninstall weener"
+        description={uninstallMsg || (canUninstall === false ? "weener's uninstaller isn't in this install: use Windows' Installed apps." : 'Removes weener from Steam. Steam closes and starts again without it.')}
+        disabled={!canUninstall}
+        onClick={() =>
+          openModal({
+            title: 'Uninstall weener?',
+            description:
+              "This deletes weener from Steam. Your Epic games and other games weener added stay in your Steam library, but they no longer install, update or launch through Steam, and Epic friends, chat and cloud saves stop too. The uninstaller asks whether to keep your settings and Epic sign-ins for a reinstall, then closes Steam, removes weener and starts Steam again.",
+            okText: 'Uninstall',
+            onOK: () =>
+              void call('weener.uninstall', {}, 60000)
+                .then(() => setUninstallMsg("weener's uninstaller is open: choose there what to keep."))
+                .catch((e: any) => setUninstallMsg(String((e && e.message) || e))),
+          })
+        }
+      >
+        Uninstall…
       </ButtonRow>
     </div>
   );

@@ -31,6 +31,10 @@ use crate::log;
 pub const ENABLED: bool = true;
 /// Ed25519 public key that signs releases. None until the production key exists.
 const PUBLIC_KEY: Option<[u8; 32]> = Some([107, 137, 1, 185, 224, 166, 92, 21, 162, 243, 104, 134, 163, 85, 125, 240, 165, 194, 85, 211, 252, 53, 58, 168, 220, 98, 130, 186, 66, 68, 187, 70]);
+/// weener's release key (also vouches for the claimer add-on, addon.rs).
+pub fn release_key() -> Option<[u8; 32]> {
+    PUBLIC_KEY
+}
 const LATEST_RELEASE: &str = "https://api.github.com/repos/golfista/weener/releases/latest";
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Starts without reaching Steam's UI before a new version is rolled back.

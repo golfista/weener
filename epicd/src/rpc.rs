@@ -209,7 +209,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let steam = p["steamId"].as_str().filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())).ok_or("steamId missing")?;
             let file = state.data_dir.join("settings.json");
             let _guard = state.library_lock.lock().unwrap();
-            let mut s: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+            let mut s: Value = read_settings_file(&file)?;
             if !s["steamLinks"].is_object() {
                 s["steamLinks"] = json!({});
             }
@@ -219,7 +219,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                     s["steamLinks"].as_object_mut().map(|m| m.remove(steam));
                 }
             }
-            std::fs::write(&file, s.to_string()).map_err(|e| e.to_string())?;
+            write_settings_file(&file, &s)?;
             state.emit("settings.changed", json!({ "key": "steamLinks", "value": s["steamLinks"] }));
             Ok(json!(true))
         }
@@ -336,18 +336,25 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             crate::eos::join_party(p["partyId"].as_str().ok_or("partyId missing")?)?;
             Ok(json!(true))
         }
-        // Free games (freegames.rs): the Free games page.
+        // Free games (freegames.rs; the claiming is the opt-in add-on, addon.rs): the Free games page.
         "free.status" => Ok(crate::freegames::status(state)),
         "free.list" => Ok(crate::freegames::list_for_ui()),
         "free.claimNow" => {
-            crate::freegames::claim_now();
+            crate::addon::claim_now();
             Ok(json!(true))
         }
         "free.waitReason" => Ok(json!(crate::freegames::busy_reason(state))),
         "free.hideList" => Ok(crate::quality::hide_list(state)),
+        "free.unplayedList" => Ok(crate::quality::free_unplayed(state)),
         // the active account's order history now (its session is already in Steam's browser), then scores
         "free.recheck" => {
             crate::freegames::recheck(state, p["id"].as_str().ok_or("id missing")?);
+            Ok(json!(true))
+        }
+        // One account's store session signed in by weener (exchange code, hidden page); asked for
+        // per account (freegames::web_sign_in_now).
+        "free.webSignIn" => {
+            crate::freegames::web_sign_in_now(state, p["id"].as_str().ok_or("id missing")?);
             Ok(json!(true))
         }
         "free.readOrdersFor" => {
@@ -376,7 +383,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         "social.presenceProps" => {
             *crate::eos::EXTRA_PROPS.lock().unwrap() = Some(p["props"].clone()).filter(|v| v.is_object());
-            crate::eos::REPUBLISH.store(true, std::sync::atomic::Ordering::SeqCst);
+            crate::eos::republish();
             Ok(json!(true))
         }
         // The store country (Steam's), for prices in its currency on both stores' pages.
@@ -385,6 +392,8 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let ids: Vec<u64> = p["appids"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()).take(500).collect();
             Ok(crate::prices::steam_categories(&ids))
         }
+        // Steam's notification list (the bell), for weener's own items in it (free games claimed).
+        "steam.notificationStore" => crate::steamscope::expose_notification_store(state).map(|ok| json!(ok)),
         "steam.country" => {
             crate::prices::set_country(p["country"].as_str().unwrap_or(""));
             Ok(json!(true))
@@ -392,6 +401,22 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "social.rawPresence" => Ok(crate::social::raw_presence(p["id"].as_str().ok_or("id missing")?)),
         "social.xmppPresence" => {
             crate::social::xmpp_presence(p["mode"].as_str().unwrap_or("available"))?;
+            Ok(json!(true))
+        }
+        // Dev installs only: drops the live Epic connection once, as a network blip would (checks
+        // that friends stay put through a reconnect).
+        "social.testDrop" => {
+            if !state.weener_dir.join("dev").exists() {
+                return Err("dev installs only".into());
+            }
+            crate::eos::TEST_DROP.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!(true))
+        }
+        "social.testInGame" => {
+            if !state.weener_dir.join("dev").exists() {
+                return Err("dev installs only".into());
+            }
+            crate::eos::test_in_game(p["on"].as_bool().unwrap_or(false));
             Ok(json!(true))
         }
         "social.offline" => {
@@ -529,9 +554,9 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let file = state.data_dir.join("settings.json");
             {
                 let _guard = state.library_lock.lock().unwrap();
-                let mut s: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+                let mut s: Value = read_settings_file(&file)?;
                 s["eglPath"] = if path.is_empty() { Value::Null } else { json!(path) };
-                std::fs::write(&file, s.to_string()).map_err(|e| e.to_string())?;
+                write_settings_file(&file, &s)?;
             }
             log(&format!("launcher: {}", if path.is_empty() { "finding it automatically again".to_string() } else { "folder chosen by hand".to_string() }));
             Ok(egl::locate())
@@ -555,9 +580,9 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let file = state.data_dir.join("settings.json");
             {
                 let _guard = state.library_lock.lock().unwrap();
-                let mut s: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+                let mut s: Value = read_settings_file(&file)?;
                 s["steamGridDbKey"] = json!(key);
-                std::fs::write(&file, s.to_string()).map_err(|e| e.to_string())?;
+                write_settings_file(&file, &s)?;
             }
             log("steamgriddb setup: key saved");
             state.emit("library.changed", read_library(state));
@@ -870,18 +895,26 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             Ok(json!(true))
         }
         // weener's own settings (WEENER → Settings): datasettings.json.
-        "settings.get" => Ok(std::fs::read_to_string(state.data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))),
+        "settings.get" => Ok(read_settings_file(&state.data_dir.join("settings.json")).unwrap_or(json!({}))),
         "settings.set" => {
-            let key = p["key"].as_str().filter(|k| ["cloudSync", "steamGridDbKey", "epicAvatar", "homeShelfAdded", "showSteamGameOnEpic", "askAccountOnLaunch", "onboardingDone", "creatorCode", "creatorCodeAuto", "creatorCodeAskedAt", "hideEpicInNonSteam", "hideRestartWhenNotNeeded", "showInSteamOnEpic", "shareStats", "freeGames", "freeGamesSteam", "freeGamesOff", "freeGamesHideSlop"].contains(k)).ok_or("unknown setting")?;
+            let key = p["key"].as_str().filter(|k| ["cloudSync", "steamGridDbKey", "epicAvatar", "homeShelfAdded", "showSteamGameOnEpic", "askAccountOnLaunch", "onboardingDone", "creatorCode", "creatorCodeAuto", "creatorCodeAskedAt", "hideEpicInNonSteam", "hideRestartWhenNotNeeded", "showInSteamOnEpic", "shareStats", "freeGames", "freeGamesClaimer", "freeGamesSteam", "freeGamesOff", "freeGamesHideSlop", "freeGamesHideUnplayed", "socialLogin"].contains(k)).ok_or("unknown setting")?;
+            // Which Epic connection weener uses (eos.rs): none or "eos" (the default EOS connection with
+            // "In Steam"), "ol" (Epic launcher's own, opt-in), "launcher" (the 2026-12-09 test path).
+            if key == "socialLogin" && !(p["value"].is_null() || p["value"].as_str().is_some_and(|v| ["ol", "eos", "launcher"].contains(&v))) {
+                return Err("socialLogin: null, \"ol\", \"eos\" or \"launcher\"".into());
+            }
             if key == "freeGamesOff" && !p["value"].as_array().is_some_and(|a| a.iter().all(|v| v.is_string())) {
                 return Err("freeGamesOff: a list of account ids".into());
             }
             let file = state.data_dir.join("settings.json");
             let _guard = state.library_lock.lock().unwrap();
-            let mut s: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+            let mut s: Value = read_settings_file(&file)?;
             s[key] = p["value"].clone();
-            std::fs::write(&file, s.to_string()).map_err(|e| e.to_string())?;
+            write_settings_file(&file, &s)?;
             state.emit("settings.changed", json!({ "key": key, "value": p["value"] }));
+            if key == "freeGamesClaimer" {
+                crate::addon::wake();
+            }
             Ok(json!(true))
         }
         // After the SteamGridDB key changes: the UI re-syncs art (caches see the new input).
@@ -951,7 +984,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "games.installSizes" => Ok(install_sizes(state)),
         "disk.free" => {
             let path = p["path"].as_str().ok_or("path missing")?;
-            Ok(json!({ "free": disk_free(path) }))
+            Ok(json!({ "free": crate::space::free(state, std::path::Path::new(path)) }))
         }
         "downloads.state" => Ok(jobs::snapshot(state)),
         // Properties → DLC checkbox: install or remove one DLC of an installed game (a job on the
@@ -1025,6 +1058,18 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 _ => "uninstall",
             };
             let base = p["basePath"].as_str().map(str::to_string);
+            if kind == "install" {
+                // Steam's install dialog ticks (Start menu on, desktop off by default, as Steam's).
+                crate::winapps::want(state, app, p["startMenu"].as_bool().unwrap_or(true), p["desktop"].as_bool().unwrap_or(false));
+            }
+            if kind == "uninstall" {
+                jobs::drop_for_uninstall(state, app);
+                // what an unfinished download recorded is for files about to be deleted
+                if !account.is_empty() {
+                    let cfg = state.accounts.lock().unwrap().config_dir(&account);
+                    let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, app));
+                }
+            }
             let mut job = jobs::new_job(app, &title, app_id, &account, kind, base);
             if kind == "move" || kind == "uninstall" {
                 // Steam's move dialog shows bytes copied and its uninstall a percent: the game's size,
@@ -1075,6 +1120,25 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 "available": crate::update::available().map(|v| json!({ "version": v, "label": crate::label_of(&v) })),
                 "enabled": crate::update::ENABLED,
             }))
+        }
+        // weener → Advanced → Uninstall weener (user, 2026-12-13: "in advanced options add a uninstall
+        // option"): weener's own uninstaller (weener-setup's copy, `weener-uninstall.exe --uninstall`),
+        // which asks keep-or-remove-everything, closes Steam, removes weener and starts Steam again.
+        "weener.uninstallInfo" => Ok(json!({ "available": uninstaller(state).is_some() })),
+        // weener → Advanced → Install for everyone on this PC: the installer's own step (it asks
+        // Windows for administrator rights), from weener's copy of it (winapps.rs).
+        "weener.allUsersInfo" => Ok(json!({ "everyone": crate::winapps::installed_for_everyone(), "available": uninstaller(state).is_some() })),
+        "weener.allUsers" => {
+            let exe = uninstaller(state).ok_or("weener's installer isn't in the weener folder: run weener's setup and pick \"everyone on this pc\"")?;
+            std::process::Command::new(&exe).args(["--service", "upgrade"]).spawn().map_err(|e| format!("couldn't start weener's installer: {e}"))?;
+            log("windows: install for everyone asked for (the installer asks for administrator rights)");
+            Ok(json!(true))
+        }
+        "weener.uninstall" => {
+            let exe = uninstaller(state).ok_or("weener's uninstaller isn't in the weener folder: use Windows' Installed apps")?;
+            start_outside_steam(&exe, &["--uninstall"])?;
+            log("uninstall: weener's uninstaller started");
+            Ok(json!(true))
         }
         "update.check" => {
             let steam = state.weener_dir.parent().ok_or("no Steam folder")?.to_path_buf();
@@ -1585,6 +1649,22 @@ pub fn start_launch_watch(state: Arc<State>) {
                 let _ = std::fs::remove_file(&open);
                 state.emit("open.url", json!({ "url": url.trim() }));
             }
+            // Uninstall from Windows' Installed apps (winapps.rs, uri.rs): Steam's own confirm, once
+            // weener's UI is up (the link may have started Steam); a request over 2 minutes old is dropped.
+            let uninstall = state.data_dir.join("launch").join("uninstall.txt");
+            if let Ok(app) = std::fs::read_to_string(&uninstall) {
+                let age = std::fs::metadata(&uninstall).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).unwrap_or_default();
+                let ready = state.eval("!!(window.__weener && window.__weener.readyAt)").ok().is_some_and(|v| v["result"]["value"].as_bool() == Some(true));
+                if ready || age > Duration::from_secs(120) {
+                    let _ = std::fs::remove_file(&uninstall);
+                    let app = app.trim().to_string();
+                    let app_id = app_id_of(&state, &app);
+                    if ready && app_id != 0 {
+                        log(&format!("uninstall of {app} asked for from Windows: Steam's confirm"));
+                        state.emit("games.confirmUninstall", json!({ "appName": app, "appId": app_id }));
+                    }
+                }
+            }
             let now = launches(&state);
             if now != last {
                 state.emit("launch.status", now.clone());
@@ -1674,6 +1754,8 @@ fn refresh_library_once(state: Arc<State>) {
                 // Epic games in Steam's library folders: their manifests, and games found there that
                 // aren't installed here yet (a drive or SD card from another PC) taken over in place.
                 crate::libscan::write_manifests(&state, &lib);
+                // Windows' Installed apps and Start menu, like Steam's games (winapps.rs).
+                crate::winapps::sync(&state, &lib);
                 if crate::libscan::import_found(&state, &lib) > 0 {
                     refresh_library_async(state.clone());
                     return;
@@ -2244,9 +2326,6 @@ fn owning_account(state: &State, app: &str) -> Option<String> {
     active.filter(|a| owners.contains(a)).or_else(|| owners.first().cloned())
 }
 
-fn disk_free(path: &str) -> u64 {
-    crate::sys::disk_free(std::path::Path::new(path))
-}
 /// Steam's own play time for non-Steam shortcuts, from `<Steam>\userdata\<acct>\config\localconfig.vdf`
 /// (its "apps" section keys shortcuts by their app id as a signed 32-bit number): minutes in the last
 /// two weeks and in all, as Steam records them. Steam doesn't put these on a shortcut's app overview.
@@ -2303,4 +2382,75 @@ mod playtime_tests {
         assert_eq!(m["-1881853290"]["total"], 27);
         assert!(!m.contains_key("322170"));
     }
+}
+
+/// weener's settings (`data\settings.json`), for a change: never `{}` in place of a file that
+/// exists but can't be read. A settings file emptied by an epicd stopped mid-save once lost every
+/// setting on the main PC (2026-12-13: the guide kept showing, the SteamGridDB key was gone): the
+/// last good copy (`settings.json.bak`) is used then, and the broken file is kept beside it.
+pub(crate) fn read_settings_file(file: &std::path::Path) -> Result<Value, String> {
+    let parse = |p: &std::path::Path| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(Value::is_object);
+    if let Some(v) = parse(file) {
+        return Ok(v);
+    }
+    let bak = file.with_extension("json.bak");
+    let broken = file.with_extension("json.broken");
+    if file.exists() && !broken.exists() {
+        let _ = std::fs::copy(file, &broken);
+        crate::log("settings: settings.json couldn't be read; using its last good copy (the broken file is kept as settings.json.broken)");
+    }
+    Ok(parse(&bak).unwrap_or_else(|| json!({})))
+}
+
+/// Saves weener's settings in one step (a new file swapped in), so a stop mid-save leaves the old
+/// file whole; the file it replaces stays as `settings.json.bak`.
+pub(crate) fn write_settings_file(file: &std::path::Path, s: &Value) -> Result<(), String> {
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, s.to_string()).map_err(|e| e.to_string())?;
+    if std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some_and(|v| v.is_object()) {
+        let _ = std::fs::copy(file, file.with_extension("json.bak"));
+    }
+    std::fs::rename(&tmp, file).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod settings_file_tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_settings_file_never_wipes_the_settings() {
+        let dir = std::env::temp_dir().join(format!("weener-settings-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        write_settings_file(&file, &json!({ "onboardingDone": true, "creatorCode": "x" })).unwrap();
+        let mut s = read_settings_file(&file).unwrap();
+        s["homeShelfAdded"] = json!(true);
+        write_settings_file(&file, &s).unwrap();
+        // an epicd stopped mid-save (the old way) left the file empty
+        std::fs::write(&file, "").unwrap();
+        let s = read_settings_file(&file).unwrap();
+        assert_eq!(s["onboardingDone"], json!(true), "the last good copy is used");
+        assert!(std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("broken")), "the broken file is kept");
+        write_settings_file(&file, &s).unwrap();
+        assert_eq!(read_settings_file(&file).unwrap()["onboardingDone"], json!(true));
+        assert!(!dir.join("settings.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// weener's uninstaller, when this install has one (weener-setup puts it there; tools\install.ps1
+/// developer installs have none).
+fn uninstaller(state: &State) -> Option<std::path::PathBuf> {
+    Some(state.weener_dir.join("weener-uninstall.exe")).filter(|p| p.is_file())
+}
+
+/// Starts a program that must outlive Steam (the uninstaller closes Steam, and Steam's job ends
+/// everything started inside it; breaking away is refused): Windows' own process service starts it,
+/// with its arguments (Explorer would drop them).
+fn start_outside_steam(exe: &std::path::Path, args: &[&str]) -> Result<(), String> {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', ""));
+    let line = std::iter::once(quote(&exe.to_string_lossy())).chain(args.iter().map(|a| a.to_string())).collect::<Vec<_>>().join(" ");
+    let script = format!("$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{}' }}; exit [int]$r.ReturnValue", line.replace('\'', "''"));
+    let out = crate::sys::hide_window(&mut std::process::Command::new("powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().map_err(|e| format!("couldn't start it: {e}"))?;
+    if out.status.success() { Ok(()) } else { Err(format!("couldn't start it (Windows answered {:?})", out.status.code())) }
 }

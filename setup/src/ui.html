@@ -28,7 +28,7 @@
   h1 { color: #fff; font-size: 34px; font-weight: 800; letter-spacing: -1px; margin-top: 8px; }
   .sub { color: var(--dim); font-size: 14px; margin-top: 1px; }
 
-  .stage { position: relative; width: 100%; height: 150px; margin-top: 22px; }
+  .stage { position: relative; width: 100%; height: 200px; margin-top: 22px; }
   .panel { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; opacity: 0; transform: translateY(8px); transition: opacity .35s ease, transform .35s ease; pointer-events: none; }
   .panel.on { opacity: 1; transform: none; pointer-events: auto; }
 
@@ -37,6 +37,7 @@
         transition: transform .15s ease, background .15s ease; cursor: pointer; }
   .go:hover { transform: translateY(-2px); background: var(--blue2); }
   .go:active { transform: translateY(0); background: #1587e0; }
+  .go.small { width: 180px; height: 44px; border-radius: 10px; font-size: 15px; margin-top: 18px; font-variant-numeric: tabular-nums; }
   .go.red { background: #c43d3d; }
   .go.red:hover { background: #d94a4a; }
   .note { color: var(--dim); font-size: 12px; margin-top: 14px; line-height: 1.6; }
@@ -44,6 +45,15 @@
   .note a:hover { color: #fff; }
   .keep { margin-top: 14px; color: var(--text); font-size: 13px; display: flex; align-items: center; gap: 8px; cursor: pointer; }
   .keep input { width: 16px; height: 16px; accent-color: #1a9fff; cursor: pointer; }
+  /* Windows' administrator shield on the install button while "everyone on this pc" is picked
+     (user, 2026-12-14: "make the install button show an admin logo when all users is selected") */
+  #go { display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
+  #go .shield { width: 18px; height: 21px; flex: none; display: none; }
+  #go.admin .shield { display: block; }
+  .scope { margin-top: 14px; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+  .scope label { color: var(--text); font-size: 13px; display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  .scope input { width: 15px; height: 15px; accent-color: #1a9fff; cursor: pointer; margin: 0; }
+  .scope span { color: var(--dim, #8b929a); font-size: 12px; }
   .ghost { margin-top: 10px; background: transparent; border: 0; color: var(--dim); font-size: 13px; cursor: pointer; }
   .ghost:hover { color: #fff; }
 
@@ -78,7 +88,11 @@
     <div class="stage">
       <!-- install -->
       <div class="panel" id="p-install">
-        <button class="go" id="go" onclick="send('install')">install</button>
+        <button class="go admin" id="go" onclick="send('install:' + document.querySelector('input[name=scope]:checked').value)"><svg class="shield" viewBox="0 0 18 21" aria-hidden="true"><defs><clipPath id="sh"><path d="M9 .8 1.2 3.6v6.1c0 5 3.4 8.9 7.8 10.5 4.4-1.6 7.8-5.5 7.8-10.5V3.6z"/></clipPath></defs><g clip-path="url(#sh)"><rect width="9" height="10.5" fill="#2a64d0"/><rect x="9" width="9" height="10.5" fill="#f7c626"/><rect y="10.5" width="9" height="10.5" fill="#f7c626"/><rect x="9" y="10.5" width="9" height="10.5" fill="#2a64d0"/></g><path d="M9 .8 1.2 3.6v6.1c0 5 3.4 8.9 7.8 10.5 4.4-1.6 7.8-5.5 7.8-10.5V3.6z" fill="none" stroke="#fff" stroke-width="1.2"/></svg><span>install</span></button>
+        <div class="scope">
+          <label><input type="radio" name="scope" value="all" checked onchange="scopeChanged()"> everyone on this pc <span>like steam · asks for administrator rights</span></label>
+          <label><input type="radio" name="scope" value="me" onchange="scopeChanged()"> just me <span>no administrator rights</span></label>
+        </div>
         <div class="note" id="installnote"></div>
       </div>
       <!-- uninstall -->
@@ -100,7 +114,7 @@
         <div class="check"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
         <div class="big" id="donetext">weener is installed</div>
         <div class="note" id="donenote">steam is starting. a short guide opens to sign in to epic.</div>
-        <button class="ghost" onclick="send('close')">close</button>
+        <button class="go small" id="doneclose" onclick="send('close')">close</button>
       </div>
       <!-- error -->
       <div class="panel" id="p-error">
@@ -115,11 +129,17 @@
   document.getElementById('bar').addEventListener('mousedown', (e) => { if (e.target.tagName !== 'BUTTON' && e.button === 0) send('drag'); });
   document.addEventListener('contextmenu', (e) => e.preventDefault());
   document.addEventListener('click', (e) => { const a = e.target.closest('a[data-url]'); if (a) { e.preventDefault(); send('open:' + a.dataset.url); } });
+  function scopeChanged() {
+    const all = document.querySelector('input[name=scope]:checked').value === 'all';
+    document.getElementById('go').classList.toggle('admin', all);
+  }
   function show(id) { for (const p of document.querySelectorAll('.panel')) p.classList.toggle('on', p.id === 'p-' + id); }
   // Called from Rust.
   window.weener = {
     setup(o) {
       document.getElementById('installnote').innerHTML = o.note;
+      for (const r of document.querySelectorAll('input[name=scope]')) r.checked = r.value === (o.scope || 'all');
+      scopeChanged();
       if (o.mode === 'uninstall') { document.getElementById('barname').textContent = 'uninstall weener'; show('uninstall'); }
       else show('install');
     },
@@ -131,8 +151,28 @@
       document.getElementById('speed').textContent = speed || '';
       document.getElementById('eta').textContent = eta || '';
     },
-    done(title, note) { document.getElementById('donetext').textContent = title; document.getElementById('donenote').textContent = note; show('done'); },
+    // secs: closes by itself after that many seconds (after an install; user, 2026-12-13: "make it auto close after 5 seconds after installing")
+    done(title, note, secs) {
+      document.getElementById('donetext').textContent = title;
+      document.getElementById('donenote').textContent = note;
+      show('done');
+      const b = document.getElementById('doneclose');
+      let left = Number(secs) || 0;
+      if (!left) return;
+      const tick = () => {
+        if (left <= 0) return send('close');
+        b.textContent = 'close (' + left + ')';
+        left--;
+        setTimeout(tick, 1000);
+      };
+      tick();
+    },
     fail(msg) { document.getElementById('err').textContent = msg; show('error'); },
+    // Windows didn't give administrator rights for "everyone on this pc"
+    denied() {
+      show('install');
+      document.getElementById('installnote').textContent = "windows didn't give administrator rights. try again, or pick \u201cjust me\u201d.";
+    },
     back(mode) { show(mode); },
   };
   send('ready');

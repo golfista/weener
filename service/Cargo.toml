@@ -1,0 +1,12 @@
+[package]
+name = "weener-apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "weener's small Windows service: the Epic games' Installed apps entries for every user"
+
+[dependencies]
+serde_json = "1.0.157"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Services", "Win32_System_Registry"] }

@@ -108,8 +108,22 @@ async function apply(list?: any[]) {
   applying = true;
   try {
     const s: any = await call('settings.get').catch(() => ({}));
-    if (s && (s.freeGames === false || s.freeGamesHideSlop === false)) return;
     if (!store() || typeof store().SetAppsAsHidden !== 'function' || !hiddenLoaded()) return;
+    // switched off: what weener hid is shown again (user, 2026-12-13: "does disabling the option unhide
+    // games"; like "Hide free games you've never played")
+    if (s && s.freeGamesHideSlop === false) {
+      noteUnhidden();
+      const hidden = hiddenByWeener();
+      const back = Object.entries(hidden).map(([app, stored]) => currentId(app, stored));
+      if (back.length) {
+        try {
+          store().SetAppsAsHidden(back, false);
+          write(HIDDEN_KEY, {});
+          console.log(`[weener] free games: hider off, showed ${back.length} game(s) again`);
+        } catch {}
+      }
+      return;
+    }
     noteUnhidden();
     const items: any[] = list || ((await call('free.hideList').catch(() => [])) as any[]);
     const keep = read<string[]>(KEEP_KEY, []);
@@ -140,7 +154,19 @@ async function apply(list?: any[]) {
       if (!it || it.verdict !== 'hide' || keep.includes(it.appName) || hidden[it.appName]) continue;
       const g = epicGameByName(it.appName);
       const appId = g && g.appId;
-      if (!appId || g.installed || played(appId) || isHidden(appId)) continue;
+      if (!appId || g.installed || played(appId)) continue;
+      if (isHidden(appId)) {
+        // hidden by "Hide free games you've never played" first: it's this hider's from now on, so it
+        // follows this switch (unplayedHider.ts leaves games this hider hid alone)
+        const other = read<Record<string, number>>('weener.unplayedHidden', {});
+        if (other[it.appName]) {
+          delete other[it.appName];
+          write('weener.unplayedHidden', other);
+          hidden[it.appName] = appId;
+          write(HIDDEN_KEY, hidden);
+        }
+        continue;
+      }
       toHide.push(appId);
       hidden[it.appName] = appId;
     }
@@ -184,5 +210,11 @@ export function startFreeHider() {
   started = true;
   setTimeout(() => void apply(), 90_000);
   on('free.hideList', (list: any) => void apply(Array.isArray(list) ? list : undefined));
+  let t: any = 0;
+  on('settings.changed', (e: any) => {
+    if (!e || e.key !== 'freeGamesHideSlop') return;
+    clearTimeout(t);
+    t = setTimeout(() => void apply(), 500);
+  });
   setInterval(() => void apply(), 6 * 3600_000);
 }

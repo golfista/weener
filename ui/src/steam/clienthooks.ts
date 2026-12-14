@@ -432,6 +432,15 @@ const actionUserRequestListeners = new Set<Fn>();
 export function emitGameActionUserRequest(actionId: number, gameid: string, actionName: string, request: string, details: string) {
   actionUserRequestListeners.forEach((cb) => cb(actionId, gameid, actionName, request, details));
 }
+const actionShowErrorListeners = new Set<Fn>();
+/**
+ * Raises Steam's launch error for a weener game action, as the client does: `error` "AppError_<n>"
+ * (Steam's EAppUpdateError) opens Steam's own launch error dialog with `details` (e.g. 12 "Not
+ * enough disk space available to update this game (%1$s required)").
+ */
+export function emitGameActionShowError(actionId: number, gameid: string, actionName: string, error: string, details: string) {
+  actionShowErrorListeners.forEach((cb) => cb(actionId, gameid, actionName, error, details));
+}
 const actionEndListeners = new Set<Fn>();
 /** Reports a weener game action's task to Steam, as the client does (`Completed`, `Failed`…). */
 export function emitGameActionTask(actionId: number, appid: number, task: string, files = '0') {
@@ -506,6 +515,17 @@ const wizardListeners = new Set<Fn>();
 /** Sends an InstallMgrInfo to Steam's install dialog (as the Steam client would). */
 export function showInstallWizard(info: any) {
   wizardListeners.forEach((cb) => cb(info));
+}
+
+const confirmUninstallListeners = new Set<Fn>();
+/**
+ * Steam's own uninstall confirm for apps, as the Steam client raises it for steam://uninstall/<id>
+ * (`RegisterForShowConfirmUninstall(appids, bConfirmPassword)`; it ignores that link for a shortcut).
+ * Its OK calls Installs.OpenUninstallWizard, which weener routes to epicd for Epic games.
+ */
+export function showConfirmUninstall(appIds: number[]): boolean {
+  confirmUninstallListeners.forEach((cb) => cb(appIds, false));
+  return confirmUninstallListeners.size > 0;
 }
 
 export function installClientHooks(): string[] {
@@ -606,6 +626,11 @@ export function installClientHooks(): string[] {
       cb(info);
     });
     return { unregister: () => (wizardListeners.delete(cb), reg && reg.unregister && reg.unregister()) };
+  }));
+  ok('Installs.RegisterForShowConfirmUninstall', wrap('Installs', 'RegisterForShowConfirmUninstall', (orig) => (cb: Fn) => {
+    confirmUninstallListeners.add(cb);
+    const reg = orig(cb);
+    return { unregister: () => (confirmUninstallListeners.delete(cb), reg && reg.unregister && reg.unregister()) };
   }));
   ok('Installs.OpenInstallWizard', wrap('Installs', 'OpenInstallWizard', (orig) => (appids: number[], ...rest: any[]) => {
     // Steam passes more than the app list (a second argument since late 2026): always pass
@@ -711,6 +736,11 @@ export function installClientHooks(): string[] {
     actionTaskListeners.add(cb);
     const reg = orig((...a: any[]) => (note('Apps', 'GameActionTask', a.map(String)), cb(...a)));
     return { unregister: () => (actionTaskListeners.delete(cb), reg && reg.unregister && reg.unregister()) };
+  }));
+  ok('Apps.RegisterForGameActionShowError', wrap('Apps', 'RegisterForGameActionShowError', (orig) => (cb: Fn) => {
+    actionShowErrorListeners.add(cb);
+    const reg = orig(cb);
+    return { unregister: () => (actionShowErrorListeners.delete(cb), reg && reg.unregister && reg.unregister()) };
   }));
   ok('Apps.RegisterForGameActionEnd', wrap('Apps', 'RegisterForGameActionEnd', (orig) => (cb: Fn) => {
     actionEndListeners.add(cb);

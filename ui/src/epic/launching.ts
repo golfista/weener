@@ -13,7 +13,7 @@ import { call, on } from '../ipc';
 import { chooseLaunchAccount } from './installs';
 import { openInSteamBrowser } from '../steam/router';
 import { allEpicGames } from './state';
-import { emitGameActionEnd, emitGameActionStart, emitGameActionTaskFor, emitGameActionUserRequest, setEpicLaunchActions } from '../steam/clienthooks';
+import { emitGameActionEnd, emitGameActionShowError, emitGameActionStart, emitGameActionTaskFor, emitGameActionUserRequest, setEpicLaunchActions } from '../steam/clienthooks';
 
 // Steam's EDisplayStatus values (from Steam's own table).
 const LAUNCHING = 1;
@@ -78,6 +78,22 @@ function gameIdFor(appId: number): string {
     if (o && typeof o.GetGameID === 'function') return String(o.GetGameID());
   } catch {}
   return String(appId);
+}
+
+/**
+ * Steam's launch error for an Epic game, the way Steam shows one of its own: a LaunchApp action
+ * that fails with "AppError_<code>" (Steam's EAppUpdateError) and Steam's dialog, e.g. 12 "Not
+ * enough disk space available to update this game (<size> required)".
+ */
+export function showLaunchError(appId: number, code: number, details: string) {
+  const id = nextAction++;
+  const gameid = gameIdFor(appId);
+  emitGameActionStart(id, gameid, 'LaunchApp', 100);
+  emitGameActionShowError(id, gameid, 'LaunchApp', `AppError_${code}`, details);
+  setTimeout(() => {
+    emitGameActionTaskFor(id, gameid, 'LaunchApp', 'Failed', '');
+    emitGameActionEnd(id);
+  }, 500);
 }
 
 function endAction(l: Launch, task: 'Completed' | 'Failed') {

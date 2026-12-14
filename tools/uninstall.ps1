@@ -38,6 +38,21 @@ if (Test-Path $wdir) {
 $linkKey = 'HKCU:\Software\Classes\com.epicgames.launcher'
 $linkCmd = (Get-ItemProperty "$linkKey\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
 if ($linkCmd -and $linkCmd -like '*epicd.exe*uri*') { Remove-Item $linkKey -Recurse -Force; Write-Host 'Epic launcher links handed back to the Epic Games Launcher' }
+# Epic games weener put in Windows (epicd winapps.rs): Installed apps entries, its Start menu
+# shortcuts, and the Epic Games Launcher's entries it hid shown again.
+$u = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+Get-ChildItem $u -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath; if ($p.WeenerAppName) { Remove-Item $_.PSPath -Recurse -Force } elseif ($p.WeenerHid -eq 1) { Remove-ItemProperty $_.PSPath -Name SystemComponent, WeenerHid -ErrorAction SilentlyContinue } }
+Get-ChildItem -LiteralPath (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Steam') -Filter *.url -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -ErrorAction SilentlyContinue) -contains '[weener]' } | Remove-Item -Force
+Remove-Item (Join-Path $wdir 'data\winapps.json') -ErrorAction SilentlyContinue
+# An install for everyone (weener's installer): its service, its folder and the entries for every user
+# (administrator rights needed; without them it says what's left).
+if ((Get-Service weenerapps -ErrorAction SilentlyContinue) -or (Test-Path HKLM:\SOFTWARE\weener)) {
+    sc.exe stop weenerapps | Out-Null; sc.exe delete weenerapps | Out-Null
+    Remove-Item (Join-Path $env:ProgramW6432 'weener') -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue | Where-Object { (Get-ItemProperty $_.PSPath).WeenerAppName } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\weener', 'HKLM:\SOFTWARE\weener' -Recurse -Force -ErrorAction SilentlyContinue
+    if ((Get-Service weenerapps -ErrorAction SilentlyContinue) -or (Test-Path HKLM:\SOFTWARE\weener)) { Write-Warning "weener's service for everyone is still installed: run this as administrator to remove it" }
+}
 $left = @($dll, $wdir) | Where-Object { Test-Path $_ }
 if ($left) { throw "Still present: $($left -join ', ')" }
 Write-Host 'weener is fully removed.'

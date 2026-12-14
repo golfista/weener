@@ -7,7 +7,10 @@
 //! (Spacewar, Valve's test app every Steam account may run), the way Plutonium does: Steam then shows
 //! the person playing it, with Steam's "now playing" notification for friends. It talks to the
 //! `steamclient64.dll` already in the Steam folder (what steam_api does underneath), so no Valve file
-//! is shipped. The helper ends when the launcher process it watches ends (the game closed).
+//! is shipped. It stays only a few seconds (`HOLD_SECS`), long enough for Steam to send its "now
+//! playing" notification (user, 2026-12-14: "it should only start it for like a second and then close
+//! it … so it doesn't report that much playtime into Space War"); the game's own Steam shortcut keeps
+//! showing friends "In non-Steam game" while it runs. It ends sooner if the game closes first.
 //! Settings → weener → "Show Steam friends that I'm playing (as Spacewar)", on by default.
 
 #[cfg(windows)]
@@ -15,6 +18,9 @@ use std::path::Path;
 
 /// Valve's Spacewar.
 pub const APP_ID: u32 = 480;
+/// How long the helper stays connected as Spacewar: Steam has registered the start (and told
+/// friends) by then; only these seconds count as Spacewar play time.
+pub const HOLD_SECS: u32 = 8;
 
 /// The setting (on unless turned off).
 pub fn enabled(data: &std::path::Path) -> bool {
@@ -48,7 +54,7 @@ pub fn run(watch: u32) -> i32 {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
-    use windows_sys::Win32::System::Threading::{INFINITE, OpenProcess, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
 
     let Some(steam) = std::env::current_exe().ok().and_then(|e| e.parent().and_then(Path::parent).map(Path::to_path_buf)) else { return 1 };
     let dll = steam.join("steamclient64.dll");
@@ -93,11 +99,13 @@ pub fn run(watch: u32) -> i32 {
         unsafe { release_pipe(client, pipe) };
         return 6;
     }
-    // until the launcher (the game) ends
+    // a few seconds, or until the launcher (the game) ends if that's sooner
     let h = unsafe { OpenProcess(0x0010_0000 /* SYNCHRONIZE */, 0, watch) };
-    if !h.is_null() {
+    if h.is_null() {
+        std::thread::sleep(std::time::Duration::from_secs(HOLD_SECS as u64));
+    } else {
         unsafe {
-            WaitForSingleObject(h, INFINITE);
+            WaitForSingleObject(h, HOLD_SECS * 1000);
             CloseHandle(h);
         }
     }

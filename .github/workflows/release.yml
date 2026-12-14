@@ -30,7 +30,7 @@ jobs:
       - name: Test and build
         run: |
           cargo test --release -p weener-loader -p epicd
-          cargo build --release -p weener-loader -p epicd
+          cargo build --release -p weener-loader -p epicd -p weener-apps
       - name: Sign
         env:
           WEENER_UPDATE_KEY: ${{ secrets.WEENER_UPDATE_KEY }}

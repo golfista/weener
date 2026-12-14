@@ -13,7 +13,7 @@ import { h, useEffect, useState } from '../h';
 import { call, on } from '../ipc';
 import { steamModules } from '../steam/modules';
 import { emitFriendInviteRollup, emitFriendMessage } from '../steam/clienthooks';
-import { epicDnd, setEpicParty, setEpicRequests, setEpicSelfState, setInEpicParty, updateEpicSelf } from './steamFriendsList';
+import { epicDnd, setEpicParty, setEpicRequests, setEpicSelfState, setInEpicParty, updateEpicSelf, testEpicPlatform } from './steamFriendsList';
 import { epicAway, epicOnline, epicPlayingElsewhere, onEpicPresenceChanged } from './social';
 import { anyEpicGameRunning, onLaunchChanged, runningEpicAppId } from './launching';
 import { epicGame, epicGameByName } from './state';
@@ -683,6 +683,20 @@ on('social.invite', (inv: any) => {
   // An invite is a chat message in Steam: its message sound and the chat window's flash.
   setTimeout(() => epicMessageAlert(fakeAccountId(String(inv.from || ''))), 0);
 });
+
+/**
+ * Testing the toasts (`__weener.testEpicToast(epicId, 'message' | 'invite')`): only Steam's toast from
+ * that Epic friend, as a real message or invite raises it; nothing goes into the chat or to Epic.
+ */
+export function testEpicToast(epicId: string, kind: 'message' | 'invite' = 'message', platform?: string) {
+  if (platform) testEpicPlatform(epicId, platform);
+  const f = friends.find((x) => x.id === epicId);
+  const name = f ? String(f.name || 'Epic friend') : 'Epic friend';
+  const sid = (BigInt('76561197960265728') + BigInt(fakeAccountId(epicId))).toString();
+  if (kind === 'invite') emitFriendMessage(name, 'Invited you to play Fortnite', '', 'weener-epic-invite-test-' + Date.now(), sid);
+  else emitFriendMessage(name, 'weener test message', '', 'weener-epic-test-' + Date.now(), sid);
+  return name;
+}
 
 /** Join: accept the party invite with the EOS token (epicd), then open Fortnite through Steam. */
 function joinInvite(friendId: string) {

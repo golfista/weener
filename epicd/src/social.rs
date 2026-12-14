@@ -56,6 +56,10 @@ struct Shared {
     /// friend id → [{type, name}] linked platforms
     links: HashMap<String, Value>,
     eos: HashMap<String, Value>,
+    /// When each friend's EOS presence last arrived (to tell, after a reconnect, who Epic confirmed).
+    eos_at: HashMap<String, Instant>,
+    /// The account the EOS presence above belongs to (cleared when another account connects).
+    eos_me: String,
 }
 
 /// Steam's offline mode (from the UI): Epic's connections stay down while it is on.
@@ -179,6 +183,12 @@ pub fn raw_presence(id: &str) -> Value {
     shared().lock().unwrap().eos.get(id).cloned().unwrap_or(Value::Null)
 }
 
+/// How many friends have no picture yet (eos.rs refreshes pictures sooner then).
+pub fn friends_without_avatar() -> usize {
+    let s = shared().lock().unwrap();
+    s.names.keys().filter(|id| !s.avatars.contains_key(*id)).count()
+}
+
 pub fn friend_ids() -> Vec<String> {
     shared().lock().unwrap().names.keys().cloned().collect()
 }
@@ -196,20 +206,229 @@ pub fn set_avatars(m: serde_json::Map<String, Value>) {
     let _ = std::fs::write(data_dir().join("social-avatars.json"), serde_json::to_string(&s.avatars).unwrap_or_default());
 }
 
+/// The EOS connection is up or down. Friends' presence is kept through a drop, the way Steam and Epic's
+/// own launcher keep their friends list (user, 2026-12-14: "friends randomly go offline and online
+/// again"): clearing it on every reconnect (each token renewal, each network blip) showed everyone
+/// offline until Epic sent them again. After a reconnect, `eos_resync` drops only the friends Epic
+/// doesn't confirm. Another account's presence is dropped at once.
 pub fn set_eos_connected(on: bool, me: &str) {
     let mut s = shared().lock().unwrap();
+    let was = s.eos_connected;
     s.eos_connected = on;
     if on {
         s.me = me.to_string();
-    } else {
-        s.eos.clear();
+        if s.eos_me != me {
+            s.eos.clear();
+            s.eos_at.clear();
+            s.eos_me = me.to_string();
+        }
+        return;
     }
+    drop(s);
+    if was {
+        eos_down_watch();
+    }
+}
+
+/// The EOS connection dropped: if it's still down after LINK_GRACE, what it said about friends is
+/// dropped (they show offline, each one told), even while the older chat connection (XMPP) stays up
+/// and keeps weener looking connected; otherwise a friend's last status (even "Playing …") stayed
+/// while EOS kept being refused.
+fn eos_down_watch() {
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let generation = GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        let at = Instant::now();
+        while at.elapsed() < LINK_GRACE {
+            std::thread::sleep(Duration::from_millis(500));
+            if shared().lock().unwrap().eos_connected || GEN.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return;
+            }
+        }
+        let gone: Vec<Value> = {
+            let mut s = shared().lock().unwrap();
+            if s.eos_connected {
+                return;
+            }
+            let ids: Vec<String> = s.eos.keys().cloned().collect();
+            s.eos.clear();
+            s.eos_at.clear();
+            ids.iter().map(|id| friend_json(&s, id)).collect()
+        };
+        if gone.is_empty() {
+            return;
+        }
+        log(&format!("social: Epic presence connection down; {} friends' status dropped until it's back", gone.len()));
+        if let Some(st) = STATE.get() {
+            for f in gone {
+                st.emit("social.presence", f);
+            }
+        }
+    });
+}
+
+/// A newer connection makes an older connection's resync stand down.
+static RESYNC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the last friend presence arrived (the first batch after a connect has settled once it's quiet).
+static LAST_PRESENCE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Right after an EOS connection is up: Epic sends the presence of every friend who is online. Once
+/// that first batch has settled, friends whose presence didn't come again went offline while the
+/// connection was down: only those are updated (no full reload, no list re-sort for the others).
+pub fn eos_resync() {
+    let since = Instant::now();
+    let since_ms = now_ms();
+    let generation = RESYNC_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    *LAST_PRESENCE.lock().unwrap() = None;
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            if RESYNC_GEN.load(std::sync::atomic::Ordering::SeqCst) != generation || !shared().lock().unwrap().eos_connected {
+                return; // a newer connection resyncs instead (or this one dropped: the next one will)
+            }
+            let waited = since.elapsed();
+            let quiet = match *LAST_PRESENCE.lock().unwrap() {
+                Some(t) => t.elapsed() > Duration::from_secs(3) && waited > Duration::from_secs(5),
+                None => waited > Duration::from_secs(15),
+            };
+            if quiet || waited > Duration::from_secs(45) {
+                break;
+            }
+        }
+        let mut s = shared().lock().unwrap();
+        let stale: Vec<String> = s.eos.keys().filter(|id| s.eos_at.get(*id).is_none_or(|t| *t < since)).cloned().collect();
+        let confirmed = s.eos.len() - stale.len();
+        for id in &stale {
+            s.eos.remove(id);
+            s.eos_at.remove(id);
+        }
+        let mut gone: Vec<Value> = stale.iter().map(|id| friend_json(&s, id)).collect();
+        // Friends Epic did send again: their parts it didn't send (a game closed meanwhile) go.
+        let mut trimmed: Vec<String> = Vec::new();
+        for (id, p) in s.eos.iter_mut() {
+            if let Some(entries) = p["perNs"].as_array_mut() {
+                let before = entries.len();
+                entries.retain(|e| e["_weenerAt"].as_u64().is_some_and(|t| t >= since_ms));
+                if entries.len() != before {
+                    trimmed.push(id.clone());
+                }
+            }
+        }
+        gone.extend(trimmed.iter().map(|id| friend_json(&s, id)));
+        drop(s);
+        log(&format!("social: presence after connecting: {confirmed} confirmed, {} went offline meanwhile ({:.1} s)", gone.len(), since.elapsed().as_secs_f32()));
+        if let Some(st) = STATE.get() {
+            for f in gone {
+                st.emit("social.presence", f);
+            }
+        }
+    });
+}
+
+/// Whether an error is the network's (no connection, a timeout, a dropped socket), not Epic refusing.
+pub fn is_network_error(e: &str) -> bool {
+    ["URL error", "IO error", "Unable to connect", "timed out", "os error", "Connection", "connect:", "closed", "Tls", "dns"].iter().any(|w| e.contains(w))
+}
+
+/// How long to wait before connecting again after `fails` failures in a row, like Epic's launcher
+/// (min(0.5 s · 2^n, 5 min) ± 20 %): a dropped network comes back within seconds. Epic refusing the
+/// sign-in waits longer (30 s doubling, at most 10 min): no hammering Epic's logins (1.5).
+pub fn retry_after(fails: u32, refused: bool) -> Duration {
+    let n = fails.min(16);
+    let base_ms: u64 = if refused { (30_000u64 << n.saturating_sub(1)).min(600_000) } else { (500u64 << n).min(300_000) };
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let jitter = 0.8 + (nanos % 1000) as f64 / 1000.0 * 0.4;
+    Duration::from_millis((base_ms as f64 * jitter) as u64)
+}
+
+// ---- connection state, like Steam's (no blinking on a short drop) -----------------------------
+/// What the UI was last told: 0 nothing yet, 1 connected, 2 disconnected.
+static SHOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static DOWN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A drop shorter than this (a token renewal, a network blip) isn't shown at all.
+const LINK_GRACE: Duration = Duration::from_secs(30);
+
+fn link_up() -> bool {
+    let s = shared().lock().unwrap();
+    s.connected || s.eos_connected
+}
+
+/// Tells the UI when weener's Epic connection comes up, and when it has been down for LINK_GRACE
+/// (at once for Steam's offline mode, which the person chose). A reconnect within the grace is
+/// silent: before, each one reloaded all friends twice (once per connection, down and up).
+pub fn link_update(state: &State) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if link_up() {
+        if SHOWN.swap(1, SeqCst) != 1 {
+            state.emit("social.changed", json!(true));
+        }
+        return;
+    }
+    if SHOWN.load(SeqCst) == 2 {
+        return;
+    }
+    if offline() {
+        SHOWN.store(2, SeqCst);
+        drop_presence(state);
+        state.emit("social.changed", json!(false));
+        return;
+    }
+    if DOWN_PENDING.swap(true, SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let at = Instant::now();
+        while at.elapsed() < LINK_GRACE && !link_up() && !offline() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        DOWN_PENDING.store(false, SeqCst);
+        if !link_up() && SHOWN.swap(2, SeqCst) != 2 {
+            if let Some(st) = STATE.get() {
+                drop_presence(st);
+                st.emit("social.changed", json!(false));
+            }
+        }
+    });
+}
+
+/// The connection is down for good (past the grace, or Steam's offline mode): what Epic said about
+/// friends can't be trusted any more, so they show offline (each one told) until it's back.
+fn drop_presence(state: &State) {
+    let gone: Vec<Value> = {
+        let mut s = shared().lock().unwrap();
+        let ids: Vec<String> = s.eos.keys().cloned().chain(s.presence.iter().filter(|(_, r)| !r.is_empty()).map(|(id, _)| id.clone())).filter(|id| *id != s.me).collect();
+        s.eos.clear();
+        s.eos_at.clear();
+        s.presence.clear();
+        let mut ids = ids;
+        ids.sort();
+        ids.dedup();
+        ids.iter().map(|id| friend_json(&s, id)).collect()
+    };
+    if !gone.is_empty() {
+        log(&format!("social: Epic connection down; {} friends shown offline until it's back", gone.len()));
+    }
+    for f in gone {
+        state.emit("social.presence", f);
+    }
+}
+
+/// The friends list (names, requests, blocks) changed: the UI reloads it. Carries the connection
+/// state as shown, so a list change never makes a disconnected pill look connected.
+pub fn list_changed(state: &State) {
+    let shown = SHOWN.load(std::sync::atomic::Ordering::SeqCst) == 1 || (SHOWN.load(std::sync::atomic::Ordering::SeqCst) == 0 && link_up());
+    state.emit("social.changed", json!(shown));
 }
 
 /// weener's own status texts (eos.rs `activity_text`): "Online - In Steam", "In Steam",
 /// "Playing <game> on Steam".
 fn is_weener_text(t: &str) -> bool {
     t == "In Steam" || t == "Online - In Steam" || (t.starts_with("Playing ") && t.ends_with(" on Steam"))
+}
+
+/// The Steam game in weener's "Playing <game> on Steam" status text.
+fn steam_game_of(t: &str) -> Option<&str> {
+    t.strip_prefix("Playing ").and_then(|r| r.strip_suffix(" on Steam")).filter(|g| !g.is_empty())
 }
 
 /// A friend's presence from EOS (`presence.v1.UPDATE` payload).
@@ -271,10 +490,48 @@ pub fn eos_presence(state: &State, id: &str, payload: &Value) {
         }
         return;
     }
-    s.eos.insert(id.to_string(), payload.clone());
+    let merged = merge_presence(s.eos.get(id), payload);
+    s.eos.insert(id.to_string(), merged);
+    s.eos_at.insert(id.to_string(), Instant::now());
+    *LAST_PRESENCE.lock().unwrap() = Some(Instant::now());
     let f = friend_json(&s, id);
     drop(s);
     state.emit("social.presence", f);
+}
+
+/// A friend's presence update merged into what weener has. Epic sends friends only the parts that
+/// changed (one `perNs` entry per update: a game's, Epic's general one `_`, …; seen 2026-12-14 when a
+/// second connection of bo's published: two updates in the same second, one entry each), so replacing
+/// the stored presence with each update lost the others: a friend's game status vanished when their
+/// launcher (or weener's other connection) published. Entries are matched by namespace and product;
+/// one that's offline or has no sessions left is removed; an offline friend keeps nothing.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn merge_presence(prev: Option<&Value>, update: &Value) -> Value {
+    if update["status"].as_str() == Some("offline") {
+        return update.clone();
+    }
+    let key = |e: &Value| format!("{}|{}", e["ns"].as_str().unwrap_or(""), e["productId"].as_str().unwrap_or(""));
+    let mut entries: Vec<Value> = prev.and_then(|p| p["perNs"].as_array().cloned()).unwrap_or_default();
+    for e in update["perNs"].as_array().into_iter().flatten() {
+        let k = key(e);
+        entries.retain(|x| key(x) != k);
+        let gone = e["status"].as_str() == Some("offline") || e["conns"].as_array().is_some_and(|c| c.is_empty());
+        if !gone {
+            // (when weener last heard of this entry: a resync drops the ones Epic didn't send again)
+            let mut e = e.clone();
+            e["_weenerAt"] = json!(now_ms());
+            entries.push(e);
+        }
+    }
+    // (at most 16 parts per friend: Epic sends them, but a friend's presence can't grow without end)
+    let extra = entries.len().saturating_sub(16);
+    entries.drain(..extra);
+    let mut out = update.clone();
+    out["perNs"] = Value::Array(entries);
+    out
 }
 
 /// The same message arrives over both Epic chat channels (XMPP and EOS): the same text from the
@@ -424,7 +681,7 @@ pub fn add_friend(state: &State, id: &str) -> Result<Value, String> {
     let (me, token) = active_token(state)?;
     send_req("POST", &format!("{FRIENDS}/{me}/friends/{id}"), &token)?;
     load_friends(state, &me, &token);
-    state.emit("social.changed", json!(true));
+    list_changed(state);
     Ok(json!(true))
 }
 
@@ -433,7 +690,7 @@ pub fn remove_friend(state: &State, id: &str) -> Result<Value, String> {
     let (me, token) = active_token(state)?;
     send_req("DELETE", &format!("{FRIENDS}/{me}/friends/{id}"), &token)?;
     load_friends(state, &me, &token);
-    state.emit("social.changed", json!(true));
+    list_changed(state);
     Ok(json!(true))
 }
 
@@ -467,7 +724,7 @@ pub fn set_nickname(state: &State, id: &str, name: &str) -> Result<Value, String
             s.names.insert(id.to_string(), name.to_string());
         }
     }
-    state.emit("social.changed", json!(true));
+    list_changed(state);
     Ok(json!(true))
 }
 
@@ -476,7 +733,7 @@ pub fn block(state: &State, id: &str, on: bool) -> Result<Value, String> {
     let (me, token) = active_token(state)?;
     send_req(if on { "POST" } else { "DELETE" }, &format!("{FRIENDS}/{me}/blocklist/{id}"), &token)?;
     load_friends(state, &me, &token);
-    state.emit("social.changed", json!(true));
+    list_changed(state);
     Ok(json!(true))
 }
 
@@ -773,23 +1030,7 @@ fn handle(state: &State, me: &str, stanza: &str) {
         drop(s);
         state.emit("social.presence", summary);
     } else if stanza.starts_with("<message") && attr(stanza, "from").is_some_and(|f| f.starts_with("xmpp-admin@")) && inner(stanza, "body").is_some_and(|b| b.contains("friends") || b.contains("Friend")) {
-        // Epic announces friendship changes (a new request, an accepted one…): reload the lists and
-        // tell the UI about new requests to you (Steam's own friend-request notification).
-        let before: Vec<String> = shared().lock().unwrap().incoming.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
-        let st = STATE.get().cloned();
-        std::thread::spawn(move || {
-            let Some(st) = st else { return };
-            if let Ok((me, token)) = active_token(&st) {
-                load_friends(&st, &me, &token);
-                let now: Vec<Value> = shared().lock().unwrap().incoming.clone();
-                let fresh: Vec<Value> = now.iter().filter(|r| r["id"].as_str().is_some_and(|i| !before.iter().any(|b| b == i))).cloned().collect();
-                st.emit("social.changed", json!(true));
-                if !fresh.is_empty() {
-                    log(&format!("social: {} new friend request(s)", fresh.len()));
-                    st.emit("social.friendRequest", json!({ "new": fresh, "count": now.len() }));
-                }
-            }
-        });
+        friendship_changed();
     } else if stanza.starts_with("<message") && attr(stanza, "type").as_deref() == Some("chat") {
         let (Some(from), Some(text)) = (attr(stanza, "from"), inner(stanza, "body")) else { return };
         let (id, _) = bare(&from);
@@ -809,6 +1050,49 @@ fn handle(state: &State, me: &str, stanza: &str) {
     }
 }
 
+/// Epic announced a friendship change (a new request, an accepted or removed friend, a block): the
+/// lists are read again and the UI told about new requests to you (Steam's own friend-request
+/// notification). From Epic's launcher connection (`friends.v1.*`) or the older XMPP notice. Several
+/// notices close together read the lists once.
+pub fn friendship_changed() {
+    static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if PENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let before: Vec<String> = shared().lock().unwrap().incoming.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+    let st = STATE.get().cloned();
+    // At most one read every 10 s (a stream of friend requests sent and cancelled can't push the
+    // account's login toward Epic's rate limits, 1.5).
+    let wait = LAST.lock().unwrap().map_or(Duration::from_millis(800), |t| Duration::from_secs(10).saturating_sub(t.elapsed()).max(Duration::from_millis(800)));
+    std::thread::spawn(move || {
+        std::thread::sleep(wait);
+        *LAST.lock().unwrap() = Some(Instant::now());
+        PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let Some(st) = st else { return };
+        if let Ok((me, token)) = active_token(&st) {
+            load_friends(&st, &me, &token);
+            let now: Vec<Value> = shared().lock().unwrap().incoming.clone();
+            let fresh: Vec<Value> = now.iter().filter(|r| r["id"].as_str().is_some_and(|i| !before.iter().any(|b| b == i))).cloned().collect();
+            list_changed(&st);
+            if !fresh.is_empty() {
+                log(&format!("social: {} new friend request(s)", fresh.len()));
+                st.emit("social.friendRequest", json!({ "new": fresh, "count": now.len() }));
+            }
+        }
+    });
+}
+
+/// Reads the friends list (names, nicknames, requests, blocks) and tells the UI only if it changed.
+pub fn refresh_friends(state: &State, me: &str, token: &str) {
+    let snap = |s: &Shared| (s.names.clone(), s.aliases.clone(), s.blocked.clone(), s.incoming.clone(), s.sent_requests.clone());
+    let before = snap(&shared().lock().unwrap());
+    load_friends(state, me, token);
+    if snap(&shared().lock().unwrap()) != before {
+        list_changed(state);
+    }
+}
+
 /// One friend as the UI shows them: online, away, what they're playing.
 fn friend_json(s: &Shared, id: &str) -> Value {
     let name = s.names.get(id).cloned().unwrap_or_else(|| id.to_string());
@@ -819,13 +1103,20 @@ fn friend_json(s: &Shared, id: &str) -> Value {
         let ns: Vec<&Value> = p["perNs"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
         let game = ns.iter().find(|n| n["status"].as_str().is_some_and(|x| x != "offline") && n["productId"].as_str().is_some());
         let text = game.and_then(|n| n["activity"]["value"].as_str().or(n["props"]["EOS_RichPresence"].as_str())).unwrap_or("").to_string();
+        // Another weener user's "Playing <game> on Steam" is published under Fortnite's product (the
+        // only sign-in that may publish a status), but they're playing that Steam game, not Fortnite:
+        // no Fortnite group, no "friends who play" Fortnite, no Fortnite play time (user, 2026-12-14:
+        // "in the egs game list that is playing fortnite and in the fortnite library tab it shows as
+        // playing the steam game and fortnite").
+        let steam_game = steam_game_of(&text);
+        let game = if is_weener_text(&text) { None } else { game };
         return json!({
             "id": id, "name": name, "alias": s.aliases.get(id), "original": s.originals.get(id), "avatar": s.avatars.get(id), "links": s.links.get(id), "avatarColors": s.avatars.get(id).and_then(|o| crate::avatar::outfit_colors(&data_dir(), o)), "online": online, "away": status == "away",
             // weener's own "Online in Steam" / "Away in Steam" (published under Fortnite's product)
             // isn't playing anything.
-            "playing": online && game.is_some() && !text.is_empty() && text != "In Steam" && text != "Online - In Steam" && !text.ends_with(" in Steam"),
+            "playing": online && (steam_game.is_some() || (game.is_some() && !text.is_empty() && text != "In Steam" && text != "Online - In Steam" && !text.ends_with(" in Steam"))),
             "product": game.and_then(|n| n["productId"].as_str()),
-            "productName": game.and_then(|n| n["props"]["EOS_ProductName"].as_str()),
+            "productName": steam_game.or_else(|| game.and_then(|n| n["props"]["EOS_ProductName"].as_str())),
             // Fortnite's party size ("i3" = 3), shown as "Party of 3" like the launcher's presence.
             "partySize": game.and_then(|n| n["props"]["FortPartySize"].as_str()).and_then(|x| x.trim_start_matches('i').parse::<u32>().ok()),
             // The match's session id: everyone in the same match shares it (none in the lobby).
@@ -860,12 +1151,16 @@ fn session(state: &State, rx: &Receiver<String>) -> Result<(), String> {
         let act = a.active().ok_or("no Epic account")?;
         (act.id.clone(), a.config_dir(&act.id))
     };
-    // A current login: legendary renews it on any call.
-    let _ = state.legendary.run(&cfg, &["status", "--json"]);
-    let user: Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("no login")?;
+    // A current login: legendary renews it on any call (only when it's close to expiring).
+    let read_user = || -> Option<Value> { std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()) };
+    if !read_user().and_then(|u| u["expires_at"].as_str().and_then(crate::eos::chrono_left)).is_some_and(|left| left > 900) {
+        let _ = state.legendary.run(&cfg, &["status", "--json"]);
+    }
+    let user: Value = read_user().ok_or("no login")?;
     let token = user["access_token"].as_str().ok_or("no token")?.to_string();
 
-    load_friends(state, &me, &token);
+    // The friends list: the UI reloads only when it changed (a reconnect no longer reloads it).
+    refresh_friends(state, &me, &token);
 
     let req = tungstenite::ClientRequestBuilder::new(XMPP_URL.parse().map_err(|e| format!("{e}"))?).with_sub_protocol("xmpp");
     let (mut ws, _) = tungstenite::connect(req).map_err(|e| e.to_string())?;
@@ -892,7 +1187,7 @@ fn session(state: &State, rx: &Receiver<String>) -> Result<(), String> {
         s.me = me.clone();
     }
     log("social: connected to Epic's chat service");
-    state.emit("social.changed", json!(true));
+    link_update(state);
 
     let mut last_ping = Instant::now();
     let mut seen = 0;
@@ -913,7 +1208,7 @@ fn session(state: &State, rx: &Receiver<String>) -> Result<(), String> {
             }
             handle(state, &me, &stanza);
         }
-        if offline() {
+        if offline() || crate::eos::ol_active() {
             return Ok(());
         }
         // Switched account: reconnect as the new one.
@@ -965,32 +1260,52 @@ pub fn start(state: Arc<State>) {
         let before = snap(&shared().lock().unwrap());
         load_friends(&st, &me, &token);
         if snap(&shared().lock().unwrap()) != before {
-            st.emit("social.changed", json!(true));
+            list_changed(&st);
         }
     });
     std::thread::spawn(move || {
         let (tx, rx) = channel::<String>();
         shared().lock().unwrap().outgoing = Some(tx);
-        let mut wait = 5;
+        let mut fails = 0;
         loop {
-            while offline() {
+            // (no XMPP while Epic's launcher connection is up: it carries presence, chat and
+            // friendship changes on its own; eos.rs `ol_session`)
+            while offline() || crate::eos::ol_active() {
                 std::thread::sleep(Duration::from_secs(2));
             }
+            let began = Instant::now();
             let r = session(&state, &rx);
-            {
+            // This connection's presences (older Epic clients) end with it: only friends they
+            // showed (EOS has no presence for them) are told, one by one.
+            let changed: Vec<Value> = {
                 let mut s = shared().lock().unwrap();
                 s.connected = false;
+                let only_here: Vec<String> = s.presence.iter().filter(|(id, r)| !r.is_empty() && !s.eos.contains_key(*id)).map(|(id, _)| id.clone()).collect();
                 s.presence.clear();
+                only_here.iter().filter(|id| **id != s.me).map(|id| friend_json(&s, id)).collect()
+            };
+            for f in changed {
+                state.emit("social.presence", f);
             }
-            state.emit("social.changed", json!(false));
-            match r {
-                Ok(()) => wait = 5,
+            link_update(&state);
+            let wait = match r {
+                // A planned end (account switch, Steam offline, Epic launcher's connection taking
+                // over) after a working session, or the takeover at once: no backoff.
+                Ok(()) if crate::eos::ol_active() || began.elapsed() > Duration::from_secs(30) => {
+                    fails = 0;
+                    Duration::from_millis(500)
+                }
+                Ok(()) => {
+                    fails += 1;
+                    retry_after(fails, false)
+                }
                 Err(e) => {
                     log(&format!("social: {e}"));
-                    wait = (wait * 2).min(300);
+                    fails += 1;
+                    retry_after(fails, !is_network_error(&e))
                 }
-            }
-            std::thread::sleep(Duration::from_secs(wait));
+            };
+            std::thread::sleep(wait);
         }
     });
 }
@@ -1015,7 +1330,7 @@ pub fn state_json() -> Value {
     let s = shared().lock().unwrap();
     let mut friends: Vec<Value> = s.names.keys().map(|id| friend_json(&s, id)).collect();
     friends.sort_by(|a, b| b["online"].as_bool().cmp(&a["online"].as_bool()).then_with(|| a["name"].as_str().unwrap_or("").to_lowercase().cmp(&b["name"].as_str().unwrap_or("").to_lowercase())));
-    json!({ "connected": s.connected || s.eos_connected, "eos": s.eos_connected, "me": s.me, "meElsewhere": elsewhere(&s), "party": s.party, "incoming": s.incoming, "outgoing": s.sent_requests, "blocked": s.blocked, "friends": friends })
+    json!({ "connected": s.connected || s.eos_connected, "eos": s.eos_connected, "launcherConnection": crate::eos::ol_active(), "me": s.me, "meElsewhere": elsewhere(&s), "party": s.party, "incoming": s.incoming, "outgoing": s.sent_requests, "blocked": s.blocked, "friends": friends })
 }
 
 /// A conversation's messages, with the friend's open party invites among them (`{ from, at,
@@ -1048,12 +1363,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn weener_users_playing_a_steam_game_arent_playing_fortnite() {
+        assert_eq!(steam_game_of("Playing Hollow Knight: Silksong on Steam"), Some("Hollow Knight: Silksong"));
+        assert_eq!(steam_game_of("Online - In Steam"), None);
+        assert_eq!(steam_game_of("Battle Royale - In Lobby"), None);
+        let mut s = Shared::default();
+        let fortnite = |text: &str| json!({ "status": "online", "perNs": [{ "status": "online", "productId": "prod-fn", "activity": { "value": text }, "props": { "EOS_ProductName": "Fortnite", "EOS_Platform": "WIN" } }] });
+        s.eos.insert("a".into(), fortnite("Playing Hades II on Steam"));
+        s.eos.insert("b".into(), fortnite("Battle Royale - In Lobby"));
+        s.eos.insert("c".into(), fortnite("Online - In Steam"));
+        let a = friend_json(&s, "a");
+        assert_eq!((a["playing"].as_bool(), a["product"].as_str(), a["productName"].as_str()), (Some(true), None, Some("Hades II")));
+        let b = friend_json(&s, "b");
+        assert_eq!((b["playing"].as_bool(), b["product"].as_str()), (Some(true), Some("prod-fn")));
+        let c = friend_json(&s, "c");
+        assert_eq!((c["playing"].as_bool(), c["product"].as_str()), (Some(false), None));
+    }
+
+    #[test]
     fn another_weener_isnt_playing_elsewhere() {
         assert!(is_weener_text("Online - In Steam"));
         assert!(is_weener_text("In Steam"));
         assert!(is_weener_text("Playing Hades II on Steam"));
         assert!(!is_weener_text("Battle Royale - Lobby"));
         assert!(!is_weener_text(""));
+    }
+
+    #[test]
+    fn presence_updates_merge_by_namespace() {
+        let game = json!({ "ns": "fn", "productId": "prod-fn", "status": "online", "activity": { "value": "Battle Royale" }, "conns": [{ "id": "a" }] });
+        let general = json!({ "ns": "_", "status": "online", "conns": [{ "id": "b" }] });
+        let first = merge_presence(None, &json!({ "accountId": "x", "status": "online", "perNs": [game.clone()] }));
+        // the launcher (or another connection) publishing in `_` keeps the game's entry
+        let both = merge_presence(Some(&first), &json!({ "accountId": "x", "status": "online", "perNs": [general.clone()] }));
+        assert_eq!(both["perNs"].as_array().unwrap().len(), 2);
+        // an update with no entries changes only the overall status
+        let away = merge_presence(Some(&both), &json!({ "accountId": "x", "status": "away", "perNs": [] }));
+        assert_eq!(away["perNs"].as_array().unwrap().len(), 2);
+        assert_eq!(away["status"], "away");
+        // the game closing (its entry offline, or no sessions left) removes it
+        let closed = merge_presence(Some(&both), &json!({ "accountId": "x", "status": "online", "perNs": [{ "ns": "fn", "productId": "prod-fn", "status": "offline", "conns": [] }] }));
+        assert_eq!(closed["perNs"].as_array().unwrap().len(), 1);
+        // offline: nothing kept
+        let off = merge_presence(Some(&both), &json!({ "accountId": "x", "status": "offline" }));
+        assert!(off["perNs"].is_null());
+    }
+
+    #[test]
+    fn reconnects_back_off_like_the_launcher() {
+        // a network drop: half a second, then doubling, never past 5 min (±20 %)
+        let first = retry_after(1, false).as_millis();
+        assert!((800..=1200).contains(&first), "{first}");
+        assert!(retry_after(30, false) <= Duration::from_secs(360));
+        // Epic refusing: 30 s first, at most 10 min
+        let refused = retry_after(1, true).as_secs();
+        assert!((24..=36).contains(&refused), "{refused}");
+        assert!(retry_after(30, true) <= Duration::from_secs(720));
+        assert!(is_network_error("connect: IO error: timed out"));
+        assert!(!is_network_error("STOMP error: errors.com.epicgames.common.authentication"));
     }
 
     #[test]

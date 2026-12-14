@@ -47,7 +47,27 @@ fn find_game(state: &State, slug: &str, page_title: &str) -> Option<Value> {
     if t.is_empty() {
         return None;
     }
-    games.iter().find(|g| g["title"].as_str().is_some_and(|x| norm(x) == t)).cloned()
+    if let Some(g) = games.iter().find(|g| g["title"].as_str().is_some_and(|x| norm(x) == t)) {
+        return Some(g.clone());
+    }
+    // An edition's page (".../skull-and-bones--deluxe-edition", "Skull and Bones Deluxe Edition")
+    // for the base game the library lists ("skull-and-bones", "SKULL AND BONES™"): the game whose
+    // store slug, or name, the page's starts with; the longest wins. bo's Skull and Bones claim found
+    // nothing to install (2026-12-13).
+    let mut best: Option<(usize, &Value)> = None;
+    for g in games {
+        let Some(app) = g["appName"].as_str() else { continue };
+        let file = links.join(format!("{}.json", crate::launch::file_name(app)));
+        let gslug = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["store"].as_str().and_then(slug_of));
+        let by_slug = gslug.filter(|s| s.len() >= 4 && slug.starts_with(&format!("{s}-"))).map(|s| s.len());
+        let by_title = g["title"].as_str().map(norm).filter(|x| x.len() >= 4 && t.starts_with(x.as_str())).map(|x| x.len());
+        if let Some(n) = by_slug.max(by_title) {
+            if best.is_none_or(|(m, _)| n > m) {
+                best = Some((n, g));
+            }
+        }
+    }
+    best.map(|(_, g)| g.clone())
 }
 
 const BAR: &str = r#"(function(info){
@@ -167,7 +187,9 @@ fn bar_for(state: &State, url: &str, page_title: &str) -> Option<Value> {
 /// asks epicd (`window.__weenerInstallAsk`, read by the watcher) to bring the new games into
 /// Steam's library and open Steam's install dialog for each.
 const PURCHASE: &str = r#"(function(){
-  if(window.__weenerPurchase)return;window.__weenerPurchase=1;
+  // epicd runs this every few seconds: once it's in, each run just looks again. The page's change
+  // watcher alone missed the box (2026-12-13: loaded, yet the box stayed Epic's).
+  if(window.__weenerPurchaseFix){try{window.__weenerPurchaseFix();}catch(e){}return;}
   function txt(n){return (n&&n.textContent||'').replace(/\s+/g,' ').trim();}
   function fix(){
     // The box: by role when it has one, else the nearest block around its heading that holds
@@ -200,6 +222,7 @@ const PURCHASE: &str = r#"(function(){
     }
   }
   // Epic's pages change all the time: look again at most every 300 ms after a change.
+  window.__weenerPurchaseFix=fix;
   var pending=0;new MutationObserver(function(){if(!pending)pending=setTimeout(function(){pending=0;fix();},300);}).observe(document.documentElement,{childList:true,subtree:true});fix();
 })()"#;
 
@@ -290,10 +313,12 @@ static NEW_GAMES: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> = 
 /// Right after a purchase or claim (Epic's post-purchase box appeared): refresh the library at
 /// once, and again every few seconds until the new games appear (Epic can take a moment), so
 /// they show in Steam's library like a Steam purchase does, without waiting for the hourly check.
-fn find_new_games(state: &Arc<State>) -> Vec<String> {
+fn find_new_games(state: &Arc<State>, page_url: &str, page_title: &str) -> Vec<String> {
     let mut slot = NEW_GAMES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, names)) = slot.as_ref() {
-        if at.elapsed() < Duration::from_secs(60) && !names.is_empty() {
+        // An empty answer counts too: Install pressed after the box's search found nothing new
+        // (already owned) used to run the whole search again.
+        if at.elapsed() < Duration::from_secs(60) {
             return names.clone();
         }
     }
@@ -309,8 +334,13 @@ fn find_new_games(state: &Arc<State>) -> Vec<String> {
     }
     let names = |lib: &Value| -> Vec<(String, bool)> { lib["games"].as_array().into_iter().flatten().filter_map(|g| g["appName"].as_str().map(|a| (a.to_string(), !g["installed"].is_null()))).collect() };
     let before: std::collections::HashSet<String> = names(&crate::rpc::read_library(state)).into_iter().map(|(a, _)| a).collect();
+    // The page's game already in the library (another signed-in account owns it, as with a free game
+    // claimed on a second account): nothing new will appear, so one refresh (it registers the new
+    // owner) is enough; waiting for a new game kept Install on "Opening Steam's install…" for two
+    // minutes (bo's Skull and Bones, 2026-12-13).
+    let already = slug_of(page_url).and_then(|s| find_game(state, &s, page_title)).and_then(|g| g["appName"].as_str().map(str::to_string)).is_some_and(|a| before.contains(&a));
     let mut new: Vec<String> = Vec::new();
-    for i in 0..8 {
+    for i in 0..(if already { 1 } else { 8 }) {
         if i > 0 {
             std::thread::sleep(Duration::from_secs(4));
         }
@@ -330,7 +360,7 @@ fn find_new_games(state: &Arc<State>) -> Vec<String> {
 /// started), then Steam's install dialog for them. A purchase that brings no new game (already
 /// owned) installs the page's game if it isn't.
 fn install_purchased(state: &Arc<State>, page_url: &str, page_title: &str) {
-    let mut new = find_new_games(state);
+    let mut new = find_new_games(state, page_url, page_title);
     if new.is_empty() {
         if let Some(g) = slug_of(page_url).and_then(|s| find_game(state, &s, page_title)) {
             if g["installed"].is_null() {
@@ -410,9 +440,9 @@ pub fn start(state: Arc<State>) {
                     eval(&state, session, PURCHASE);
                     let flags = eval(&state, session, "(function(){var r={ask:window.__weenerInstallAsk||0,bought:window.__weenerPurchased||0};window.__weenerInstallAsk=0;window.__weenerPurchased=0;return r;})()");
                     if flags["bought"].as_f64().unwrap_or(0.0) > 0.0 {
-                        let st = state.clone();
+                        let (st, u, title) = (state.clone(), url.to_string(), t["title"].as_str().unwrap_or_default().to_string());
                         std::thread::spawn(move || {
-                            find_new_games(&st);
+                            find_new_games(&st, &u, &title);
                         });
                     }
                     if flags["ask"].as_f64().unwrap_or(0.0) > 0.0 {

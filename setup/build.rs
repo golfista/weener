@@ -13,8 +13,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WEENER_BIN_DIR");
     // The web installer carries no weener files (it downloads the full installer).
     let web = std::env::var("CARGO_FEATURE_WEB").is_ok();
-    for f in ["epicd.exe", "secur32.dll"] {
-        if web {
+    // weener's small service (service/) is in both: the light setup installs it too.
+    for f in ["epicd.exe", "secur32.dll", "weener-apps.exe"] {
+        if web && f != "weener-apps.exe" {
             std::fs::write(out.join(f), b"").unwrap();
             continue;
         }

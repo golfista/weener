@@ -5,6 +5,81 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.0-alpha, 14 december 2026
+
+versions are written the usual way from now on: 0.12.0-alpha, then 0.12.1-alpha, … (it was alpha0.11.00).
+
+### epic friends
+- **epic friends now use epic launcher's own connection**, the one that doesn't drop when fortnite signs in, for your
+  friends, chat and invites; a small second connection only shows "online - in steam" to your friends while you're not
+  in a game.
+- **epic friends stop blinking offline**: weener keeps your epic friends' status through a dropped or renewed
+  connection, the way steam and epic's launcher do, and only friends epic says went offline change. a short drop
+  isn't shown at all, and weener reconnects within a second after renewing its epic sign-in (it waited 10 seconds),
+  and within seconds after a network drop.
+  while you're really offline (steam's offline mode, or epic unreachable for more than 30 seconds) your friends show
+  offline, as before.
+- **epic friends stay live while you play**: when fortnite's own sign-in ends weener's epic connection mid-game, weener
+  reconnects within seconds the way epic's launcher does (no fortnite sign-in), so your epic friends, chat and invites
+  keep updating in game (they all went offline before), and your fortnite status stays visible to your friends.
+- reconnecting to epic takes about 2 seconds instead of 5–15.
+- epic friends playing a game while epic's launcher (or another app of theirs) is open now show the game; they showed
+  just "online" whenever the launcher updated their status.
+- **epic friends inside big picture's friends panel**: they're now a fifth tab, with the epic logo, after favorites,
+  friends, groups and chats in steam's own friends panel (L1/R1 get there), instead of a separate quick access tab.
+  an epic friend's chat opens in the same chat pane as a steam friend's, and an epic message opened from
+  notifications goes straight to it.
+- opening an epic chat clears the new-message dot on that friend's notifications, as a steam friend's.
+- big picture's notifications list shows an epic friend's platform icon (playstation, xbox, switch, phone, or epic on a
+  pc) on their messages, like the pop-ups.
+- after leaving big picture, opening an epic chat on the desktop works again without restarting steam.
+
+### windows, like steam
+- **epic games in windows, like steam's games**: each installed epic game is in windows' installed apps (name, icon,
+  publisher, folder) and gets a start menu shortcut, so windows search finds it (steam's install dialog tick decides,
+  on by default). its uninstall in windows opens steam's own uninstall confirm. the shortcut and the entry go when the
+  game is uninstalled; the epic games launcher's old entry for the same game is hidden meanwhile, so its uninstall
+  can't delete the files behind weener's back. weener's uninstaller removes them all.
+- **install for everyone, like steam**: weener's setup asks "everyone on this pc" (picked, with windows' admin shield on
+  the button) or "just me" (no administrator rights). for everyone, weener and your epic games are in installed apps for
+  every user: a small weener service (weener-apps.exe in program files) writes their entries; it runs only for a few
+  seconds when a game installs or uninstalls, then stops. a "just me" install can switch later: steam settings → weener
+  → advanced → install for everyone. removing an install for everyone asks for administrator rights.
+
+### free games
+- exploring new ways of claiming free games.
+
+### signed programs
+- weener's programs and installers are now code-signed, so windows shows who made them instead of an unknown
+  publisher.
+
+### disk space, like steam's
+- epic downloads hold the space they still need while they download, the way steam sets its downloads' space aside,
+  so a steam download started meanwhile can't take it and leave the epic one failing halfway.
+- a game that doesn't fit shows steam's own "not enough free disk space" in downloads, and waits: it starts again by
+  itself once the drive has room (or with steam's retry). a drive that fills up halfway stops the download right away
+  instead of letting it carry on broken.
+- with one steam library, steam's install dialog now shows up when the game doesn't fit ("not enough space"), as
+  steam's does, instead of starting a download that can't finish.
+- play on a game whose update doesn't fit shows steam's "not enough disk space available to update this game".
+- copies from another pc on your network no longer start when the drive can't hold them.
+- uninstalling a game while it updates stops the update right away instead of finishing it first.
+
+### also
+- **uninstall weener from steam**: steam settings → weener → advanced → uninstall weener (asks first, then runs
+  weener's own uninstaller).
+- the setup guide's last page says "all set" with a check, the creator code page is tidier, and the steamgriddb page
+  says why it's needed (pictures for epic games and games from other stores that aren't on steam).
+- weener's settings are saved in one step: an epicd stopped mid-save could empty them (the setup guide came back and
+  the steamgriddb key was gone).
+- after a claim or a purchase, epic's "ready to install" box on its store pages turns into weener's install button
+  every time (it sometimes stayed epic's), finds the game on edition pages (a deluxe edition installs the game you
+  have), and opens steam's install dialog right away for a game already on one of your accounts.
+- hiding free games has its own switches; it no longer stops when claiming is turned off.
+- the installer closes itself 5 seconds after it finishes.
+
+---
+
 ## alpha0.11.00 (0.11.0-alpha), 13 december 2026
 
 ### free games, claimed for you

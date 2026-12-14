@@ -157,6 +157,27 @@ export function epicInstallSize(appId: number): number {
 
 /** The overview with another display status for this component only (Launching, Stopping…). */
 const statusViews = new WeakMap<object, Map<number, any>>();
+/**
+ * "Switch" on Steam's action button (user, 2026-12-08). Steam's button is a MobX observer: from its
+ * second render on, React calls the reactive render MobX fixed on the instance, never weener's class
+ * override, and Steam's newer builds take the label from a string compiled into its code, so the
+ * LocalizationManager swap in that override reached only the first render (seen 2026-12-13: BORROW).
+ * Instead: Steam's render first reads `selected_per_client_data` of the overview it got; when that is
+ * weener's Switch view, the label element (Steam's `{ text, remoteText, showThrobber }` component)
+ * that same render creates says "Switch".
+ */
+let switchRenderAt = 0;
+export const switchLabelPatch: JsxPatch = {
+  id: 'epic-switch-label',
+  apply(type, props, key, create) {
+    if (!switchRenderAt || typeof type !== 'function' || !props || typeof props.text !== 'string' || !props.text || !('showThrobber' in props)) return;
+    const fresh = performance.now() - switchRenderAt < 50;
+    switchRenderAt = 0;
+    if (!fresh) return;
+    return create(type, { ...props, text: 'Switch' }, key);
+  },
+};
+
 export function displayStatusView(overview: any, status: number): any {
   let m = statusViews.get(overview);
   if (!m) statusViews.set(overview, (m = new Map()));
@@ -167,6 +188,7 @@ export function displayStatusView(overview: any, status: number): any {
       get(target, prop, receiver) {
         if (prop === 'per_client_data') return pcd;
         if (prop === 'display_status') return status;
+        if (prop === 'selected_per_client_data' && status === AVAIL_TO_BORROW) switchRenderAt = performance.now();
         return Reflect.get(target, prop, receiver);
       },
     });

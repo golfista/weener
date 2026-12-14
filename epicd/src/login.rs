@@ -363,7 +363,8 @@ pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)
         }
     }
     let _clear = Clear;
-    let mut last_fallback = Instant::now() - Duration::from_secs(10);
+    // None = may run at once (Instant::now() - 10 s panics on a PC up for under 10 s; see eos.rs).
+    let mut last_fallback: Option<Instant> = None;
     let mut terms_seen: std::collections::HashSet<String> = Default::default();
     let mut terms_shown = false;
     let deadline = Instant::now() + timeout;
@@ -416,10 +417,10 @@ pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)
             return Err(ABANDONED.into());
         }
         // The code page isn't a target, but Steam's browser is on it: read it with its session.
-        let fallback = if found.is_none() && last_fallback.elapsed() > Duration::from_secs(2) {
+        let fallback = if found.is_none() && last_fallback.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             match ui_url.as_deref().filter(|u| u.starts_with(REDIRECT_PREFIX)) {
                 Some(u) => {
-                    last_fallback = Instant::now();
+                    last_fallback = Some(Instant::now());
                     redirect_with_browser_session(cdp, u)
                 }
                 None => None,

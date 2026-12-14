@@ -144,6 +144,18 @@ pub fn main(url: &str) -> i32 {
                 open_steam(&weener_dir, &format!("steam://nav/games/details/{app_id}"));
                 return 0;
             }
+            if action == "uninstall" {
+                // From Windows' Installed apps (winapps.rs): Steam's own uninstall confirm, shown by
+                // weener's UI once Steam is up (epicd reads the request).
+                if !game["installed"].is_null() {
+                    let dir = data.join("launch");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(dir.join("uninstall.txt"), &app_name);
+                    log(&format!("epic link: uninstall {app_name} asked for"));
+                }
+                open_steam(&weener_dir, "steam://open/main");
+                return 0;
+            }
             if action == "install" || game["installed"].is_null() {
                 // Steam's own install flow (weener's install dialog for Epic games).
                 open_steam(&weener_dir, &format!("steam://install/{app_id}"));

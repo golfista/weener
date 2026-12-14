@@ -1,10 +1,12 @@
 [workspace]
-members = ["loader", "loader/linux", "loader/coexist-test", "epicd", "setup"]
+members = ["loader", "loader/linux", "loader/coexist-test", "epicd", "setup", "service"]
+exclude = ["claimer"]
 resolver = "3"
 
 [workspace.package]
-# weener alpha0.11.00 (the label shown to people; the same version in semver form).
-version = "0.11.0-alpha"
+# weener 0.12.0-alpha (from 0.12.0-alpha on, shown as is; user, 2026-12-14: "we are doing versions now
+# as normally required, 0.12.1 for example", "i mean it still alpha").
+version = "0.12.0-alpha"
 edition = "2024"
 license = "GPL-3.0-only"
 

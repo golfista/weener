@@ -68,6 +68,14 @@ pub struct Job {
     /// to have afterwards. Runs as an update of the installed game, like a Steam DLC download.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_tags: Option<Vec<String>>,
+    /// Steam's EAppUpdateError for the failure shown in Downloads (12 "Not enough free disk
+    /// space", space.rs); 0 = none (the UI shows other failures as before).
+    pub error_code: u32,
+    /// Waiting for disk space: the bytes the drive needs free before the job starts again by itself.
+    pub space_needed: u64,
+    /// The folder that holds the game's folder (where its space is checked and held).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_dir: Option<String>,
     #[serde(skip)]
     pid: Option<u32>,
 }
@@ -145,6 +153,9 @@ pub fn new_job(app_name: &str, title: &str, app_id: u64, account: &str, kind: &s
         phase: String::new(),
         pid: None,
         install_tags: None,
+        error_code: 0,
+        space_needed: 0,
+        space_dir: None,
     }
 }
 
@@ -191,7 +202,13 @@ fn load_history(state: &State) {
 /// Starts the queue worker (once).
 pub fn start_worker(state: Arc<State>) {
     load_history(&state);
+    crate::space::clean_up(&state);
+    let mut last_space_check = std::time::Instant::now();
     std::thread::spawn(move || loop {
+        if last_space_check.elapsed() >= Duration::from_secs(10) {
+            last_space_check = std::time::Instant::now();
+            retry_when_room(&state);
+        }
         let next = {
             let q = state.jobs.lock().unwrap();
             if q.jobs.iter().any(|j| j.state == "running") { None } else { q.jobs.iter().find(|j| j.state == "queued").map(|j| j.id) }
@@ -211,6 +228,8 @@ fn run_job(state: &Arc<State>, id: u64) {
     let Some(job) = with_job(state, id, |j| {
         j.state = "running".into();
         j.error = None;
+        j.error_code = 0;
+        j.space_needed = 0;
         if j.started_at == 0 {
             j.started_at = crate::accounts::now();
         }
@@ -222,10 +241,18 @@ fn run_job(state: &Arc<State>, id: u64) {
     log(&format!("job {} {} {} started", job.id, job.kind, job.app_name));
 
     let cfg = state.accounts.lock().unwrap().config_dir(&job.account);
+    let installed = crate::rpc::read_library(state)["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(job.app_name.as_str()))).map(|g| g["installed"].clone()).unwrap_or(Value::Null);
     if job.kind == "update" {
-        let from = crate::rpc::read_library(state)["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(job.app_name.as_str()))).and_then(|g| g["installed"]["version"].as_str().map(str::to_string));
+        let from = installed["version"].as_str().map(str::to_string);
         with_job(state, id, |j| j.from_version = from);
     }
+    // Where its space is checked and held (space.rs): the folder that holds the game's folder.
+    let space_dir = match job.kind.as_str() {
+        "install" => job.base_path.clone(),
+        "update" | "repair" => installed["path"].as_str().and_then(|p| std::path::Path::new(p).parent()).map(|p| p.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    with_job(state, id, |j| j.space_dir = space_dir);
     // Steam's local network game transfer: the files other PCs here have of the build are copied
     // first and legendary downloads only the rest (lan.rs), for installs and updates alike.
     if (job.kind == "install" || job.kind == "update") && job.install_tags.is_none() {
@@ -313,6 +340,10 @@ fn run_job(state: &Arc<State>, id: u64) {
                 crate::rpc::refresh_library_async(state.clone());
                 return;
             }
+            // a download stopped by this uninstall (drop_for_uninstall) left legendary's list of
+            // finished files: they're gone now, a later install must not skip them
+            let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, &job.app_name));
+            let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, &job.app_name).with_extension("repair"));
             args.extend(["uninstall".into(), job.app_name.clone(), "--skip-uninstaller".into(), "--keep-files".into()]);
         }
         "move" => {
@@ -418,6 +449,12 @@ fn run_job(state: &Arc<State>, id: u64) {
     }
     let Run { tail, mut last_err, exit_ok, code } = run;
 
+    // removed from Steam's Downloads (or stopped by an uninstall) while it ran: nothing to record
+    if with_job(state, id, |_| ()).is_none() {
+        log(&format!("job {id} stopped and removed"));
+        publish(state);
+        return;
+    }
     let paused = with_job(state, id, |j| j.state == "paused").unwrap_or(false);
     if paused {
         log(&format!("job {id} paused"));
@@ -522,11 +559,29 @@ fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::
         .stderr(Stdio::piped())
         .spawn();
     let mut child = child.map_err(|e| format!("couldn't start legendary: {e}"))?;
-    with_job(state, id, |j| j.pid = Some(child.id()));
-    // stdout is small for these commands; drain it so legendary never blocks on it.
-    if let Some(out) = child.stdout.take() {
-        std::thread::spawn(move || for _ in BufReader::new(out).lines() {});
-    }
+    let pid = child.id();
+    let (app, space_dir) = with_job(state, id, |j| {
+        j.pid = Some(pid);
+        (j.app_name.clone(), j.space_dir.clone())
+    })
+    .unwrap_or_default();
+    // stdout is small for these commands; drained so legendary never blocks on it. Its install
+    // check prints its refusals there (" ! Failure: Not enough available disk space! …").
+    let failures = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let out_reader = child.stdout.take().map(|out| {
+        let failures = failures.clone();
+        std::thread::spawn(move || {
+            for raw in BufReader::new(out).split(10u8).map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&raw).trim().to_string();
+                if line.starts_with("! Failure:") {
+                    failures.lock().unwrap().push(line.trim_start_matches("! Failure:").trim().to_string());
+                }
+            }
+        })
+    });
+    // The space legendary still has to write, held while it downloads (space.rs).
+    let reserve = space_dir.as_deref().map(|d| crate::space::Reserve::new(state, std::path::Path::new(d), &app));
+    let (mut install_size, mut unchanged, mut writing, mut full) = (0u64, 0u64, false, false);
     let mut last_publish = std::time::Instant::now();
     let mut last_err = String::new();
     // The last lines legendary printed, logged when a job fails without an ERROR line.
@@ -545,6 +600,24 @@ fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::
                 last_err = line.clone();
             }
             parse_progress(&mut part, &line);
+            if let Some(r) = &reserve {
+                crate::space::analysis(&line, &mut install_size, &mut unchanged);
+                // only once legendary's own space check has passed (holding space before it would
+                // make legendary refuse)
+                if !writing && line.contains("= Progress:") {
+                    writing = true;
+                    r.start(install_size.saturating_sub(unchanged));
+                }
+                r.written(part.written_bytes);
+            }
+            // legendary carries on after a failed write; the drive is full: stop it now.
+            if !full && crate::space::is_write_full(&line) {
+                full = true;
+                let left = reserve.as_ref().map(|r| r.still_to_write()).filter(|&n| n > 0).unwrap_or_else(|| part.total_bytes.saturating_sub(part.written_bytes));
+                log(&format!("job {id}: the drive filled up during the download ({line}); stopping"));
+                out_of_space(state, id, left, "Not enough free disk space: the drive filled up during the download".into());
+                kill_tree(pid);
+            }
             with_job(state, id, |j| {
                 if base == (0, 0) {
                     parse_progress(j, &line);
@@ -566,7 +639,59 @@ fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::
         }
     }
     let status = child.wait();
+    if let Some(t) = out_reader {
+        let _ = t.join();
+    }
+    drop(reserve);
+    let failures = std::mem::take(&mut *failures.lock().unwrap());
+    if !failures.is_empty() {
+        log(&format!("job {id}: legendary refused: {}", failures.join(" | ")));
+        last_err = failures.join("; ");
+    }
+    if let Some(need) = failures.iter().find_map(|f| crate::space::refusal_need(f)) {
+        out_of_space(state, id, need, format!("Not enough free disk space ({})", failures.iter().find(|f| f.contains("disk space")).map(|f| f.trim_start_matches("Not enough available disk space!").trim().to_string()).unwrap_or_default()));
+    }
     Ok(Run { tail, last_err, exit_ok: status.as_ref().map(|s| s.success()).unwrap_or(false), code: status.ok().and_then(|s| s.code()) })
+}
+
+/// The drive can't take the rest: Steam's "Not enough free disk space" (EAppUpdateError 12); the
+/// job waits, paused, and starts again by itself once the drive has `need` bytes free (or with
+/// Steam's Resume). legendary's resume file keeps what was already written.
+fn out_of_space(state: &State, id: u64, need: u64, msg: String) {
+    with_job(state, id, |j| {
+        if j.state == "running" {
+            j.state = "paused".into();
+            j.error = Some(msg);
+            j.error_code = crate::space::ERR_DISK_FULL;
+            j.space_needed = need;
+            j.net_bps = 0;
+            j.disk_bps = 0;
+        }
+    });
+    log(&format!("job {id}: waiting for {} MB of free disk space", need / 1_000_000));
+    publish(state);
+}
+
+/// Jobs waiting for disk space start again once their drive has the room.
+fn retry_when_room(state: &State) {
+    let waiting: Vec<(u64, u64, String, String)> = state.jobs.lock().unwrap().jobs.iter().filter(|j| j.state == "paused" && j.error_code == crate::space::ERR_DISK_FULL).filter_map(|j| Some((j.id, j.space_needed, j.space_dir.clone()?, j.app_name.clone()))).collect();
+    let mut changed = false;
+    for (id, need, dir, app) in waiting {
+        let free = crate::space::free(state, std::path::Path::new(&dir));
+        if free >= need.saturating_add(crate::space::RETRY_MARGIN) {
+            log(&format!("disk space: {app} has room now ({} MB free); starting again", free / 1_000_000));
+            with_job(state, id, |j| {
+                j.state = "queued".into();
+                j.error = None;
+                j.error_code = 0;
+                j.space_needed = 0;
+            });
+            changed = true;
+        }
+    }
+    if changed {
+        publish(state);
+    }
 }
 
 /// Copies a game folder to another drive, updating the job's progress (bytes written).
@@ -725,6 +850,8 @@ pub fn resume(state: &State, app_id: u64) {
     if let Some(j) = state.jobs.lock().unwrap().jobs.iter_mut().find(|j| j.app_id == app_id && (j.state == "paused" || j.state == "error" || j.state == "scheduled")) {
         j.state = "queued".into();
         j.error = None;
+        j.error_code = 0;
+        j.space_needed = 0;
     }
     publish(state);
 }
@@ -743,6 +870,27 @@ pub fn remove(state: &State, app_id: u64) {
         kill_tree(pid);
     }
     publish(state);
+}
+
+/// Uninstalling a game stops what its other jobs were doing first, as Steam's uninstall does
+/// with a running update: the download (or one waiting for disk space) is dropped at once instead
+/// of finishing before the uninstall, and nothing starts it again afterwards.
+pub fn drop_for_uninstall(state: &State, app_name: &str) {
+    let pids: Vec<u32> = {
+        let mut q = state.jobs.lock().unwrap();
+        let mut pids = Vec::new();
+        for j in q.jobs.iter_mut().filter(|j| j.app_name == app_name && j.kind != "uninstall" && j.state != "done" && j.state != "error") {
+            if j.state == "running" {
+                pids.extend(j.pid.take());
+            }
+            j.state = "paused".into(); // so its runner doesn't record it as failed
+        }
+        q.jobs.retain(|j| !(j.app_name == app_name && j.kind != "uninstall" && j.state == "paused"));
+        pids
+    };
+    for pid in pids {
+        kill_tree(pid);
+    }
 }
 
 /// Moves a queued job by `delta` places (negative = towards the front).

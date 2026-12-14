@@ -8,6 +8,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod accounts;
+mod addon;
 mod avatar;
 mod cloud;
 mod crash;
@@ -43,6 +44,7 @@ mod login;
 mod rpc;
 mod state;
 mod social;
+mod olsocial;
 mod storepage;
 mod update;
 mod wallet;
@@ -50,6 +52,10 @@ mod uri;
 mod sac;
 mod sgdb;
 mod steamas;
+mod steamscope;
+mod space;
+mod winapps;
+mod winapps_entry;
 mod sys;
 
 use std::fs::File;
@@ -68,16 +74,22 @@ use serde_json::{Value, json};
 use cdp::Cdp;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The version as weener shows it: "alpha0.11.00" for 0.11.0-alpha (user, 2026-12-09).
+/// The version as weener shows it: as is from 0.12.0-alpha on (user, 2026-12-14: "we are doing
+/// versions now as normally required, 0.12.1 for example", "i mean it still alpha"); older ones in
+/// their old form, "alpha0.11.00".
 pub fn version_label() -> String {
     label_of(VERSION)
 }
 
-/// "0.10.1-alpha" → "alpha0.10.01" (the label people see).
+/// "0.12.1-alpha" stays "0.12.1-alpha"; an older "0.10.1-alpha" → "alpha0.10.01" (its label then).
 pub fn label_of(version: &str) -> String {
     let (num, pre) = version.split_once('-').unwrap_or((version, ""));
     let mut p = num.split('.');
     let (a, b, c) = (p.next().unwrap_or("0"), p.next().unwrap_or("0"), p.next().unwrap_or("0"));
+    let old = (a.parse::<u64>().unwrap_or(0), b.parse::<u64>().unwrap_or(0)) < (0, 12);
+    if pre.is_empty() || !old {
+        return version.to_string();
+    }
     format!("{pre}{a}.{b}.{:0>2}", c)
 }
 const UI_BUNDLE: &str = include_str!("../../ui/dist/weener.js");
@@ -149,9 +161,9 @@ fn main() {
         if let Some(logs) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("logs").join("launch.log"))) {
             let _ = LOG_PATH.set(logs);
         }
-        log(&format!("steam-as: showing friends you're in game as Spacewar (app {}) while the game runs", steamas::APP_ID));
+        log(&format!("steam-as: telling Steam friends you're in game (Spacewar, app {}, for {} s)", steamas::APP_ID, steamas::HOLD_SECS));
         let code = steamas::run(pid);
-        log(&format!("steam-as: ended ({})", match code { 0 => "game closed", 2 => "couldn't load Steam's steamclient64.dll", 4 => "Steam's client interface missing", 5 | 6 => "Steam didn't accept the connection", _ => "error" }));
+        log(&format!("steam-as: ended ({})", match code { 0 => "done", 2 => "couldn't load Steam's steamclient64.dll", 4 => "Steam's client interface missing", 5 | 6 => "Steam didn't accept the connection", _ => "error" }));
         std::process::exit(code);
     }
     // `epicd uri <link>`: an Epic launcher link (com.epicgames.launcher://…), see uri.rs.
@@ -300,6 +312,18 @@ fn main() {
         log(&format!("eos launcher test: {}", match &r { Ok(()) => "done".to_string(), Err(e) => format!("failed: {e}") }));
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
+    // `epicd social-ol-test <account folder> [seconds] [hybrid]` (user-approved 2026-12-14): Epic's launcher's
+    // own social connection, listen only; message types and counts go to <weener>\logs\social-ol-test.log.
+    if argv.get(1).map(String::as_str) == Some("social-ol-test") {
+        let cfg = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
+        if let Some(logs) = cfg.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|w| w.join("logs").join("social-ol-test.log")) {
+            let _ = LOG_PATH.set(logs);
+        }
+        let secs = argv.get(3).and_then(|s| s.parse().ok()).unwrap_or(90);
+        let r = olsocial::listen_test(&cfg, secs, argv.get(4).map(String::as_str) == Some("hybrid"));
+        log(&format!("social-ol test: {}", match &r { Ok(()) => "done".to_string(), Err(e) => format!("failed: {e}") }));
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
     // `epicd eos-idtoken-test <account folder>` (user-approved test, 2026-12-10): the launcher's EOS
     // sign-in with `scope=openid` added, to see whether Epic returns an ID token (for the stats
     // service's player check); status codes and the ID token's claim names go to
@@ -435,6 +459,7 @@ fn main() {
     // New library art from weener's art server (art.rs).
     art::start_watch(state.clone());
     freegames::start(state.clone());
+    addon::start(state.clone());
     // Epic launcher links open through weener (user, 2026-12-08).
     uri::register();
     storepage::start(state.clone());
@@ -709,6 +734,9 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "alpha0.11.00");
+        assert_eq!(super::version_label(), "0.12.0-alpha");
+        assert_eq!(super::label_of("0.12.1-alpha"), "0.12.1-alpha");
+        assert_eq!(super::label_of("1.0.0"), "1.0.0");
+        assert_eq!(super::label_of("0.11.0-alpha"), "alpha0.11.00");
     }
 }

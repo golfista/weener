@@ -30,6 +30,12 @@ const OLD_INNO_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall
 
 static EPICD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/epicd.exe"));
 static LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/secur32.dll"));
+/// weener's small service for installs for everyone (service/): in both setups.
+static SERVICE_EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/weener-apps.exe"));
+/// Its name (epicd winapps.rs starts it).
+const SERVICE: &str = "weenerapps";
+/// This install is for everyone on the PC (the choice on the install page).
+static ALL_USERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LICENSE: &[u8] = include_bytes!("../../LICENSE");
 static NOTICE: &[u8] = include_bytes!("../../NOTICE");
 static ICON: &[u8] = include_bytes!("../../installer/weener.ico");
@@ -97,27 +103,68 @@ fn main() {
         .find(|w| w[0] == "--steam")
         .map(|w| std::path::PathBuf::from(&w[1]))
         .filter(|p| p.join("steam.exe").exists())
-        .or_else(sys::steam_dir);
-    // Steam's folder is normally writable by its user; when it isn't, ask Windows for admin once.
-    if let Some(dir) = steam.as_ref() {
-        if !writable(dir) && !std::env::args().any(|a| a == "--elevated") {
-            let mut args: Vec<String> = std::env::args().skip(1).collect();
-            args.push("--elevated".into());
-            if !args.iter().any(|a| a == "--steam") {
-                args.push("--steam".into());
-                args.push(dir.to_string_lossy().into_owned());
-            }
-            if sys::run_as_admin(&std::env::current_exe().unwrap_or_default(), &args) {
-                return;
-            }
+        .or_else(sys::steam_dir)
+        // the folder's own capitals (Steam records its path in lower case): shown in Installed apps
+        .map(|p| std::fs::canonicalize(&p).ok().map(|c| PathBuf::from(c.to_string_lossy().trim_start_matches(r"\\?\").to_string())).filter(|c| c.join("steam.exe").exists()).unwrap_or(p));
+    // Removing an install for everyone needs administrator rights (its entries and service are the
+    // PC's); a "just me" one doesn't.
+    if mode == Mode::Uninstall && !demo() && sys::machine_install() && !sys::is_admin() && !std::env::args().any(|a| a == "--elevated") {
+        if !elevate(steam.as_deref(), &[]) {
+            sys::message("weener is installed for everyone on this pc, so removing it needs administrator rights. nothing was changed.");
         }
+        return;
+    }
+
+    // Testing the elevation without installing: `--check-elevation <file>` (after the step above)
+    // writes whether it has admin, the account and AppData it was handed, and whether it can write
+    // and remove an entry for every user (HKLM) and a value in the person's own hive.
+    if let Some(out) = arg_value("--check-elevation") {
+        let _ = std::fs::write(out, sys::check_elevation());
+        return;
+    }
+
+    // weener's service alone, by the installer's own steps (`--service install|remove --out <file>`):
+    // developer installs (tools\install.ps1 -Dev has no installer) and testing. Asks for
+    // administrator rights like the installer.
+    if let Some(what) = arg_value("--service") {
+        if !sys::is_admin() && !std::env::args().any(|a| a == "--elevated") {
+            if !elevate(steam.as_deref(), &[]) {
+                sys::message("setting up weener's service needs administrator rights. nothing was changed.");
+            }
+            return;
+        }
+        let result = match (what.as_str(), steam.as_deref()) {
+            ("install", Some(dir)) => install_service(dir).map(|()| "service installed".to_string()),
+            // weener → Advanced → Install for everyone on this PC (user, 2026-12-14: "add an option in
+            // advanced settings in weener to upgrade to all users"): what the install page's "everyone
+            // on this pc" adds to a "just me" install
+            ("upgrade", Some(dir)) => install_service(dir).map(|()| {
+                let weener = dir.join("weener");
+                let record: serde_json::Value = std::fs::read(weener.join("install.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+                let version = record["version"].as_str().unwrap_or(VERSION).to_string();
+                let size = |f: &str| std::fs::metadata(weener.join(f)).map(|m| m.len()).unwrap_or(0);
+                let size_kb = (size("epicd.exe") + size("legendary.exe") + std::fs::metadata(dir.join("secur32.dll")).map(|m| m.len()).unwrap_or(0)) / 1024;
+                sys::write_uninstall_entry(true, UNINSTALL_KEY, &version, &weener, &weener.join("weener-uninstall.exe"), size_kb as u32);
+                sys::delete_user_key(UNINSTALL_KEY);
+                "installed for everyone".to_string()
+            }),
+            ("remove", _) => {
+                remove_machine_parts();
+                Ok("service removed".into())
+            }
+            _ => Err("usage: --service install|remove (steam must be found)".into()),
+        };
+        if let Some(out) = arg_value("--out") {
+            let _ = std::fs::write(out, result.unwrap_or_else(|e| format!("error: {e}")));
+        }
+        return;
     }
 
     let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
         .with_title(if mode == Mode::Uninstall { "uninstall weener" } else { "weener setup" })
-        .with_inner_size(LogicalSize::new(520.0, 430.0))
+        .with_inner_size(LogicalSize::new(520.0, 480.0))
         .with_resizable(false)
         .with_decorations(false)
         .with_window_icon(None)
@@ -156,7 +203,9 @@ fn main() {
                         _ => "installs the newest weener into your steam folder. steam closes for a moment.<br>free and open source: <a data-url=\"https://github.com/golfista/weener/blob/main/LICENSE\">gpl-3.0</a> · not affiliated with valve or epic games".to_string(),
                     };
                     let m = if mode == Mode::Uninstall { "uninstall" } else { "install" };
-                    let _ = p.send_event(Ui::Js(format!("weener.setup({})", serde_json::json!({ "mode": m, "note": note }))));
+                    // "everyone on this pc" unless this copy was started for "just me"
+                    let scope = arg_value("--scope").filter(|s| s == "me").unwrap_or_else(|| "all".into());
+                    let _ = p.send_event(Ui::Js(format!("weener.setup({})", serde_json::json!({ "mode": m, "note": note, "scope": scope }))));
                     if demo() {
                         let _ = p.send_event(Ui::Js("setTimeout(() => { const b = document.querySelector('.panel.on .go'); if (b) b.click(); }, 5000)".into()));
                     }
@@ -168,12 +217,32 @@ fn main() {
                         let _ = p.send_event(Ui::Js("document.getElementById('go').disabled = true; document.getElementById('go').style.opacity = .4".into()));
                     }
                 }
-                "install" | "retry" if mode != Mode::Uninstall => {
+                m if mode != Mode::Uninstall && (m.starts_with("install:") || m == "retry") => {
+                    // the choice on the install page (user, 2026-12-14): everyone on this PC (like
+                    // Steam: administrator rights, Installed apps for every user through weener's
+                    // service) or just me (no administrator rights, everything for this user)
+                    static SCOPE_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+                    if let Some(s) = m.strip_prefix("install:") {
+                        SCOPE_ALL.store(s != "me", std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let all = SCOPE_ALL.load(std::sync::atomic::Ordering::SeqCst);
                     if let Some(dir) = steam.clone() {
                         std::thread::spawn(move || {
                             let js = |s: String| {
                                 let _ = p.send_event(Ui::Js(s));
                             };
+                            // Administrator rights: for everyone; a Steam folder this user can't
+                            // write; or "just me" over an install for everyone (removing its parts).
+                            let need_admin = all || !writable(&dir) || sys::machine_install();
+                            if need_admin && !demo() && !sys::is_admin() {
+                                if elevate(Some(&dir), &["--scope", if all { "all" } else { "me" }, "--auto"]) {
+                                    let _ = p.send_event(Ui::Close);
+                                } else {
+                                    js("weener.denied()".into());
+                                }
+                                return;
+                            }
+                            ALL_USERS.store(all, std::sync::atomic::Ordering::SeqCst);
                             if demo() {
                                 return demo_run(&js, &[("downloading legendary", 18.0), ("checking legendary", 29.0), ("closing steam", 33.0), ("installing weener", 55.0), ("getting the newest weener", 66.0), ("adding your games", 80.0), ("finishing up", 90.0), ("starting steam", 100.0)], "weener is installed", "steam is starting. a short guide opens to sign in to epic.");
                             }
@@ -186,7 +255,7 @@ fn main() {
                                 install(&dir, mode, &js)
                             };
                             match result {
-                                Ok(note) => js(format!("weener.done('weener is installed', {})", serde_json::json!(note))),
+                                Ok(note) => js(format!("weener.done('weener is installed', {}, 5)", serde_json::json!(note))),
                                 Err(e) => js(format!("weener.fail({})", serde_json::json!(e))),
                             }
                         });
@@ -265,13 +334,6 @@ fn relaunch_from_temp() -> bool {
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     Command::new(&copy).args(&args).spawn().is_ok()
-}
-
-fn writable(dir: &Path) -> bool {
-    let probe = dir.join(".weener-write-test");
-    let ok = std::fs::write(&probe, b"").is_ok();
-    let _ = std::fs::remove_file(&probe);
-    ok
 }
 
 /// One step of the progress bar (label, overall percent, small detail line).
@@ -370,7 +432,7 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
     let _ = std::fs::remove_file(weener.join("epicd.old.exe"));
     let _ = std::fs::remove_file(weener.join("unins000.exe"));
     let _ = std::fs::remove_file(weener.join("unins000.dat"));
-    sys::delete_key(OLD_INNO_KEY);
+    sys::delete_user_key(OLD_INNO_KEY);
     let _ = std::fs::remove_dir_all(weener_tmp(&weener));
     step(js, "installing weener", 60.0, "");
 
@@ -407,7 +469,22 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
         let _ = run_hidden(Path::new("icacls"), &[&weener.to_string_lossy(), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q"]);
     }
     let size_kb = (epicd.len() + loader.len() + std::fs::metadata(&legendary).map(|m| m.len() as usize).unwrap_or(0)) / 1024;
-    sys::write_uninstall_entry(UNINSTALL_KEY, &version, &weener, &uninstaller, size_kb as u32);
+    let mut note_extra = String::new();
+    if ALL_USERS.load(std::sync::atomic::Ordering::SeqCst) {
+        // For everyone: weener's entry for every user, the per-user one from before goes (it would
+        // list weener twice), and the service that lists the Epic games for every user.
+        sys::write_uninstall_entry(true, UNINSTALL_KEY, &version, &weener, &uninstaller, size_kb as u32);
+        sys::delete_user_key(UNINSTALL_KEY);
+        if let Err(e) = install_service(steam) {
+            note_extra = format!(" (epic games are listed in installed apps for you only: {e})");
+        }
+    } else {
+        sys::write_uninstall_entry(false, UNINSTALL_KEY, &version, &weener, &uninstaller, size_kb as u32);
+        // over an install for everyone: its parts go
+        if sys::is_admin() {
+            remove_machine_parts();
+        }
+    }
 
     // 7. Steam again.
     step(js, "starting steam", 100.0, "");
@@ -415,7 +492,7 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
     if !stats_off(&weener) {
         report(serde_json::json!({ "type": "install", "kind": kind, "v": version }));
     }
-    Ok(if version != this_version { format!("weener {version} (the newest). steam is starting: a short guide opens to sign in to epic.") } else { "steam is starting. a short guide opens to sign in to epic.".into() })
+    Ok(if version != this_version { format!("weener {version} (the newest). steam is starting: a short guide opens to sign in to epic.{note_extra}") } else { format!("steam is starting. a short guide opens to sign in to epic.{note_extra}") })
 }
 
 fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Result<(), String> {
@@ -447,8 +524,12 @@ fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Resu
     }
     step(js, "handing epic's links back", 80.0, "com.epicgames.launcher:// goes back to the epic games launcher");
     sys::remove_link_handler_if_weeners();
-    sys::delete_key(UNINSTALL_KEY);
-    sys::delete_key(OLD_INNO_KEY);
+    remove_epic_games_from_windows(&weener);
+    if sys::is_admin() {
+        remove_machine_parts();
+    }
+    sys::delete_user_key(UNINSTALL_KEY);
+    sys::delete_user_key(OLD_INNO_KEY);
     step(js, "starting steam", 100.0, "");
     start_steam(&steam);
     if counted {
@@ -475,6 +556,41 @@ fn clean_up_later(web_data: &Path) {
     }
 }
 
+/// Runs this setup again as administrator with `extra` switches (Windows asks). The elevated copy is
+/// told the Steam folder, and the Windows account and AppData of the person who started it: a
+/// non-admin account typing an administrator's password runs it as that administrator, whose HKCU
+/// and AppData aren't theirs (per-user things go to the person's own). False when Windows said no.
+fn elevate(steam: Option<&Path>, extra: &[&str]) -> bool {
+    let mut args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--auto").collect();
+    args.push("--elevated".into());
+    if let Some(dir) = steam.filter(|_| !args.iter().any(|a| a == "--steam")) {
+        args.push("--steam".into());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    if let Some(sid) = sys::current_user_sid() {
+        args.push("--user-sid".into());
+        args.push(sid);
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        args.push("--appdata".into());
+        args.push(appdata.to_string_lossy().into_owned());
+    }
+    args.extend(extra.iter().map(|s| s.to_string()));
+    sys::run_as_admin(&std::env::current_exe().unwrap_or_default(), &args)
+}
+
+fn writable(dir: &Path) -> bool {
+    let probe = dir.join(".weener-write-test");
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// The value after a `--name` switch.
+fn arg_value(name: &str) -> Option<String> {
+    std::env::args().collect::<Vec<_>>().windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
 /// `--demo`: plays the steps without touching anything (screenshots, trying the window).
 fn demo() -> bool {
     std::env::args().any(|a| a == "--demo")
@@ -485,7 +601,9 @@ fn demo_run(js: &dyn Fn(String), steps: &[(&str, f64)], title: &str, note: &str)
         step(js, label, *pct, "demo: nothing is changed");
         std::thread::sleep(Duration::from_millis(1100));
     }
-    js(format!("weener.done({}, {})", serde_json::json!(title), serde_json::json!(note)));
+    // the install closes by itself after 5 s, as the real one does
+    let secs = if title == "weener is installed" { 5 } else { 0 };
+    js(format!("weener.done({}, {}, {secs})", serde_json::json!(title), serde_json::json!(note)));
 }
 
 fn weener_tmp(weener: &Path) -> PathBuf {
@@ -603,7 +721,7 @@ fn download(url: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
     let mut reader = res.body_mut().as_reader();
     let mut out = Vec::with_capacity(total as usize);
     let mut buf = vec![0u8; 256 * 1024];
-    let mut last = Instant::now() - Duration::from_secs(1);
+    let mut last = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     loop {
         let n = std::io::Read::read(&mut reader, &mut buf).map_err(|e| format!("download failed: {e}"))?;
         if n == 0 {
@@ -680,6 +798,99 @@ fn close_weener_processes(weener: &Path) {
     let _ = weener;
 }
 
+/// `C:\Program Files\weener`: where weener's service lives (only administrators can change it; the
+/// Steam folder every user can write, so a service there could be replaced by anyone).
+fn service_dir() -> PathBuf {
+    let pf = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")).unwrap_or_else(|| "C:\\Program Files".into());
+    PathBuf::from(pf).join("weener")
+}
+
+/// Stops weener's service if it runs (its file is in use while it does), 15 s at most.
+fn stop_service() {
+    let _ = run_hidden(Path::new("sc"), &["stop", SERVICE]);
+    let t = Instant::now();
+    while run_hidden(Path::new("sc"), &["query", SERVICE]).contains("RUNNING") || run_hidden(Path::new("sc"), &["query", SERVICE]).contains("PENDING") {
+        if t.elapsed() > Duration::from_secs(15) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// weener's service (service/; epicd starts it when the Epic games' entries for everyone need
+/// changing; it stops by itself a few seconds later): its program in Program Files, the service
+/// (started on request only, as SYSTEM, with only the "bypass traverse checking" privilege), who may
+/// start it (any signed-in user; changing or stopping it stays with administrators), and the Steam
+/// folder it reads (`HKLM\SOFTWARE\weener`, administrators only). Then one pass for the games
+/// already installed.
+fn install_service(steam: &Path) -> Result<(), String> {
+    if SERVICE_EXE.is_empty() {
+        return Err("this setup was built without weener's service".into());
+    }
+    let dir = service_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
+    stop_service();
+    let exe = dir.join("weener-apps.exe");
+    replace_file(&exe, SERVICE_EXE)?;
+    remove_old_files(&[&dir]);
+    let bin = format!("\"{}\"", exe.display());
+    let exists = run_hidden(Path::new("sc"), &["query", SERVICE]).contains("SERVICE_NAME");
+    let verb = if exists { "config" } else { "create" };
+    let out = run_hidden(Path::new("sc"), &[verb, SERVICE, "binPath=", &bin, "start=", "demand", "obj=", "LocalSystem", "DisplayName=", "weener Installed apps"]);
+    if !out.contains("SUCCESS") {
+        return Err(format!("the service couldn't be set up ({})", out.trim()));
+    }
+    let _ = run_hidden(Path::new("sc"), &["description", SERVICE, "Lists the Epic games weener installed in Windows' Installed apps for every user of this PC. Runs for a few seconds when a game is installed or uninstalled."]);
+    let _ = run_hidden(Path::new("sc"), &["privs", SERVICE, "SeChangeNotifyPrivilege"]);
+    let _ = run_hidden(Path::new("sc"), &["sdset", SERVICE, "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)(A;;LCRP;;;AU)"]);
+    sys::set_machine_string(r"SOFTWARE\weener", "SteamPath", &steam.to_string_lossy());
+    sys::set_machine_dword(r"SOFTWARE\weener", "AllUsers", 1);
+    let _ = run_hidden(Path::new("sc"), &["start", SERVICE]);
+    Ok(())
+}
+
+/// An install for everyone's own parts (administrator rights): the service, its folder, weener's
+/// entry for every user and the Epic games' ones, and `HKLM\SOFTWARE\weener`.
+fn remove_machine_parts() {
+    if run_hidden(Path::new("sc"), &["query", SERVICE]).contains("SERVICE_NAME") {
+        stop_service();
+        let _ = run_hidden(Path::new("sc"), &["delete", SERVICE]);
+    }
+    let dir = service_dir();
+    for _ in 0..20 {
+        if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    #[cfg(windows)]
+    {
+        const PS: &str = r#"Get-ChildItem 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue | Where-Object { (Get-ItemProperty $_.PSPath).WeenerAppName } | Remove-Item -Recurse -Force"#;
+        let _ = run_hidden(Path::new("powershell"), &["-NoProfile", "-NonInteractive", "-Command", PS]);
+    }
+    sys::delete_machine_key(UNINSTALL_KEY);
+    sys::delete_machine_key(r"SOFTWARE\weener");
+}
+
+/// Epic games weener put in Windows (epicd winapps.rs) leave with it: their Installed apps entries
+/// (marked `WeenerAppName`), the Start menu shortcuts it made (a `[weener]` section), and the Epic
+/// Games Launcher's own entries it hid (`WeenerHid`) show again. Its record goes too, so a reinstall
+/// that kept data\ makes the shortcuts again.
+fn remove_epic_games_from_windows(weener: &Path) {
+    #[cfg(windows)]
+    {
+        let hive = match arg_value("--user-sid") {
+            Some(sid) if sid.starts_with("S-1-") && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => format!("Registry::HKEY_USERS\\{sid}"),
+            _ => "HKCU:".into(),
+        };
+        let appdata = arg_value("--appdata").or_else(|| std::env::var("APPDATA").ok()).unwrap_or_default().replace('\'', "''");
+        let ps = format!("$u = '{hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'; $appdata = '{appdata}'; {PS}");
+        const PS: &str = r#"Get-ChildItem $u -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath; if ($p.WeenerAppName) { Remove-Item $_.PSPath -Recurse -Force } elseif ($p.WeenerHid -eq 1) { Remove-ItemProperty $_.PSPath -Name SystemComponent, WeenerHid -ErrorAction SilentlyContinue } }; $s = Join-Path $appdata 'Microsoft\Windows\Start Menu\Programs\Steam'; Get-ChildItem -LiteralPath $s -Filter *.url -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -ErrorAction SilentlyContinue) -contains '[weener]' } | Remove-Item -Force"#;
+        let _ = run_hidden(Path::new("powershell"), &["-NoProfile", "-NonInteractive", "-Command", &ps]);
+    }
+    let _ = std::fs::remove_file(weener.join("data").join("winapps.json"));
+}
+
 /// Runs a program without a console window; its output (stdout).
 fn run_hidden(exe: &Path, args: &[&str]) -> String {
     let mut c = Command::new(exe);
@@ -732,47 +943,123 @@ mod sys {
         candidates.into_iter().flatten().map(|p| PathBuf::from(p.replace('/', "\\"))).find(|p| p.join("steam.exe").exists())
     }
 
-    fn set_string(key: &str, name: &str, value: &str) {
+    /// True when this process has administrator rights (elevated).
+    pub fn is_admin() -> bool {
+        unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+    }
+
+    /// The Windows account running this process, as a SID string (`whoami /user`).
+    pub fn current_user_sid() -> Option<String> {
+        let out = super::run_hidden(Path::new("whoami"), &["/user", "/fo", "csv", "/nh"]);
+        let sid = out.trim().rsplit(',').next()?.trim().trim_matches('"').to_string();
+        (sid.starts_with("S-1-") && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then_some(sid)
+    }
+
+    /// The person's own registry hive: theirs from `--user-sid` (the account that started the setup,
+    /// when it elevated as another account), else this process's HKCU.
+    fn user_root() -> HKEY {
+        static ROOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *ROOT.get_or_init(|| {
+            let sid = super::arg_value("--user-sid").filter(|s| s.starts_with("S-1-"));
+            if let Some(sid) = sid {
+                let k = wide(&sid);
+                let mut h: HKEY = std::ptr::null_mut();
+                if unsafe { RegOpenKeyExW(HKEY_USERS, k.as_ptr(), 0, KEY_ALL_ACCESS, &mut h) } == 0 {
+                    return h as usize;
+                }
+            }
+            HKEY_CURRENT_USER as usize
+        }) as HKEY
+    }
+
+    fn set_string(root: HKEY, key: &str, name: &str, value: &str) {
         let (k, n, v) = (wide(key), wide(name), wide(value));
         unsafe {
-            RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32);
+            RegSetKeyValueW(root, k.as_ptr(), n.as_ptr(), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32);
         }
     }
 
-    fn set_dword(key: &str, name: &str, value: u32) {
+    fn set_dword(root: HKEY, key: &str, name: &str, value: u32) {
         let (k, n) = (wide(key), wide(name));
         unsafe {
-            RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), REG_DWORD, &value as *const u32 as *const _, 4);
+            RegSetKeyValueW(root, k.as_ptr(), n.as_ptr(), REG_DWORD, &value as *const u32 as *const _, 4);
         }
     }
 
-    pub fn delete_key(key: &str) {
+    fn delete_key(root: HKEY, key: &str) {
         let k = wide(key);
         unsafe {
-            RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr());
-            RegDeleteKeyW(HKEY_CURRENT_USER, k.as_ptr());
+            RegDeleteTreeW(root, k.as_ptr());
+            RegDeleteKeyW(root, k.as_ptr());
         }
     }
 
-    pub fn write_uninstall_entry(key: &str, version: &str, dir: &Path, uninstaller: &Path, size_kb: u32) {
-        set_string(key, "DisplayName", "weener");
-        set_string(key, "DisplayVersion", version);
-        set_string(key, "Publisher", "golfista");
-        set_string(key, "URLInfoAbout", "https://github.com/golfista/weener");
-        set_string(key, "HelpLink", "https://github.com/golfista/weener");
-        set_string(key, "DisplayIcon", &dir.join("weener.ico").to_string_lossy());
-        set_string(key, "InstallLocation", &dir.to_string_lossy());
-        set_string(key, "UninstallString", &format!("\"{}\" --uninstall", uninstaller.display()));
-        set_dword(key, "NoModify", 1);
-        set_dword(key, "NoRepair", 1);
-        set_dword(key, "EstimatedSize", size_kb);
+    /// For `--check-elevation` (see main).
+    pub fn check_elevation() -> String {
+        let probe = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\weener-elevation-check";
+        set_string(HKEY_LOCAL_MACHINE, probe, "DisplayName", "weener elevation check");
+        let machine = reg_string(HKEY_LOCAL_MACHINE, probe, "DisplayName").is_some();
+        delete_key(HKEY_LOCAL_MACHINE, probe);
+        let machine_gone = reg_string(HKEY_LOCAL_MACHINE, probe, "DisplayName").is_none();
+        let user_probe = r"Software\weener-elevation-check";
+        set_string(user_root(), user_probe, "v", "1");
+        let user = reg_string(user_root(), user_probe, "v").is_some();
+        delete_key(user_root(), user_probe);
+        format!(
+            "admin={} user_sid={} own_sid={} appdata={} hkcu_is_person={} machine_write={machine} machine_removed={machine_gone} user_write={user}",
+            is_admin(),
+            super::arg_value("--user-sid").unwrap_or_default(),
+            current_user_sid().unwrap_or_default(),
+            super::arg_value("--appdata").unwrap_or_default(),
+            user_root() != HKEY_CURRENT_USER,
+        )
+    }
+
+    /// A key in the person's own hive (see user_root).
+    pub fn delete_user_key(key: &str) {
+        delete_key(user_root(), key)
+    }
+
+    /// weener is installed for everyone on this PC (its HKLM parts exist).
+    pub fn machine_install() -> bool {
+        reg_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\weener", "SteamPath").is_some() || reg_string(HKEY_LOCAL_MACHINE, &format!(r"{}", super::UNINSTALL_KEY), "DisplayName").is_some()
+    }
+
+    pub fn set_machine_string(key: &str, name: &str, value: &str) {
+        set_string(HKEY_LOCAL_MACHINE, key, name, value)
+    }
+
+    pub fn set_machine_dword(key: &str, name: &str, value: u32) {
+        set_dword(HKEY_LOCAL_MACHINE, key, name, value)
+    }
+
+    /// A key for every user of the PC (HKLM, 64-bit view: where Steam's entries are).
+    pub fn delete_machine_key(key: &str) {
+        delete_key(HKEY_LOCAL_MACHINE, key)
+    }
+
+    /// weener's Installed apps entry: for every user of the PC (HKLM, like Steam's own entries) or
+    /// for the person (their own hive).
+    pub fn write_uninstall_entry(machine: bool, key: &str, version: &str, dir: &Path, uninstaller: &Path, size_kb: u32) {
+        let m = if machine { HKEY_LOCAL_MACHINE } else { user_root() };
+        set_string(m, key, "DisplayName", "weener");
+        set_string(m, key, "DisplayVersion", version);
+        set_string(m, key, "Publisher", "golfista");
+        set_string(m, key, "URLInfoAbout", "https://github.com/golfista/weener");
+        set_string(m, key, "HelpLink", "https://github.com/golfista/weener");
+        set_string(m, key, "DisplayIcon", &dir.join("weener.ico").to_string_lossy());
+        set_string(m, key, "InstallLocation", &dir.to_string_lossy());
+        set_string(m, key, "UninstallString", &format!("\"{}\" --uninstall", uninstaller.display()));
+        set_dword(m, key, "NoModify", 1);
+        set_dword(m, key, "NoRepair", 1);
+        set_dword(m, key, "EstimatedSize", size_kb);
     }
 
     /// `com.epicgames.launcher://` back to the Epic Games Launcher, if weener has it.
     pub fn remove_link_handler_if_weeners() {
-        let cmd = reg_string(HKEY_CURRENT_USER, r"Software\Classes\com.epicgames.launcher\shell\open\command", "").unwrap_or_default();
+        let cmd = reg_string(user_root(), r"Software\Classes\com.epicgames.launcher\shell\open\command", "").unwrap_or_default();
         if cmd.to_lowercase().contains("epicd.exe") {
-            delete_key(r"Software\Classes\com.epicgames.launcher");
+            delete_key(user_root(), r"Software\Classes\com.epicgames.launcher");
         }
     }
 

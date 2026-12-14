@@ -7,6 +7,10 @@ import { mobxTrace } from './debug/mobxTrace'; // first: hooks MobX before Steam
 import { mobxRecoveries, startMobxGuard } from './steam/mobxGuard';
 import { openGuide, startOnboarding } from './pages/Onboarding';
 import { applyFreeHider, hiddenByWeener, startFreeHider, unhideFree } from './epic/freeHider';
+import { applyUnplayedHider, hiddenUnplayed, startUnplayedHider, unhideUnplayed } from './epic/unplayedHider';
+import { claimIconPatch, startFreeClaimNotes, testClaimNotification } from './epic/freeClaimNotes';
+import { testEpicToast } from './epic/friendsWindow';
+import { weenerSteamNotifications } from './steam/steamNotifications';
 import { showMoveContent } from './epic/moveDialog';
 import { epicCloudStatus } from './epic/cloud';
 import { openEpicAccountChooser } from './epic/accountChooser';
@@ -24,7 +28,7 @@ import { openWeenerSettings, settingsPagePatch } from './patches/settingsPage';
 import { learnSettingsButtonPatch, loadSettingsParts, settingsParts } from './steam/settingsParts';
 import { syncLibrary, syncStatus } from './library/sync';
 import { downloadDebug, emitDownloadComplete, emitFriendMessage, emitGameActionEnd, emitGameActionStart, emitGameActionTaskFor, installClientHooks, setEpicLaunchActions, trace as clientTrace } from './steam/clienthooks';
-import { epicPlayStatusPatch, installButtonPatch } from './patches/installButton';
+import { epicPlayStatusPatch, installButtonPatch, switchLabelPatch } from './patches/installButton';
 import { epicBadgePatch, epicDownloadHeroPatch, epicCapsuleBadgePatch } from './patches/epicBadge';
 import { storageFilterPatch } from './patches/storageFilter';
 import { bigPictureUpdatesPatch } from './patches/bigPictureUpdates';
@@ -46,13 +50,13 @@ import { epicInviteToChat, setEpicRequests } from './epic/steamFriendsList';
 import { epicFriendsPlayRowPatch, epicFriendsViewAllPatch } from './epic/friendsPlay';
 import { epicNewsFooterPatch, epicActivityPostBoxPatch, epicNewsShareLinkPatch, epicNewsVotePatch, epicNewsAppIconPatch, epicNewsReaderTwinPatch } from './epic/news';
 import './epic/launcherLinks';
-import { bigPictureEpicTabPatch, bigPictureEpicListPatch } from './epic/bigPictureFriends';
+import { bigPictureEpicSubTabPatch } from './epic/bigPictureFriends';
 import { bigPictureEpicAccountPatch, bigPictureEpicHeaderPatch } from './epic/bigPictureAccount';
 import { overlayEpicFriendsPatch } from './epic/overlayFriends';
 import { launchGuardState } from './epic/installs';
 import { epicAccountChooserPatch } from './epic/accountChooser';
 import { steamHomeUnmountGuardPatch } from './patches/steamGuards';
-import { epicFriendRowPatch, epicPlatformIconPatch, epicGameGroupsPatch, epicPartyTopPatch, epicGameIconPatch, epicHoverLevelPatch, epicHoverLoaderPatch, epicFriendMenuPatch, epicStatusMenuPatch, epicAddFriendPatch, epicRequestButtonPatch, setAddFriendOpener, steamFriendsCapturePatch } from './epic/steamFriendsList';
+import { epicFriendRowPatch, epicPlatformIconPatch, epicToastPlatformPatch, epicNotificationRowPatch, epicGameGroupsPatch, epicPartyTopPatch, epicGameIconPatch, epicHoverLevelPatch, epicHoverLoaderPatch, epicFriendMenuPatch, epicStatusMenuPatch, epicAddFriendPatch, epicRequestButtonPatch, setAddFriendOpener, steamFriendsCapturePatch } from './epic/steamFriendsList';
 import { openAddEpicFriendWindow } from './epic/friendsWindow';
 import { allEpicGames, forceUninstalled } from './epic/state';
 import { navigate } from './steam/router';
@@ -99,11 +103,15 @@ import { VERSION_LABEL as VERSION } from './version';
     openEpicFriends,
     /** The free-games hider (testing): what weener hid, unhide one, run it now. */
     freeHider: { hidden: hiddenByWeener, unhide: unhideFree, apply: applyFreeHider },
+    unplayedHider: { hidden: hiddenUnplayed, unhide: unhideUnplayed, apply: applyUnplayedHider },
+    /** weener's entries in Steam's notification list (the bell); a sample claim entry, not kept. */
+    steamNotifications: { list: weenerSteamNotifications, testClaim: testClaimNotification },
     epicInviteToChat,
     debugEpicRequests: setEpicRequests,
     openAddEpicFriendWindow,
     launchGuard: launchGuardState,
     /** Debugging: the launch account window for a game, without launching (logs the outcome). */
+    testEpicToast: (epicId: string, kind?: 'message' | 'invite', platform?: string) => testEpicToast(epicId, kind, platform),
     previewLaunchChooser: (appId: number) => openLaunchAccountWindow(appId, () => console.log('[weener] preview: chosen'), () => console.log('[weener] preview: cancelled')),
     /** Debugging: Steam's exported functions whose code contains `text` (chunk index, name, size). */
     findSteamCode: (text: string) => {
@@ -142,6 +150,9 @@ import { VERSION_LABEL as VERSION } from './version';
   // weener's first-run guide (once, after Steam has settled).
   startOnboarding();
   startFreeHider();
+  startUnplayedHider();
+  // Free games weener claimed, in Steam's notification list (the bell).
+  startFreeClaimNotes();
   // Steam Input per Epic game from Epic's "Controller Support" tag.
   startControllerSupport();
   // Fortnite's overlay notifications at the bottom left, Fortnite only.
@@ -161,10 +172,13 @@ import { VERSION_LABEL as VERSION } from './version';
   state.clientHooks = (window as any).localStorage?.getItem('weener.noClientHooks') ? [] : installClientHooks();
 
   registerPatch(steamFriendsCapturePatch);
+  registerPatch(claimIconPatch);
   registerPatch(epicGameGroupsPatch);
   registerPatch(epicPartyTopPatch);
   registerPatch(epicFriendRowPatch);
   registerPatch(epicPlatformIconPatch);
+  registerPatch(epicToastPlatformPatch);
+  registerPatch(epicNotificationRowPatch);
   registerPatch(epicNewsFooterPatch);
   registerPatch(epicNewsShareLinkPatch);
   registerPatch(epicNewsVotePatch);
@@ -193,8 +207,7 @@ import { VERSION_LABEL as VERSION } from './version';
   registerPatch(epicHoverLoaderPatch);
   registerPatch(epicFriendMenuPatch);
   registerPatch(epicStatusMenuPatch);
-  registerPatch(bigPictureEpicTabPatch);
-  registerPatch(bigPictureEpicListPatch);
+  registerPatch(bigPictureEpicSubTabPatch);
   registerPatch(bigPictureEpicHeaderPatch);
   registerPatch(bigPictureEpicAccountPatch);
   registerPatch(overlayEpicFriendsPatch);
@@ -207,6 +220,7 @@ import { VERSION_LABEL as VERSION } from './version';
   registerPatch(settingsPagePatch);
   registerPatch(learnSettingsButtonPatch);
   registerPatch(installButtonPatch);
+  registerPatch(switchLabelPatch);
   // The status beside it (Update Queued, Updating, Patching…), like a Steam game's.
   registerPatch(epicPlayStatusPatch);
   registerPatch(libraryListPatch);

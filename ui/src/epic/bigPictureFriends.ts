@@ -1,203 +1,136 @@
-// Epic friends in Big Picture (user, 2026-12-08: "start working on big picture, being steam native").
+// Epic friends in Big Picture (user, 2026-12-08: "start working on big picture, being steam native";
+// 2026-12-14: "instead of being a separate tab, why dont you just build a egs tab here in the actual
+// steam friends?: at the right, same stuff steam has but egs", "make sure the big picture gui is
+// consistent too and navigation is consistent too").
 //
-// On the desktop the Epic friends are a second window made of Steam's own Friends List. Big Picture
-// has no second window; its friends live in the Quick Access menu's Friends tab, which is Steam's
-// own friends panel drawing Steam's list component (`{ bQuickAccess, friends, chats, browserContext }`)
-// with Steam's friends store. weener adds a tab of the same kind right after it, "Epic Friends" with
-// the Epic logo, whose panel is Steam's own friends panel again, drawn inside the Epic window marker
-// (EpicWindowContext): there Steam's list is given the Epic friends store instead, exactly as the
-// desktop Epic window does. While that tab is open weener counts as "in the Epic window" (status
-// menu, Do Not Disturb, presence go to Epic, never to Steam).
+// Big Picture's friends live in the Quick Access menu's Friends panel: Steam's own panel with its
+// row of sub-tabs, Favorites · Friends · Groups · Chats (`rgTabs` of `{ eTab, strTabContentTitle,
+// tabElement, tabContentElement }`, L1/R1 between them). weener adds a fifth sub-tab at the right,
+// "Epic Friends" with the Epic logo, whose content is the Friends sub-tab's own list component given
+// the Epic friends store (as the desktop Epic window does): Steam's look, Steam's focus and
+// navigation, and an Epic friend's chat opens in the same chat pane as a Steam friend's. (It used to
+// be its own Quick Access tab, whose panel Steam kept switching back to its Friends tab.)
 
 import type { JsxPatch } from '../steam/jsxhook';
-import { epicChatsView, epicWindowContext, isEpicStandInId, isOpeningEpicChat, setEpicWindowActive } from './steamFriendsList';
-import { epicLogo } from './logo';
+import { epicChatsView, epicWindowContext, setEpicSubTabOpener } from './steamFriendsList';
+import { EPIC_LOGO_PATH } from './logo';
 import { steamReact } from '../steam/modules';
-import { useContext, useEffect } from '../h';
 
-/** The Epic Friends tab's key (Steam's own tabs are 0–8). */
-const EPIC_TAB = 103;
+/** The Epic sub-tab's id (Steam's own: Favorites 0, Friends 1, Groups 2, Chats 3). */
+export const EPIC_SUBTAB = 4;
+/** Steam's Friends sub-tab, whose list component the Epic sub-tab reuses. */
+const STEAM_FRIENDS_SUBTAB = 1;
 /** Steam's Quick Access Friends tab. */
-const STEAM_FRIENDS_TAB = 3;
-
-/** Whether Big Picture's Quick Access menu has the Epic tab chosen. */
-function epicTabSelected(): boolean {
-  try {
-    const w = (window as any).SteamUIStore && (window as any).SteamUIStore.WindowStore && (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance;
-    return !!(w && w.MenuStore && w.MenuStore.GetQuickAccessTab() === EPIC_TAB);
-  } catch {
-    return false;
-  }
-}
+const QAM_FRIENDS_TAB = 3;
 
 function epicStore(): any {
   return (window as any).__weenerEpicStore || null;
 }
 
-// ---- Each tab keeps its own place (user, 2026-12-08: "very inconsistent movement wise") ---------
-// Steam's friends panel keeps its L1/R1 sub-tab (Favorites / Friends / Groups / Chats) in one
-// store field and shows the active tab of the window's one chat tab set. The Epic tab uses the
-// same panel, so on entering it Steam's values are put aside and the Epic tab's own come back
-// (its own sub-tab, an Epic conversation), and the other way round on leaving.
-
-const saved: { steamSubTab: number | undefined; epicSubTab: number; steamChat: any; epicChat: any } = { steamSubTab: undefined, epicSubTab: 0, steamChat: null, epicChat: null };
-
 function friendsUI(): any {
   const app = (window as any).g_FriendsUIApp;
   return app && app.UIStore;
 }
-/** Big Picture's chat tab set (its browser context, UI mode 4). */
-function bigPictureTabset(): any {
-  const U = friendsUI();
-  if (!U || typeof U.GetAllBrowserContexts !== 'function') return null;
-  const ctx = U.GetAllBrowserContexts().find((c: any) => c && c.m_eUIMode === 4);
-  return ctx ? U.GetDefaultTabSetForContext(ctx) : null;
+
+/**
+ * The Epic logo as a tab icon, sized and placed like Steam's own (24 px inline SVGs) in Steam's icon
+ * colour (currentColor), so it dims and lights like them.
+ */
+function epicTabIcon(create: (t: any, p: any, k?: any) => any) {
+  // (down to Steam's icons' line: 51 px from the panel top; it sat at 47 on both Steam builds)
+  return create('svg', { className: 'SVGIcon_Button', viewBox: '0 0 24 24', width: 24, height: 24, fill: 'currentColor', 'aria-label': 'Epic Games', role: 'img', style: { marginTop: 6, position: 'relative', top: 1 }, children: create('path', { d: EPIC_LOGO_PATH }) }, 'epic-subtab-icon');
 }
-function tabIsEpic(t: any): boolean {
-  const c = t && t.m_chat;
-  return !!c && isEpicStandInId(Number(c.accountid_partner || c.accountid || 0));
-}
-/** Makes a chat tab the shown one, without moving focus into the chat (Steam's ActivateTab does). */
-function showChatTab(ts: any, t: any) {
-  if (!ts || !t || ts.activeTab === t || ts.m_vecTabs.indexOf(t) < 0) return;
+
+/**
+ * Steam reads the sub-tab list by the active sub-tab's number (`rgTabs[active]`): with the Epic one
+ * chosen but not drawn (no Epic store: signed out, an account switch) its panel would throw. Back to
+ * Steam's Friends sub-tab then.
+ */
+function leaveMissingEpicSubTab() {
   try {
-    if (ts.activeTab && typeof ts.activeTab.OnTabDeactivate === 'function') ts.activeTab.OnTabDeactivate();
-    ts.m_activeTab = t;
-    if (typeof t.OnTabActivate === 'function') t.OnTabActivate();
-  } catch (e) {
-    console.warn('[weener] chat tab', e);
-  }
-}
-/** The chat this tab should show: the one it showed last, else its most recent conversation. */
-function chatFor(ts: any, epic: boolean, last: any): any {
-  if (last && ts.m_vecTabs.indexOf(last) >= 0) return last;
-  const mine = ts.m_vecTabs.filter((t: any) => tabIsEpic(t) === epic);
-  return mine.sort((a: any, b: any) => (b.m_msLastActive || 0) - (a.m_msLastActive || 0))[0] || null;
-}
-function swapTo(epic: boolean) {
-  const U = friendsUI();
-  try {
-    if (U && 'FriendsListSteamDeckActiveTab' in U) {
-      const cur = Number(U.FriendsListSteamDeckActiveTab) || 0;
-      if (epic) (saved.steamSubTab = cur), (U.FriendsListSteamDeckActiveTab = saved.epicSubTab);
-      else (saved.epicSubTab = cur), (U.FriendsListSteamDeckActiveTab = saved.steamSubTab === undefined ? cur : saved.steamSubTab);
-    }
+    const U = friendsUI();
+    if (U && U.FriendsListSteamDeckActiveTab === EPIC_SUBTAB) U.FriendsListSteamDeckActiveTab = STEAM_FRIENDS_SUBTAB;
   } catch {}
-  const ts = bigPictureTabset();
-  if (!ts) return;
-  const active = ts.activeTab;
-  if (active && tabIsEpic(active) !== epic) {
-    if (epic) saved.steamChat = active;
-    else saved.epicChat = active;
-    showChatTab(ts, chatFor(ts, epic, epic ? saved.epicChat : saved.steamChat));
-  }
 }
 
-// Whether the Epic tab is the chosen Quick Access tab. Steam keeps a visited tab's panel mounted
-// after you leave it, so this follows Quick Access's own tab changes, not the panel's lifetime.
-let inEpic = false;
-function enterEpic() {
-  if (inEpic) return;
-  inEpic = true;
-  setEpicWindowActive(true);
-  swapTo(true);
-}
-function leaveEpic() {
-  if (!inEpic) return;
-  inEpic = false;
-  swapTo(false);
-  setEpicWindowActive(false);
+/** The Epic sub-tab's content: Steam's Friends list component with the Epic store, in the Epic marker. */
+function EpicSubTab(p: { el: any }) {
+  const React = steamReact();
+  const store = epicStore();
+  const el = p.el;
+  if (!store || !el || !React) return el || null;
+  const props = el.props || {};
+  return React.createElement(epicWindowContext().Provider, { value: true }, React.cloneElement(el, { friends: store, chats: epicChatsView(props.chats), __weenerEpicList: true }));
 }
 
-// Quick Access tab changes (Steam's own calls): entering or leaving the Epic tab. An Epic chat
-// opened in Big Picture makes Steam ask for its Friends tab: that's the Epic tab then.
-let qamWrapped = false;
-function wrapQuickAccessOpen() {
-  if (qamWrapped) return;
-  const w = (window as any).SteamUIStore && (window as any).SteamUIStore.WindowStore && (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance;
-  const proto = w && w.MenuStore && Object.getPrototypeOf(w.MenuStore);
-  if (!proto || typeof proto.OpenQuickAccessMenu !== 'function' || typeof proto.SetQuickAccessTab !== 'function') return;
-  qamWrapped = true;
-  const follow = (store: any, call: () => any) => {
-    const r = call();
+// L1/R1: Steam's sibling-tab step stops at its last tab (Chats, 3); with the Epic sub-tab it goes one
+// further, and back.
+let switchingInstalled = false;
+function installSubTabSwitching() {
+  if (switchingInstalled) return;
+  const U = friendsUI();
+  const proto = U && Object.getPrototypeOf(U);
+  if (!proto || typeof proto.SelectFriendsListSteamDeckSiblingTab !== 'function') return;
+  switchingInstalled = true;
+  const orig = proto.SelectFriendsListSteamDeckSiblingTab;
+  proto.SelectFriendsListSteamDeckSiblingTab = function (this: any, step: number, ...rest: any[]) {
     try {
-      if (store === (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance.MenuStore) {
-        if (store.GetQuickAccessTab() === EPIC_TAB) enterEpic();
-        else leaveEpic();
+      const cur = Number(this.m_eFriendsListSteamDeckActiveTab);
+      const next = cur + Number(step);
+      if (epicStore() && (next === EPIC_SUBTAB || cur === EPIC_SUBTAB) && next >= 0 && next <= EPIC_SUBTAB) {
+        this.FriendsListSteamDeckActiveTab = next;
+        return;
       }
     } catch {}
-    return r;
-  };
-  const origOpen = proto.OpenQuickAccessMenu;
-  proto.OpenQuickAccessMenu = function (this: any, tab: any, ...rest: any[]) {
-    let t = tab;
-    try {
-      if (t === STEAM_FRIENDS_TAB && isOpeningEpicChat()) t = EPIC_TAB;
-    } catch {}
-    return follow(this, () => origOpen.call(this, t, ...rest));
-  };
-  const origSet = proto.SetQuickAccessTab;
-  proto.SetQuickAccessTab = function (this: any, ...args: any[]) {
-    return follow(this, () => origSet.apply(this, args));
+    return orig.call(this, step, ...rest);
   };
 }
 
-/** The tab's panel: Steam's friends panel, inside the Epic window marker. */
-function EpicFriendsPanel(props: { panel: any }) {
-  // (Also when Quick Access opens straight onto the Epic tab.)
-  useEffect(() => {
-    if (epicTabSelected()) enterEpic();
-  }, []);
-  const React = steamReact();
-  return React.createElement(epicWindowContext().Provider, { value: true }, props.panel);
-}
-
-/** Steam's friends list component: the Epic store inside the Epic marker, Steam's otherwise. */
-const listWrappers = new WeakMap<any, any>();
-function EpicAwareList(p: { __orig: any; __props: any }) {
-  const inEpic = useContext(epicWindowContext());
-  const React = steamReact();
-  const store = inEpic ? epicStore() : null;
-  if (!store) return React.createElement(p.__orig, p.__props);
-  return React.createElement(p.__orig, { ...p.__props, friends: store, chats: epicChatsView(p.__props.chats), __weenerEpicList: true });
-}
-
-/** Big Picture's Quick Access tab lists (`{ tabs, activeTab, … }`): the Epic Friends tab after Friends. */
-export const bigPictureEpicTabPatch: JsxPatch = {
-  id: 'bp-epic-friends-tab',
+/** Steam's friends panel sub-tab list: the Epic sub-tab after Chats. */
+export const bigPictureEpicSubTabPatch: JsxPatch = {
+  id: 'bp-epic-subtab',
   apply(type, props, key, create) {
-    if (!props || !Array.isArray(props.tabs) || !('activeTab' in props) || props.__weenerEpicTab) return;
-    const tabs: any[] = props.tabs;
-    const friends = tabs.find((t) => t && t.key === STEAM_FRIENDS_TAB && 'panel' in t && 'vrLocation' in t);
-    if (!friends || tabs.some((t) => t && t.key === EPIC_TAB) || !epicStore()) return;
-    wrapQuickAccessOpen();
-    const epicTab = {
-      ...friends,
-      key: EPIC_TAB,
-      tab: epicLogo(create, 24, 'epic-tab-icon'),
-      title: friends.title,
-      strTitle: 'Epic Friends',
-      panel: create(EpicFriendsPanel, { panel: friends.panel }),
+    if (!props || props.__weenerEpicSub || !Array.isArray(props.rgTabs)) return;
+    const tabs: any[] = props.rgTabs;
+    const friends = tabs.find((t) => t && t.eTab === STEAM_FRIENDS_SUBTAB && t.tabContentElement);
+    // (Steam passes the list on to its own children: added once)
+    if (tabs.some((t) => t && t.eTab === EPIC_SUBTAB)) return;
+    if (!friends || !epicStore() || tabs.length !== EPIC_SUBTAB) return leaveMissingEpicSubTab();
+    installSubTabSwitching();
+    const epic = {
+      eTab: EPIC_SUBTAB,
+      strTabContentTitle: 'Epic Friends',
+      tabElement: epicTabIcon(create),
+      tabContentElement: create(EpicSubTab, { el: friends.tabContentElement }, 'epic-subtab'),
     };
-    const i = tabs.indexOf(friends);
-    const next = [...tabs.slice(0, i + 1), epicTab, ...tabs.slice(i + 1)];
-    // Steam's menu store keeps the chosen tab; its parent only knows Steam's own tabs and would fall
-    // back to the first, so the Epic tab stays selected here when the store says so.
-    const active = epicTabSelected() ? EPIC_TAB : props.activeTab;
-    return create(type, { ...props, tabs: next, activeTab: active, __weenerEpicTab: true }, key);
+    return create(type, { ...props, rgTabs: [...tabs, epic], __weenerEpicSub: true }, key);
   },
 };
 
-/** Steam's friends list in Big Picture's panel: answered with the Epic store inside the Epic tab. */
-export const bigPictureEpicListPatch: JsxPatch = {
-  id: 'bp-epic-friends-list',
-  apply(type, props, key, create) {
-    if (!props || props.__weenerEpicList || !('bQuickAccess' in props) || !('friends' in props) || !('chats' in props)) return;
-    let W = listWrappers.get(type);
-    if (!W) {
-      W = (p: any) => EpicAwareList({ __orig: type, __props: p });
-      listWrappers.set(type, W);
-    }
-    return create(W, { ...props, __weenerEpicList: true }, key);
-  },
-};
+/**
+ * Opens Big Picture's friends on the Epic sub-tab (an Epic chat opened from a notification): Quick
+ * Access on Friends, the Epic sub-tab chosen, kept there for `ms` while Steam's own chat activation
+ * settles.
+ */
+function openEpicSubTab(ms: number): boolean {
+  const ui = (window as any).SteamUIStore;
+  const U = friendsUI();
+  if (!ui || !U || !epicStore()) return false;
+  try {
+    const inst = ui.ActiveWindowInstance;
+    if (inst && inst.MenuStore) inst.MenuStore.OpenQuickAccessMenu(QAM_FRIENDS_TAB, true);
+    const until = Date.now() + ms;
+    const tick = () => {
+      try {
+        if (U.FriendsListSteamDeckActiveTab !== EPIC_SUBTAB) U.FriendsListSteamDeckActiveTab = EPIC_SUBTAB;
+      } catch {}
+      if (Date.now() < until) setTimeout(tick, 50);
+    };
+    tick();
+    return true;
+  } catch (e) {
+    console.warn('[weener] big picture epic sub-tab', e);
+    return false;
+  }
+}
+setEpicSubTabOpener(openEpicSubTab);

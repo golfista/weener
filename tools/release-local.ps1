@@ -4,7 +4,7 @@
 #   powershell -File tools\release-local.ps1 0.10.0-alpha
 # Output: %LOCALAPPDATA%\weener-build\release-out (the three release files). Upload them with
 #   gh release upload v<version> -R golfista/weener --clobber <the three files>
-param([Parameter(Mandatory)] [string] $Version)
+param([Parameter(Mandatory)] [string] $Version, [switch] $NoAuthenticode)
 $ErrorActionPreference = 'Continue'
 $ws = (Resolve-Path "$PSScriptRoot\..").Path
 $target = Join-Path $env:LOCALAPPDATA 'weener-build\release-target'
@@ -22,8 +22,14 @@ $env:CARGO_ENCODED_RUSTFLAGS = @(
 ) -join $sep
 
 Push-Location ui; bun run build; if ($LASTEXITCODE) { throw 'ui build' }; Pop-Location
-cargo build --release -p weener-loader -p epicd
+cargo build --release -p weener-loader -p epicd -p weener-apps
 if ($LASTEXITCODE) { throw 'cargo build' }
+# Windows code signing (Azure Artifact Signing, tools\authenticode.ps1) before anything hashes the
+# files (update.json's SHA-256s) or embeds them (the full installer). -NoAuthenticode skips it.
+if (-not $NoAuthenticode) {
+  . "$PSScriptRoot\authenticode.ps1"
+  Invoke-Authenticode "$target\release\secur32.dll" "$target\release\epicd.exe" "$target\release\weener-apps.exe"
+}
 
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory $out | Out-Null
@@ -50,6 +56,7 @@ Copy-Item "$target\release\weener-setup.exe" "$out\weener-$Version-setup.exe"
 cargo build --release -p weener-setup --features web
 if ($LASTEXITCODE) { throw 'web setup build' }
 Copy-Item "$target\release\weener-setup.exe" "$out\weener-setup.exe"
+if (-not $NoAuthenticode) { Invoke-Authenticode "$out\weener-$Version-setup.exe" "$out\weener-setup.exe" }
 Get-ChildItem $out -File | Select-Object Name, Length
 
 

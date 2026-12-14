@@ -12,15 +12,27 @@
 
 import { call, on } from '../ipc';
 import { openWeenerSettings } from '../patches/settingsPage';
-import { setEpicActions, setEpicAppResolver, setEpicDownloads, showInstallWizard, emitDownloadComplete, setRunGameGuard } from '../steam/clienthooks';
+import { setEpicActions, setEpicAppResolver, setEpicDownloads, showInstallWizard, emitDownloadComplete, setRunGameGuard, showConfirmUninstall } from '../steam/clienthooks';
 import { allEpicGames, epicGame, epicGameByName, isEpicApp, setJobs, setLibrary } from './state';
 import { dlcAppId, epicDlcById } from './dlc';
 import { navigate } from '../steam/router';
 import { autoUpdates, nextWindowStart, pendingUpdates, startEpicUpdates } from './updates';
+import { showLaunchError } from './launching';
 
 declare const SteamClient: any;
 
 const S = { WaitAppInfo: 5, ShowConfig: 7, Complete: 14, Failed: 15, None: 0 };
+/** Steam's EAppUpdateError "Not enough free disk space" (k_EAppUpdateError_NotEnoughDiskSpace). */
+const DISK_FULL = 12;
+
+/** A size the way Steam writes one ("1.25 GB", binary units). */
+function steamSize(bytes: number): string {
+  const units = ['bytes', 'KB', 'MB', 'GB', 'TB'];
+  let n = bytes;
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) (n /= 1024), i++;
+  return i === 0 ? `${n} ${units[0]}` : `${n.toFixed(n >= 100 ? 0 : n >= 10 ? 1 : 2)} ${units[i]}`;
+}
 
 interface Session {
   appId: number;
@@ -71,8 +83,10 @@ async function freeSpace(f: any): Promise<number> {
   }
 }
 
-async function startInstall(appId: number, appName: string, folder: any) {
-  await call('downloads.install', { appName, appId, basePath: `${folderPath(folder)}\\steamapps\\epic` });
+async function startInstall(appId: number, appName: string, folder: any, s?: Session) {
+  // The dialog's ticks: a Start menu shortcut (Windows search) and a desktop one (epicd winapps.rs).
+  const ticks = s ? { startMenu: s.menu, desktop: s.desktop } : {};
+  await call('downloads.install', { appName, appId, basePath: `${folderPath(folder)}\\steamapps\\epic`, ...ticks });
 }
 
 async function openInstallWizard(appids: number[]) {
@@ -99,12 +113,21 @@ async function openInstallWizard(appids: number[]) {
     showInstallWizard(wizardInfo(S.Failed, { eAppError: code, errorDetail: msg }));
     return;
   }
-  // Steam's behaviour asked for by the user: one library, no dialog.
+  // Steam's behaviour asked for by the user: one library, no dialog, unless the game doesn't fit:
+  // Steam then shows its dialog anyway (its install manager skips it only while required <
+  // available), with "Not enough space" and Manage Storage instead of Install.
+  if (folders.length === 1 && session.size > 0) {
+    session.available = await freeSpace(folders[0]);
+    if (session.size >= session.available) {
+      showInstallWizard(wizardInfo(S.ShowConfig));
+      return;
+    }
+  }
   if (folders.length === 1) {
     const s = session;
     session = null;
     showInstallWizard({ ...wizardInfoFor(s, S.None) });
-    await startInstall(s.appId, s.appName, folders[0]);
+    await startInstall(s.appId, s.appName, folders[0], s);
     return;
   }
   const folder = folders.find((f) => f.nFolderIndex === session!.index) || folders[0];
@@ -135,7 +158,7 @@ async function continueInstall() {
   showInstallWizard(wizardInfo(S.Complete));
   session = null;
   showInstallWizard(wizardInfoFor(s, S.None));
-  await startInstall(s.appId, s.appName, folder);
+  await startInstall(s.appId, s.appName, folder, s);
 }
 
 function cancelInstall() {
@@ -207,7 +230,9 @@ function toSteam(jobs: any[], remote?: { history: any[]; uploads: any[] }) {
     .sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done'))
     .map((j) => ({ ...j, appId: remote ? appIdOnThisPc(j) : steamAppFor(j) }))
     .filter((j) => j.appId && !seen.has(j.appId) && (seen.add(j.appId), true));
-  let queue = 0;
+  // Steam's queue: the download running now is 0 (the top of Downloads), the rest follow in
+  // order, one waiting for disk space included (Steam's Retry in Up Next).
+  const queued = visible.filter((j) => j.state !== 'done' && j.state !== 'scheduled').sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running'));
   const items = visible.map((j) => {
     const done = j.state === 'done';
     const eta = j.state === 'running' ? j.etaSecs : -1;
@@ -219,8 +244,11 @@ function toSteam(jobs: any[], remote?: { history: any[]; uploads: any[] }) {
       paused: j.state === 'paused',
       completed: done,
       deferred_time: waiting ? nextWindowStart() : 0,
-      queue_index: done || waiting ? -1 : queue++,
-      update_result: j.state === 'error' ? 2 : 0,
+      queue_index: done || waiting ? -1 : queued.indexOf(j),
+      // Steam's EAppUpdateError: Steam labels the row with it (#Steam_AppUpdateError_<n>, epicd's
+      // message as its tooltip) unless it is 0, 2 or 4; epicd names 12 "Not enough free disk space"
+      // (space.rs). Other failures keep 2, as before.
+      update_result: j.errorCode || (j.state === 'error' ? 2 : 0),
       update_error: j.error || '',
       completed_time: j.finishedAt || 0,
       buildid: 0,
@@ -485,6 +513,9 @@ function applyJobs(raw: any[]) {
     if (!run || !was || was.state === j.state) continue;
     if (j.state === 'done' && j.kind === 'update') launchAfter.delete(j.appId), setTimeout(run, 1500);
     else if (j.state === 'error') launchAfter.delete(j.appId);
+    // the update can't fit (epicd space.rs): Steam's own launch error, "Not enough disk space
+    // available to update this game (<size> required)"
+    else if (j.state === 'paused' && j.errorCode === DISK_FULL) launchAfter.delete(j.appId), showLaunchError(j.appId, DISK_FULL, steamSize(j.spaceNeeded || j.totalBytes || 0));
   }
   lastJobs = jobs;
   setJobs(jobs.map((j) => ({ appId: j.appId, appName: j.appName, kind: j.kind, state: j.state, percent: j.percent, fromVersion: j.fromVersion })));
@@ -590,6 +621,12 @@ export function startEpicInstalls() {
     void openInstallWizard([appId]).catch((err) => console.error('[weener] install', err));
   }, 1000);
   on('downloads.state', (s) => applyJobs(s.jobs || []));
+  // Uninstall from Windows' Installed apps (epicd winapps.rs): Steam's own confirm, as Steam's
+  // steam://uninstall/<id> shows it for its games.
+  on('games.confirmUninstall', (e: any) => {
+    const appId = Number(e && e.appId);
+    if (appId && isEpicApp(appId) && !showConfirmUninstall([appId])) console.warn('[weener] no uninstall confirm to show');
+  });
   // Library changes can add pending updates: show them in Steam's Scheduled list.
   on('library.changed', () => setTimeout(() => applyJobs(lastJobs), 1500));
   startEpicUpdates((appName) => lastJobs.some((j) => j.appName === appName && j.state !== 'done' && j.state !== 'error'));

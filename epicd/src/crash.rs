@@ -113,7 +113,32 @@ fn names_people(line: &str) -> bool {
 }
 
 /// Masks Epic account ids (32 hex digits), the Windows user name in paths and e-mail addresses.
+/// Anything that looks like a sign-in token goes, whatever line it's on (defense in depth: weener
+/// never logs one): "Bearer …", "auth-token=…", Epic's "eg1~…" and JWT-like "eyJ…".
+fn mask_tokens(s: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut mask_next = false;
+    for w in s.split(' ') {
+        let lower = w.to_ascii_lowercase();
+        let secretish = |x: &str| x.len() >= 20 && x.chars().all(|c| c.is_ascii_alphanumeric() || "._~-+/=%".contains(c));
+        let masked = if mask_next && secretish(w.trim_matches(|c: char| "\"',}".contains(c))) {
+            "<token>".to_string()
+        } else if let Some(i) = lower.find("auth-token=") {
+            format!("{}<token>", &w[..i + "auth-token=".len()])
+        } else if lower.contains("eg1~") || (w.trim_start_matches(|c: char| !c.is_ascii_alphanumeric()).starts_with("eyJ") && secretish(w.trim_matches(|c: char| "\"',}".contains(c)))) {
+            "<token>".to_string()
+        } else {
+            w.to_string()
+        };
+        mask_next = lower.ends_with("bearer");
+        out.push(masked);
+    }
+    out.join(" ")
+}
+
 pub fn clean(s: &str) -> String {
+    let masked = mask_tokens(s);
+    let s: &str = &masked;
     let mut out = String::with_capacity(s.len());
     // 1. user folders: ...\Users\<name>\... -> ...\Users\<user>\...
     let mut rest = s;
@@ -162,6 +187,10 @@ mod tests {
         let c = super::clean(s);
         assert_eq!(c, r"C:\Users\<user>\AppData x <id> mail <email> C:/Users/<user>/a");
         assert!(super::names_people("[1] signed in Epic account x (id)"));
+        assert_eq!(super::clean("a Bearer eg1~abcdefghijklmnopqrstuvwxyz0123 b"), "a Bearer <token> b");
+        assert_eq!(super::clean("x ?auth-token=eg1~secret&y z"), "x ?auth-token=<token> z");
+        assert_eq!(super::clean("jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.sig ok"), "jwt <token> ok");
+        assert_eq!(super::clean("No bearer token found in authorization header."), "No bearer token found in authorization header.");
         assert!(!super::names_people("[1] library refreshed: 205 games"));
     }
 }

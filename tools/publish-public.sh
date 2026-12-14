@@ -16,8 +16,9 @@ git remote get-url public >/dev/null 2>&1 || git remote add public "$url"
 git fetch -q public main 2>/dev/null || true
 parent="$(git rev-parse -q --verify refs/remotes/public/main || true)"
 # Folders that stay private (user, 2026-12-10: "code for the server will be closed sourced"):
-# the stats service lives only in weener-dev.
-PRIVATE=(stats site)
+# the stats service lives only in weener-dev; so does the free games claimer add-on (user, 2026-12-13:
+# "closed source and people need to opt in").
+PRIVATE=(stats site claimer)
 tmpindex="$(mktemp)"
 trap 'rm -f "$tmpindex"' EXIT
 GIT_INDEX_FILE="$tmpindex" git read-tree HEAD

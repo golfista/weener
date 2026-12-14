@@ -247,11 +247,16 @@ impl Cdp {
     }
 
     pub fn call(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value, String> {
+        self.call_for(method, params, session, Duration::from_secs(15))
+    }
+
+    /// `call` with its own wait for the answer (mouse input in a never-shown page is answered slowly).
+    pub fn call_for(&self, method: &str, params: Value, session: Option<&str>, timeout: Duration) -> Result<Value, String> {
         let mut msg = json!({ "method": method, "params": params });
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
-        self.call_raw(msg, Duration::from_secs(15)).map(|r| r.get("result").cloned().unwrap_or(Value::Null))
+        self.call_raw(msg, timeout).map(|r| r.get("result").cloned().unwrap_or(Value::Null))
     }
 }
 

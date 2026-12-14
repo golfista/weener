@@ -97,6 +97,8 @@ const choices = {
 
 const txt = { fontSize: 14, lineHeight: 1.5, color: '#b8bcbf' };
 const row = { display: 'flex', alignItems: 'center', gap: 12, padding: '6px 0' };
+/** Steam's small section heading (its settings pages' uppercase labels). */
+const heading = { fontSize: 12, letterSpacing: '1.5px', textTransform: 'uppercase' as const, color: '#8b929a', margin: '14px 0 6px' };
 // Every <button> in a page has type="button": Steam's dialog wraps the body in a form whose submit
 // is Next/Finish, and a plain <button> submitted it (found by the second-PC tester, 2026-12-09).
 const btn = 'DialogButton _DialogLayout Focusable';
@@ -462,7 +464,8 @@ function SteamGridDb() {
   };
   return (
     <div style={txt}>
-      <p style={{ marginTop: 4 }}>Better covers, heroes, logos and icons for Epic games that aren't on Steam. weener signs you in to SteamGridDB with your Steam account and uses your own free API key.</p>
+      {/* user, 2026-12-13: "mention that this is needed for images on some of egs/third party games" */}
+      <p style={{ marginTop: 4 }}>Some Epic games, and games from other stores, have no pictures on Steam: SteamGridDB is needed for their covers, heroes, logos and icons (without it they only get Epic's store art, cut to Steam's shapes). weener signs you in to SteamGridDB with your Steam account and uses your own free API key.</p>
       <div style={row}>
         {state === 'done' ? (
           <div style={{ color: '#a1cd44', fontSize: 15 }}>✓ SteamGridDB is set up</div>
@@ -533,26 +536,30 @@ function Creator() {
       } else setApplied({ state: 'error', text: `Couldn't check it right now (${msg}).` });
     }
   };
+  const hasCode = !!choices.creatorCode.trim();
+  const status = applied
+    ? { color: applied.state === 'ok' ? '#59bf40' : applied.state === 'busy' ? '#8b929a' : '#d94126', text: applied.text }
+    : choices.creatorCode.trim().toLowerCase() === DEFAULT_CREATOR_CODE
+      ? { color: '#8b929a', text: `"${DEFAULT_CREATOR_CODE}" is weener's own code: it supports weener directly. #ad` }
+      : null;
+  // Reworked 2026-12-13 (user: "also improve this page"): the code, its check and "no code" on one
+  // row; the automatic entry under it; other ways to support weener apart, under Steam's small heading.
   return (
     <div style={txt}>
-      <p style={{ marginTop: 4 }}>Purchases in the Fortnite Item Shop and the Epic Games Store can support a creator. weener can enter the code for you when you open the Item Shop or check out.</p>
-      <div style={row}>
-        <span style={{ width: 110 }}>Creator code</span>
-        <input className="DialogInput DialogInputPlaceholder DialogTextInputBase" style={{ width: 240 }} value={choices.creatorCode} placeholder="No creator" onChange={(e: any) => ((choices.creatorCode = e.target.value), setApplied(null), bump((n) => n + 1))} />
-        <button type="button" className={btn} style={{ width: 'auto', padding: '0 18px' }} disabled={!choices.creatorCode.trim() || (applied !== null && applied.state === 'busy')} onClick={() => void apply()}>
-          Apply
+      <p style={{ marginTop: 4 }}>Fortnite Item Shop and Epic Games Store purchases can credit a creator. It costs you nothing: Epic pays the creator a share. weener can enter the code for you.</p>
+      <div style={heading}>Creator code</div>
+      <div style={{ ...row, padding: '2px 0' }}>
+        <input className="DialogInput DialogInputPlaceholder DialogTextInputBase" style={{ width: 240 }} value={choices.creatorCode} placeholder="Creator code" onChange={(e: any) => ((choices.creatorCode = e.target.value), setApplied(null), bump((n) => n + 1))} />
+        <button type="button" className={btn} style={{ width: 'auto', padding: '0 18px' }} disabled={!hasCode || (applied !== null && applied.state === 'busy')} onClick={() => void apply()}>
+          {applied && applied.state === 'busy' && applied.text === 'Checking…' ? 'Checking…' : 'Apply'}
         </button>
         {applied && (applied.state === 'ok' || applied.state === 'bad') ? <Mark ok={applied.state === 'ok'} /> : null}
-      </div>
-      {applied ? <div style={{ fontSize: 13, marginLeft: 122, color: applied.state === 'ok' ? '#59bf40' : applied.state === 'busy' ? '#8b929a' : '#d94126' }}>{applied.text}</div> : null}
-      <div style={{ fontSize: 13, color: '#8b929a', marginLeft: 122 }}>Code "golfista" supports weener directly! #ad</div>
-      {/* No creator code at all (user, 2026-12-10): leaves the code empty and the automatic entry off, then
-          moves on like Next. Next and Skip stay as they are. */}
-      <div style={{ ...row, marginLeft: 122 }}>
+        {/* No creator code at all (user, 2026-12-10): leaves the code empty and the automatic entry off,
+            then moves on like Next. */}
         <button
           type="button"
           className={btn}
-          style={{ width: 'auto', padding: '0 14px' }}
+          style={{ width: 'auto', padding: '0 14px', marginLeft: 'auto' }}
           onClick={() => {
             choices.creatorCode = '';
             choices.creatorAuto = false;
@@ -560,24 +567,29 @@ function Creator() {
             goNext && goNext();
           }}
         >
-          Don't use a creator code
+          Don't use a code
         </button>
       </div>
-      <Tick checked={choices.creatorAuto && !!choices.creatorCode.trim()} disabled={!choices.creatorCode.trim()} label="Enter it automatically in the Item Shop and at checkout (refreshed so it doesn't expire)" onChange={(v) => ((choices.creatorAuto = v), bump((n) => n + 1))} />
-      <div style={{ fontSize: 12, color: '#8b929a', margin: '2px 0 0 30px' }}>You can turn this off any time in Steam Settings → weener.</div>
+      <div style={{ fontSize: 13, minHeight: 20, color: status ? status.color : '#8b929a' }}>{status ? status.text : ' '}</div>
+      <div style={{ marginTop: 10 }}>
+        <Tick checked={choices.creatorAuto && hasCode} disabled={!hasCode} label="Enter it for me in the Item Shop and at checkout" onChange={(v) => ((choices.creatorAuto = v), bump((n) => n + 1))} />
+      </div>
+      <div style={{ fontSize: 12, color: '#8b929a', margin: '2px 0 0 30px' }}>Epic keeps a code for 14 days; weener renews it so it doesn't run out. Turn it off any time in Steam Settings → weener.</div>
       {KOFI_URL || SUPPORT_URL ? (
-        <div style={{ ...row, marginTop: 8 }}>
-          <span>Rather support weener another way?</span>
-          {KOFI_URL ? (
-            <button type="button" className={btn} style={{ width: 'auto', padding: '0 14px' }} onClick={() => steamOpen(KOFI_URL)}>
-              Ko-fi
-            </button>
-          ) : null}
-          {SUPPORT_URL ? (
-            <button type="button" className={btn} style={{ width: 'auto', padding: '0 14px' }} onClick={() => steamOpen(SUPPORT_URL)}>
-              Support page
-            </button>
-          ) : null}
+        <div>
+          <div style={{ ...heading, marginTop: 22, paddingTop: 14, borderTop: '1px solid rgba(255,255,255,0.08)' }}>Other ways to support weener</div>
+          <div style={{ ...row, padding: '2px 0' }}>
+            {KOFI_URL ? (
+              <button type="button" className={btn} style={{ width: 'auto', padding: '0 18px' }} onClick={() => steamOpen(KOFI_URL)}>
+                Ko-fi
+              </button>
+            ) : null}
+            {SUPPORT_URL ? (
+              <button type="button" className={btn} style={{ width: 'auto', padding: '0 18px' }} onClick={() => steamOpen(SUPPORT_URL)}>
+                Support page
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
     </div>
@@ -603,8 +615,11 @@ function Finished() {
   const [lines, setLines] = useState<string[]>([]);
   // import progress (user, 2026-12-12: "it did not show any progress bar when importing games")
   const [prog, setProg] = useState<{ done: number; total: number; phase: 'import' | 'move' | 'done' } | null>(null);
+  // nothing left running: Steam's blue check in the middle (user, 2026-12-13: "center all set with a
+  // blue checkmark")
+  const [allSet, setAllSet] = useState(false);
   useEffect(() => {
-    const add = (l: string) => setLines((x) => [...x, l]);
+    const add = (l: string) => (l === 'All set.' ? setAllSet(true) : setLines((x) => [...x, l]));
     const offs = [
       on('launcher.import', (e: any) => {
         if (e && e.state === 'error') add(`${e.appName}: ${e.message}`);
@@ -612,7 +627,8 @@ function Finished() {
       }),
       on('launcher.migrateFailed', (e: any) => add(`Import stopped: ${(e && e.message) || 'unknown problem'}`)),
       on('launcher.migrated', (e: any) => {
-        add(e.moves ? `${e.moves} game(s) moving to Steam's folders.` : 'Your Epic Games Launcher games are in Steam.');
+        if (e.moves) add(`${e.moves} game(s) moving to Steam's folders.`);
+        else setAllSet(true);
         setProg((p) => (p ? { ...p, done: p.total, phase: e.moves ? 'move' : 'done' } : p));
         // Steam's own Move Content dialog with its progress bar (user, 2026-12-10)
         const known: number[] = (e && Array.isArray(e.movedAppIds) ? e.movedAppIds : []).map(Number).filter(Boolean);
@@ -631,6 +647,22 @@ function Finished() {
     });
     return () => offs.forEach((o) => o && o());
   }, []);
+  if (allSet)
+    return (
+      <div style={{ ...txt, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center', minHeight: 380 }}>
+        <svg viewBox="0 0 64 64" width="84" height="84" role="img" aria-label="done">
+          <circle cx="32" cy="32" r="30" fill="#1a9fff" />
+          <path d="M19 33.5l9 9 17-19" stroke="#fff" strokeWidth="5" fill="none" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        <div style={{ color: '#ffffff', fontSize: 26, fontWeight: 700, marginTop: 18 }}>All set</div>
+        <div style={{ marginTop: 6, maxWidth: 460 }}>Your Epic games are in your Steam library. You can change any of this in Steam Settings → weener.</div>
+        {lines.map((l, i) => (
+          <div key={i} style={{ fontSize: 13, marginTop: i ? 2 : 14 }}>
+            {l}
+          </div>
+        ))}
+      </div>
+    );
   return (
     <div style={txt}>
       <p style={{ marginTop: 4 }}>weener is setting things up. You can close this; it keeps going in the background.</p>

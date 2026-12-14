@@ -902,6 +902,14 @@ pub fn transfer(state: &Arc<State>, job_id: u64, app: &str, cfg: &Path, update: 
     if needed.is_empty() {
         return;
     }
+    // Nothing is copied that the drive can't hold (user, 2026-12-13: copies from another PC
+    // never checked free space): an install needs all of what's left of the build, an update at
+    // least its new files. Then legendary's own check gives Steam's "Not enough free disk space".
+    let need: u64 = needed.iter().map(|(_, (_, size))| *size).sum();
+    let free = crate::space::free(state, &dir);
+    if free < need.saturating_add(crate::space::HEADROOM) {
+        return log(&format!("local network: {app}: not copying, the drive has {} MB free and the files need {} MB", free / 1_000_000, need / 1_000_000));
+    }
     for peer in candidates {
         let list = match lan.request(&peer.id, "files.list", json!({ "appName": app })) {
             Ok(l) => l,

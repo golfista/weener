@@ -33,14 +33,14 @@ use crate::state::State;
 const FORTNITE_CLIENT: &str = "3f69e56c7649492c8cc29f1af08a8a12:b51ee9cb12234f50a69efa67ef53812e";
 const ACCOUNT_API: &str = "https://account-public-service-prod.ol.epicgames.com/account/api/oauth";
 const EOS_TOKEN: &str = "https://api.epicgames.dev/epic/oauth/v2/token";
-const DEPLOYMENT: &str = "62a9473a2dca46b29ccf17577fcf42d7";
+pub(crate) const DEPLOYMENT: &str = "62a9473a2dca46b29ccf17577fcf42d7";
 const CONNECT: &str = "wss://connect.epicgames.dev/v2";
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).http_status_as_error(false).build().into()
 }
 
-fn read(step: &str, r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, String> {
+pub(crate) fn read(step: &str, r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, String> {
     let mut r = r.map_err(|e| format!("{step}: {e}"))?;
     let status = r.status().as_u16();
     let v: Value = r.body_mut().read_to_string().ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
@@ -69,8 +69,42 @@ fn eos_token(legendary_token: &str) -> Result<(String, u64), String> {
         )?;
         Ok::<_, String>((v["access_token"].as_str().ok_or("no eos token")?.to_string(), v["expires_in"].as_u64().unwrap_or(7200)))
     })();
-    // Friends' pictures: the Fortnite outfit each one picked (Epic's avatar service, 100 accounts
-    // per request), while the Fortnite session is open.
+    fetch_avatars(&a, &fnt);
+    // Chat signing key: registered with Epic once per sign-in (Fortnite client token).
+    register_chat_key(&a, &fnt);
+    // The Fortnite session isn't needed any more.
+    let _ = read("end fortnite session", a.delete(&format!("{ACCOUNT_API}/sessions/kill/{fnt}")).header("Authorization", &format!("bearer {fnt}")).call());
+    result
+}
+
+/// For `social-ol-test … hybrid`: the EOS token through the approved chain (9.2), the Fortnite session
+/// ended at once; nothing else (no pictures, no chat key). Status codes only in the log.
+pub fn eos_token_for_test(legendary_token: &str) -> Result<String, String> {
+    let a = agent();
+    let code = read("exchange", a.get(&format!("{ACCOUNT_API}/exchange")).header("Authorization", &format!("bearer {legendary_token}")).call())?["code"].as_str().ok_or("no code")?.to_string();
+    let basic = base64::engine::general_purpose::STANDARD.encode(FORTNITE_CLIENT);
+    let fnt = read(
+        "fortnite token",
+        a.post(&format!("{ACCOUNT_API}/token")).header("Authorization", &format!("basic {basic}")).header("Content-Type", "application/x-www-form-urlencoded").send(format!("grant_type=exchange_code&exchange_code={code}&token_type=eg1")),
+    )?["access_token"]
+        .as_str()
+        .ok_or("no fortnite token")?
+        .to_string();
+    let r = (|| {
+        let code2 = read("exchange 2", a.get(&format!("{ACCOUNT_API}/exchange")).header("Authorization", &format!("bearer {fnt}")).call())?["code"].as_str().ok_or("no code")?.to_string();
+        let v = read(
+            "eos token",
+            a.post(EOS_TOKEN).header("Authorization", &format!("Basic {basic}")).header("Content-Type", "application/x-www-form-urlencoded").send(format!("grant_type=exchange_code&exchange_code={code2}&token_type=epic_id&deployment_id={DEPLOYMENT}")),
+        )?;
+        v["access_token"].as_str().map(str::to_string).ok_or_else(|| "no eos token".to_string())
+    })();
+    let _ = read("end fortnite session", a.delete(&format!("{ACCOUNT_API}/sessions/kill/{fnt}")).header("Authorization", &format!("bearer {fnt}")).call());
+    r
+}
+
+/// Friends' pictures: the Fortnite outfit each one picked (Epic's avatar service, 100 accounts per
+/// request), with a Fortnite session's token.
+fn fetch_avatars(a: &ureq::Agent, fnt: &str) {
     let ids = crate::social::friend_ids();
     let mut avatars = serde_json::Map::new();
     for chunk in ids.chunks(100) {
@@ -86,11 +120,351 @@ fn eos_token(legendary_token: &str) -> Result<(String, u64), String> {
     let outfits: Vec<String> = avatars.values().filter_map(|v| v.as_str().map(str::to_string)).collect();
     crate::social::set_avatars(avatars);
     crate::avatar::cache_outfit_colors(&crate::social::data_dir(), &outfits);
-    // Chat signing key: registered with Epic once per sign-in (Fortnite client token).
-    register_chat_key(&a, &fnt);
-    // The Fortnite session isn't needed any more.
-    let _ = read("end fortnite session", a.delete(&format!("{ACCOUNT_API}/sessions/kill/{fnt}")).header("Authorization", &format!("bearer {fnt}")).call());
-    result
+}
+
+// ---- Epic's launcher connection (olsocial.rs) --------------------------------------------------
+// The way Epic's own launcher connects its friends list (user, 2026-12-14: "make it a single
+// connection", "smoother and faster, and more native"): one socket with the account's legendary
+// login carries friends' presence, chat, party invites and friendship changes (tested 2026-12-14),
+// with no Fortnite-client sign-in, so it also works while an Epic game runs.
+// It can't carry weener's "In Steam" text: Epic keeps no text on this socket's status and refuses
+// the status under Fortnite's product on it (401 with legendary's login, 403 with the EOS token),
+// and friends in Fortnite would see plain "Online" (the user likes "In Steam", 2026-12-14). So the
+// EOS connection stays the default and this one is opt-in (settings.json `socialLogin: "ol"`), and
+// it's used while an Epic game runs and the EOS token needs renewing (Fortnite's own sign-in cancels
+// it), so friends' presence keeps coming in game (user, 2026-12-14: "Yes, live friends in game").
+// Epic sends friends' presence to it only once it has a status, and friends receive each status part
+// separately: Fortnite and weener viewers merge them (weener since 2026-12-14), but Epic's launcher
+// replaces a friend's whole presence, so its viewers see "Online" instead of the game until the game
+// next updates its status. Its in-game status is therefore a bare "online", published once and not
+// refreshed (the first Fortnite run's plain "Online" for weener viewers was weener's own replace bug).
+// Invisible never uses it. If Epic refuses it, the older path is used for an hour.
+
+/// `social.testDrop` (dev installs): the live connection ends once, as a network drop.
+pub static TEST_DROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `social.testInGame` (dev installs): `game_running` says an Epic game runs (the Epic connection, and
+/// its other callers: cloud-save checks and the avatar opt-in pause too; no launch file, so Steam,
+/// toasts and stats are untouched), and the next connect skips the saved EOS token once, as when it
+/// expires during a game.
+pub static TEST_GAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEST_SKIP_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn test_in_game(on: bool) {
+    TEST_GAME.store(on, std::sync::atomic::Ordering::SeqCst);
+    if on {
+        TEST_SKIP_CACHE.store(true, std::sync::atomic::Ordering::SeqCst);
+        TEST_DROP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Epic refused the launcher's connection: the older path is used for an hour, then it's tried again.
+static OL_FAILED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// A session ended on purpose (a game closed, a step aside, back to the chosen connection): the
+/// next connect goes at once, with no backoff.
+static PLANNED_END: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Connected the launcher's way right now.
+static OL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Refusals in a row (a STOMP error, our status refused) before falling back.
+static OL_REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Epic hasn't refused the launcher's connection this run.
+fn ol_ok() -> bool {
+    let mut f = OL_FAILED_AT.lock().unwrap();
+    if f.is_some_and(|t| t.elapsed() > Duration::from_secs(3600)) {
+        *f = None;
+        OL_REFUSED.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    f.is_none()
+}
+
+/// It steps aside (for the older connection) while Invisible: it can't remove its status.
+fn ol_steps_aside(_state: &State) -> bool {
+    crate::social::invisible()
+}
+
+/// settings.json `socialLogin`: none (the default) = Epic launcher's connection for everything plus
+/// the "In Steam" publisher; "ol" = the launcher's connection alone (no "In Steam"); "eos" = the
+/// older single EOS connection; "launcher" = the 2026-12-09 test path.
+fn social_login() -> Option<String> {
+    static CACHED: std::sync::Mutex<Option<(Instant, Option<String>)>> = std::sync::Mutex::new(None);
+    let mut c = CACHED.lock().unwrap();
+    if let Some((at, v)) = c.as_ref() {
+        if at.elapsed() < Duration::from_secs(10) {
+            return v.clone();
+        }
+    }
+    let v = std::fs::read_to_string(crate::social::data_dir().join("settings.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["socialLogin"].as_str().map(|s| s.trim().to_lowercase()))
+        // (only the known modes; anything else, "none", "" or "default", is the default)
+        .filter(|s| ["ol", "eos", "launcher"].contains(&s.as_str()));
+    *c = Some((Instant::now(), v.clone()));
+    v
+}
+
+/// Whether weener receives through Epic launcher's connection (the default since 2026-12-14; user:
+/// "it should always have the launcher's connection since thats more reliable but use fn for in
+/// steam statuses").
+fn ol_forced() -> bool {
+    !matches!(social_login().as_deref(), Some("eos") | Some("launcher")) && ol_ok()
+}
+
+/// The "In Steam" publisher runs with the launcher's connection (the default), not with "ol" alone.
+fn publisher_on() -> bool {
+    social_login().is_none() && ol_ok()
+}
+
+pub fn ol_active() -> bool {
+    OL_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// When the launcher's connection was last up (the publisher rides out its short drops).
+static OL_LAST_UP: std::sync::Mutex<Option<(Instant, String)>> = std::sync::Mutex::new(None);
+/// The launcher's connection is up for this account, or was within 30 s (a short drop).
+fn ol_up_recently(me: &str) -> bool {
+    OL_LAST_UP.lock().unwrap().as_ref().is_some_and(|(t, acct)| acct == me && (ol_active() || t.elapsed() < Duration::from_secs(30)))
+}
+
+/// Whether the "In Steam" status should be out there now: the launcher's connection is up (it does
+/// everything else), and nothing else should show instead (Invisible, a game here or elsewhere,
+/// Steam offline).
+fn publisher_wanted(state: &State) -> bool {
+    let me = state.accounts.lock().unwrap().active().map(|a| a.id.clone()).unwrap_or_default();
+    publisher_on() && !me.is_empty() && ol_up_recently(&me) && !crate::social::invisible() && !crate::social::offline() && !game_running(state) && !crate::social::is_playing_elsewhere()
+}
+
+/// The "In Steam" publisher (user, 2026-12-14): a second connection, EOS's under Fortnite's
+/// deployment with the Fortnite-client EOS token (the approved chain, 9.2; never run while an Epic
+/// game runs), whose only job is weener's "Online - In Steam" / "Playing <game> on Steam" status under
+/// Fortnite's product, the one Fortnite and the Epic apps show. Epic refuses that status on the
+/// launcher's connection. Everything it receives is ignored: the launcher's connection handles
+/// friends, chat, invites and your own presence.
+fn publisher_start(state: Arc<State>) {
+    std::thread::spawn(move || {
+        let mut fails = 0u32;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if !publisher_wanted(&state) {
+                continue;
+            }
+            let began = Instant::now();
+            let r = publisher_session(&state);
+            let wait = match r {
+                Ok(()) if began.elapsed() > Duration::from_secs(30) => {
+                    fails = 0;
+                    Duration::from_millis(200)
+                }
+                Ok(()) => Duration::from_secs(2),
+                Err(e) => {
+                    log(&format!("eos publisher: {e}"));
+                    forget_token_if_rejected(&e);
+                    fails += 1;
+                    crate::social::retry_after(fails, !crate::social::is_network_error(&e))
+                }
+            };
+            std::thread::sleep(wait);
+        }
+    });
+}
+
+fn publisher_session(state: &State) -> Result<(), String> {
+    let (me, cfg) = {
+        let a = state.accounts.lock().unwrap();
+        let act = a.active().ok_or("no Epic account")?;
+        (act.id.clone(), a.config_dir(&act.id))
+    };
+    if CACHE.lock().unwrap().is_none() {
+        *CACHE.lock().unwrap() = load_token();
+    }
+    let cached = CACHE.lock().unwrap().clone().filter(|(acct, _, at, ttl)| acct == &me && at.elapsed().as_secs() + 300 < *ttl);
+    let (token, started, ttl) = match cached {
+        Some((_, t, at, ttl)) => (t, at, ttl),
+        None => {
+            if game_running(state) {
+                return Ok(()); // never sign in as Fortnite's app while an Epic game runs
+            }
+            // legendary's login renewed when close to expiring (as session() does), and the friends
+            // list first (their pictures are fetched during this sign-in)
+            let read_user = || -> Option<Value> { std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()) };
+            if !read_user().and_then(|u| u["expires_at"].as_str().and_then(chrono_left)).is_some_and(|left| left > 900) {
+                let _ = state.legendary.run(&cfg, &["status", "--json"]);
+            }
+            let wait = Instant::now();
+            while crate::social::friend_ids().is_empty() && wait.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let user: Value = read_user().ok_or("no login")?;
+            let (t, ttl) = eos_token(user["access_token"].as_str().ok_or("no token")?)?;
+            *CACHE.lock().unwrap() = Some((me.clone(), t.clone(), Instant::now(), ttl));
+            save_token(&me, &t, ttl);
+            (t, Instant::now(), ttl)
+        }
+    };
+    let req = tungstenite::ClientRequestBuilder::new(CONNECT.parse().map_err(|e| format!("{e}"))?)
+        .with_header("Authorization", format!("Bearer {token}"))
+        .with_header("Epic-Connect-Device-Id", " ")
+        .with_header("Epic-Connect-Protocol", "stomp");
+    let (mut ws, _): (Socket, _) = tungstenite::connect(req).map_err(|e| format!("connect: {e}"))?;
+    // (the loop must wake twice a second to step aside for a game: no timeout, no session)
+    match ws.get_mut() {
+        tungstenite::stream::MaybeTlsStream::Rustls(s) => s.sock.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| format!("read timeout: {e}"))?,
+        _ => return Err("not a TLS connection".into()),
+    }
+    let send = |ws: &mut Socket, t: String| ws.send(tungstenite::Message::text(t)).map_err(|e| e.to_string());
+    send(&mut ws, frame("CONNECT", &[("accept-version", "1.0,1.1,1.2"), ("heart-beat", "30000,0"), ("authorization", &format!("Bearer {token}"))], ""))?;
+    let sub = format!("sub-eas-{}", hex());
+    let dest = format!("deploymentId/{DEPLOYMENT}/epicAccountId/{me}");
+    let mut conn: Option<String> = None;
+    let r = publisher_loop(state, &me, &token, started, ttl, &mut ws, &sub, &dest, &mut conn);
+    // A dropped connection leaves no "In Steam" behind (best effort; a planned end already removed it).
+    if r.is_err() {
+        if let Some(c) = &conn {
+            let url = format!("https://api.epicgames.dev/epic/presence/v1/{DEPLOYMENT}/{me}/presence/{}", url_encode(c));
+            let _ = read("presence remove", agent().delete(&url).header("Authorization", &format!("Bearer {token}")).call());
+        }
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publisher_loop(state: &State, me: &str, token: &str, started: Instant, ttl: u64, ws: &mut Socket, sub: &str, dest: &str, conn: &mut Option<String>) -> Result<(), String> {
+    let me = me.to_string();
+    let token = token.to_string();
+    let send = |ws: &mut Socket, t: String| ws.send(tungstenite::Message::text(t)).map_err(|e| e.to_string());
+    let mut published = String::new();
+    let mut last_beat = Instant::now();
+    log("eos publisher: connecting (\"In Steam\" status)");
+    loop {
+        let end = !publisher_wanted(state) || started.elapsed().as_secs() + 300 >= ttl || state.accounts.lock().unwrap().active().map(|a| a.id.as_str()) != Some(me.as_str());
+        if end {
+            if let Some(c) = conn.as_ref() {
+                // (its own status only: the launcher's connection keeps its own)
+                let url = format!("https://api.epicgames.dev/epic/presence/v1/{DEPLOYMENT}/{me}/presence/{}", url_encode(c));
+                let _ = read("presence remove", agent().delete(&url).header("Authorization", &format!("Bearer {token}")).call());
+            }
+            let _ = ws.close(None);
+            return Ok(());
+        }
+        if let Some(c) = conn.as_ref() {
+            let away = crate::social::away();
+            let text = format!("{}{}{}", activity_text(away), if crate::social::dnd() { "dnd" } else { "" }, away);
+            if text != published || PUB_REPUBLISH.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                publish_with(&token, &me, c, away, true);
+                published = text;
+            }
+        }
+        if last_beat.elapsed() > Duration::from_secs(25) {
+            send(ws, "\n".into())?;
+            last_beat = Instant::now();
+        }
+        let msg = match ws.read() {
+            Ok(tungstenite::Message::Text(t)) => t.to_string(),
+            Ok(tungstenite::Message::Binary(b)) => String::from_utf8_lossy(&b).into_owned(),
+            Ok(tungstenite::Message::Close(c)) => return Err(format!("closed: {c:?}")),
+            Ok(_) => continue,
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let (cmd, body) = parse(&msg);
+        match cmd.as_str() {
+            "CONNECTED" if conn.is_none() => {
+                send(ws, frame("SUBSCRIBE", &[("id", sub), ("destination", dest), ("ec-coord-accept-language", "en"), ("authorization", &format!("Bearer {token}"))], ""))?;
+            }
+            "ERROR" => return Err(format!("STOMP error: {}", crate::olsocial::scrub(body.chars().take(200).collect::<String>(), &token))),
+            "MESSAGE" if conn.is_none() => {
+                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                if v["type"].as_str() == Some("core.connect.v1.connected") {
+                    if let Some(c) = v["connectionId"].as_str() {
+                        *conn = Some(format!("{c}#{sub}"));
+                        log("eos publisher: connected; \"In Steam\" status published");
+                    }
+                }
+            }
+            _ => {} // the launcher's connection handles everything else
+        }
+    }
+}
+
+/// Epic refused the launcher's way: after two refusals in a row, the older path for this run.
+fn ol_refused(why: &str) {
+    let n = OL_REFUSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let mut f = OL_FAILED_AT.lock().unwrap();
+    if n >= 2 && f.is_none() {
+        *f = Some(Instant::now());
+        log(&format!("eos: Epic refused the launcher's connection twice ({why}); using the older connection for an hour"));
+    }
+}
+
+/// The launcher's way: legendary's login for the connection, status, chat, parties and friends.
+fn ol_session(state: &State, me: &str, user: &Value) -> Result<(), String> {
+    let token = user["access_token"].as_str().ok_or("no token")?.to_string();
+    let left = user["expires_at"].as_str().and_then(chrono_left).unwrap_or(3600);
+    *SEND.lock().unwrap() = Some((me.to_string(), token.clone()));
+    ensure_chat_key(me, &token);
+    crate::social::refresh_friends(state, me, &token);
+    refresh_avatars_now_and_then(state);
+    // (its errors are marked, so a refusal never discards the saved EOS token)
+    connected_session(state, me, token, Instant::now(), left, true).map_err(|e| format!("launcher connection: {e}"))
+}
+
+/// Friends' Fortnite outfits (their pictures) come only from a Fortnite session (the approved sign-in
+/// chain, 9.2): with the launcher's connection it runs on its own, at most once a day or when friends
+/// have no picture yet (at most every 6 h), never while an Epic game runs. Pictures are kept on disk.
+fn refresh_avatars_now_and_then(state: &State) {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let stamp = state.data_dir.join("social-avatars-at.txt");
+    let last = std::fs::read_to_string(&stamp).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
+    let age = crate::accounts::now().saturating_sub(last);
+    let missing = crate::social::friends_without_avatar();
+    if !(age > 24 * 3600 || (missing > 0 && age > 6 * 3600)) || game_running(state) || RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let st = crate::social::state();
+    std::thread::spawn(move || {
+        let _done = scopeguard(|| RUNNING.store(false, std::sync::atomic::Ordering::SeqCst));
+        let Some(st) = st else { return };
+        let Ok((_, legendary)) = crate::social::active_token(&st) else { return };
+        let _ = std::fs::write(&stamp, crate::accounts::now().to_string());
+        let a = agent();
+        let r = (|| {
+            let code = read("exchange (pictures)", a.get(&format!("{ACCOUNT_API}/exchange")).header("Authorization", &format!("bearer {legendary}")).call())?["code"].as_str().ok_or("no code")?.to_string();
+            let basic = base64::engine::general_purpose::STANDARD.encode(FORTNITE_CLIENT);
+            let fnt = read(
+                "fortnite token (pictures)",
+                a.post(&format!("{ACCOUNT_API}/token")).header("Authorization", &format!("basic {basic}")).header("Content-Type", "application/x-www-form-urlencoded").send(format!("grant_type=exchange_code&exchange_code={code}&token_type=eg1")),
+            )?["access_token"]
+                .as_str()
+                .ok_or("no fortnite token")?
+                .to_string();
+            fetch_avatars(&a, &fnt);
+            let _ = read("end fortnite session", a.delete(&format!("{ACCOUNT_API}/sessions/kill/{fnt}")).header("Authorization", &format!("bearer {fnt}")).call());
+            Ok::<_, String>(())
+        })();
+        match r {
+            Ok(()) => crate::social::list_changed(&st),
+            Err(e) => log(&format!("eos: friends' pictures not refreshed: {e}")),
+        }
+    });
+}
+
+/// Runs `f` when dropped.
+struct Guard<F: FnMut()>(F);
+impl<F: FnMut()> Drop for Guard<F> {
+    fn drop(&mut self) {
+        (self.0)()
+    }
+}
+fn scopeguard<F: FnMut()>(f: F) -> Guard<F> {
+    Guard(f)
+}
+
+/// Our status the launcher's way, with weener's text (Epic keeps none on this connection). Do Not
+/// Disturb goes as away (Epic's apps show "dnd" as offline). No hidden status: Epic refuses
+/// "offline" and removing it here; Invisible leaves this connection instead (ol_steps_aside).
+fn ol_publish(token: &str, me: &str, conn: &str, away: bool) -> Result<Value, String> {
+    let status = if away || crate::social::dnd() { "away" } else { "online" };
+    let text = activity_text(status == "away");
+    crate::olsocial::publish_status(token, me, conn, status, Some(&text).filter(|t| !t.is_empty()).map(|t| t.as_str()))
 }
 
 // ---- Sending chat messages (Epic's signed DM format, see the notes at the top) ----------------
@@ -341,9 +715,13 @@ fn check_party(token: &str, me: &str) -> bool {
 static INVITES: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
 
 fn remember_invite(inv: Value) {
+    let now = crate::accounts::now();
     let mut l = INVITES.lock().unwrap();
-    l.retain(|x| x["partyId"] != inv["partyId"]);
+    // (expired ones go now, and at most 50 kept: a friend can't grow it without end)
+    l.retain(|x| x["partyId"] != inv["partyId"] && x["expires"].as_str().map(crate::news::parse_time).filter(|&t| t > 0).is_none_or(|t| t > now));
     l.push(inv);
+    let extra = l.len().saturating_sub(50);
+    l.drain(..extra);
 }
 
 /// The invites still open (not expired).
@@ -404,6 +782,9 @@ fn create_party() -> Result<String, String> {
             .send(json!({ "connection_id": public, "yield_leadership": false }).to_string()),
     )?;
     log(&format!("eos: party created ({id})"));
+    // Read the party at once (Leave said "You're not in a party" until the next minute's check; PC2,
+    // 2026-12-14).
+    PARTY_CHECK_NOW.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(id)
 }
 
@@ -436,7 +817,15 @@ pub fn request_to_join(friend: &str) -> Result<(), String> {
 
 /// Accepts a Fortnite party invite with the EOS token (join + connect), user 2026-12-08; the UI
 /// then opens Fortnite. Leaves the current party.
+/// An Epic party id: 32 hex characters (it goes into Epic's party URLs and Steam's invite markup).
+pub fn valid_party_id(id: &str) -> bool {
+    id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 pub fn join_party(party: &str) -> Result<(), String> {
+    if !valid_party_id(party) {
+        return Err("not an Epic party id".into());
+    }
     INVITES.lock().unwrap().retain(|x| x["partyId"].as_str() != Some(party));
     let (me, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
     let (public, private) = PARTY_CONNS.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
@@ -455,6 +844,7 @@ pub fn join_party(party: &str) -> Result<(), String> {
             .header("Content-Type", "application/json")
             .send(json!({ "connection_id": public, "yield_leadership": false }).to_string()),
     )?;
+    PARTY_CHECK_NOW.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
 
@@ -482,6 +872,9 @@ static CACHE: std::sync::Mutex<Option<(String, String, Instant, u64)>> = std::sy
 
 /// Epic rejected the token (expired, 401): the next connection gets a fresh one.
 fn forget_token_if_rejected(err: &str) {
+    if err.starts_with("launcher connection:") {
+        return; // legendary's login, not the EOS token
+    }
     let e = err.to_lowercase();
     if e.contains("401") || e.contains("expired") || e.contains("authentication") || e.contains("unauthorized") {
         *CACHE.lock().unwrap() = None;
@@ -494,7 +887,7 @@ fn forget_token_if_rejected(err: &str) {
 
 type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
 
-fn frame(command: &str, headers: &[(&str, &str)], body: &str) -> String {
+pub(crate) fn frame(command: &str, headers: &[(&str, &str)], body: &str) -> String {
     let mut s = format!("{command}\n");
     for (k, v) in headers {
         s.push_str(&format!("{k}:{v}\n"));
@@ -506,25 +899,25 @@ fn frame(command: &str, headers: &[(&str, &str)], body: &str) -> String {
 }
 
 /// Parses a STOMP frame: (command, body).
-fn parse(frame: &str) -> (String, String) {
+pub(crate) fn parse(frame: &str) -> (String, String) {
     let f = frame.trim_start_matches(['\n', '\r']);
     let (head, body) = f.split_once("\n\n").unwrap_or((f, ""));
     (head.lines().next().unwrap_or("").to_string(), body.trim_end_matches('\0').to_string())
 }
 
-fn hex() -> String {
+pub(crate) fn hex() -> String {
     let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     format!("{:032x}", n ^ ((std::process::id() as u128) << 70))
 }
 
-fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// The status text: "Playing <game> on Steam" while a Steam game runs and the setting
 /// "Show my Steam game on Epic" is on (user, 2026-12-08), else "In Steam": Epic shows the state in
 /// front of it ("Online - In Steam", "Away - In Steam"; user, 2026-12-09).
-fn activity_text(away: bool) -> String {
+pub(crate) fn activity_text(away: bool) -> String {
     let game = crate::social::steam_game();
     let settings = std::fs::read_to_string(crate::social::data_dir().join("settings.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let on = settings.as_ref().is_none_or(|v| v["showSteamGameOnEpic"] != json!(false)); // on unless turned off (user, 2026-12-09)
@@ -592,7 +985,7 @@ fn publish_internal(token: &str, me: &str, status: &str) {
 /// weener's sessions carry this tag, so another weener PC on the same account sees them as weener,
 /// not as the account playing elsewhere (social.rs `eos_presence`; user, 2026-12-09).
 pub const WEENER_CONN_PROP: &str = "weener";
-fn weener_conn_props() -> Value {
+pub(crate) fn weener_conn_props() -> Value {
     json!({ WEENER_CONN_PROP: "1" })
 }
 
@@ -600,10 +993,23 @@ fn weener_conn_props() -> Value {
 pub static EXTRA_PROPS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
 /// Ask the session loop to publish again now.
 pub static REPUBLISH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The same for the "In Steam" publisher (its own flag: a shared one went to whichever read it first).
+static PUB_REPUBLISH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Asks both connections to publish their status again.
+pub fn republish() {
+    REPUBLISH.store(true, std::sync::atomic::Ordering::SeqCst);
+    PUB_REPUBLISH.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Our own presence: online/away with "Online in Steam" (user, 2026-12-08).
 fn publish(token: &str, me: &str, connection: &str, away: bool) {
-    if launcher_mode() {
+    publish_with(token, me, connection, away, false)
+}
+
+/// `public_only`: just the Fortnite-product status (the "In Steam" publisher: Epic launcher's
+/// connection already holds the status in Epic's general namespace).
+fn publish_with(token: &str, me: &str, connection: &str, away: bool, public_only: bool) {
+    if launcher_mode() && !public_only {
         let status = if crate::social::dnd() { "dnd" } else if away { "away" } else { "online" };
         // The "In Steam" text, and Fortnite's Invite (party.invitable), as in the other path.
         let body = json!({ "status": status, "activity": { "value": activity_text(away) }, "conn": { "props": weener_conn_props() }, "party": { "invitable": true, "joinable": false } });
@@ -628,7 +1034,9 @@ fn publish(token: &str, me: &str, connection: &str, away: bool) {
         }
     }
     let step = format!("presence {}", body["status"].as_str().unwrap_or(""));
-    publish_internal(token, me, body["status"].as_str().unwrap_or("online"));
+    if !public_only {
+        publish_internal(token, me, body["status"].as_str().unwrap_or("online"));
+    }
     let _ = read(&step, agent().patch(&url).header("Authorization", &format!("Bearer {token}")).header("Content-Type", "application/json").send(body.to_string()));
 }
 
@@ -677,8 +1085,14 @@ fn session(state: &State) -> Result<(), String> {
         let act = a.active().ok_or("no Epic account")?;
         (act.id.clone(), a.config_dir(&act.id))
     };
-    let _ = state.legendary.run(&cfg, &["status", "--json"]);
-    let user: Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("no login")?;
+    // legendary renews its login on any call; only needed when it's close to expiring (running it on
+    // every reconnect added ~3 s to each).
+    let read_user = || -> Option<Value> { std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()) };
+    let fresh = read_user().and_then(|u| u["expires_at"].as_str().and_then(chrono_left)).is_some_and(|left| left > 900);
+    if !fresh {
+        let _ = state.legendary.run(&cfg, &["status", "--json"]);
+    }
+    let user: Value = read_user().ok_or("no login")?;
     // The launcher's way (user-approved test, 2026-12-09; settings.json socialLogin "launcher", the
     // old path stays the default): Epic's launcher calls the party, chat, presence and key services
     // with its own account login, and legendary's login carries the same permissions
@@ -686,6 +1100,12 @@ fn session(state: &State) -> Result<(), String> {
     // nothing for a game's own sign-in to cancel. legendary renews the login (status above); the
     // connection is rebuilt before it expires.
     IN_GAME.store(false, std::sync::atomic::Ordering::SeqCst);
+    // (Invisible never uses it: the only status it accepts that might hide you, "dnd", isn't
+    // verified to show as offline everywhere.)
+    // (nor while a game shows its own status: see ol_steps_aside)
+    if ol_forced() && !ol_steps_aside(state) {
+        return ol_session(state, &me, &user);
+    }
     if launcher_mode() {
         return launcher_session(state, &me, &user);
     }
@@ -693,7 +1113,7 @@ fn session(state: &State) -> Result<(), String> {
     if CACHE.lock().unwrap().is_none() {
         *CACHE.lock().unwrap() = load_token();
     }
-    let cached = CACHE.lock().unwrap().clone().filter(|(acct, _, at, ttl)| acct == &me && at.elapsed().as_secs() + 300 < *ttl);
+    let cached = CACHE.lock().unwrap().clone().filter(|(acct, _, at, ttl)| acct == &me && at.elapsed().as_secs() + 300 < *ttl).filter(|_| !TEST_SKIP_CACHE.swap(false, std::sync::atomic::Ordering::SeqCst));
     let (token, started, ttl) = match cached {
         Some((_, t, at, ttl)) => {
             *SEND.lock().unwrap() = Some((me.clone(), t.clone()));
@@ -708,6 +1128,13 @@ fn session(state: &State) -> Result<(), String> {
             if game_running(state) {
                 IN_GAME.store(true, std::sync::atomic::Ordering::SeqCst);
                 log("eos: an Epic game is running; connecting with legendary's login until it closes");
+                // Epic launcher's connection (user, 2026-12-14: "Yes, live friends in game"): friends'
+                // presence keeps coming in game; its bare status, published once, doesn't hide the
+                // game's for Fortnite or weener viewers (they merge per namespace). Invisible, or
+                // Epic refusing it: the older status-less fallback.
+                if ol_ok() && !crate::social::invisible() {
+                    return ol_session(state, &me, &user);
+                }
                 return launcher_session(state, &me, &user);
             }
             // The friends list first (its pictures are fetched during this sign-in).
@@ -726,7 +1153,7 @@ fn session(state: &State) -> Result<(), String> {
     if let Some(lt) = user["access_token"].as_str() {
         ensure_chat_key(&me, lt);
     }
-    connected_session(state, &me, token, started, ttl)
+    connected_session(state, &me, token, started, ttl, false)
 }
 
 /// The launcher's way: legendary's login for chat, keys and parties, the launcher's EOS token for
@@ -742,26 +1169,33 @@ fn launcher_session(state: &State, me: &str, user: &Value) -> Result<(), String>
     // The live connection and your status: the launcher's EOS token (presence scope), made from
     // legendary's login as the launcher client for the launcher's deployment (test 1).
     let (eos, eos_ttl) = launcher_eos_token(&token)?;
-    connected_session(state, me, eos, Instant::now(), eos_ttl.min(left.max(600)))
+    connected_session(state, me, eos, Instant::now(), eos_ttl.min(left.max(600)), false)
 }
 
 /// Connected the launcher's way only because an Epic game runs (the in-game fallback).
 static IN_GAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The live connection (STOMP), status, invites and messages, with a token from either path.
-fn connected_session(state: &State, me: &str, token: String, started: Instant, ttl: u64) -> Result<(), String> {
+/// The live connection (STOMP), status, invites and messages, with a token from either path. `ol`:
+/// Epic's launcher connection (olsocial.rs) with legendary's login, else EOS's with an EOS token.
+fn connected_session(state: &State, me: &str, token: String, started: Instant, ttl: u64, ol: bool) -> Result<(), String> {
     let me = me.to_string();
-    let req = tungstenite::ClientRequestBuilder::new(CONNECT.parse().map_err(|e| format!("{e}"))?)
-        .with_header("Authorization", format!("Bearer {token}"))
-        .with_header("Epic-Connect-Device-Id", " ")
-        .with_header("Epic-Connect-Protocol", "stomp");
-    let (mut ws, _): (Socket, _) = tungstenite::connect(req).map_err(|e| format!("connect: {e}"))?;
-    if let tungstenite::stream::MaybeTlsStream::Rustls(s) = ws.get_mut() {
-        let _ = s.sock.set_read_timeout(Some(Duration::from_millis(500)));
-    }
     let send = |ws: &mut Socket, t: String| ws.send(tungstenite::Message::text(t)).map_err(|e| e.to_string());
-    send(&mut ws, frame("CONNECT", &[("accept-version", "1.0,1.1,1.2"), ("heart-beat", "30000,0"), ("authorization", &format!("Bearer {token}"))], ""))?;
-    let sub = format!("sub-eas-{}", hex());
+    let (mut ws, sub) = if ol {
+        crate::olsocial::open(&token, &me)?
+    } else {
+        let req = tungstenite::ClientRequestBuilder::new(CONNECT.parse().map_err(|e| format!("{e}"))?)
+            .with_header("Authorization", format!("Bearer {token}"))
+            .with_header("Epic-Connect-Device-Id", " ")
+            .with_header("Epic-Connect-Protocol", "stomp");
+        let (mut ws, _): (Socket, _) = tungstenite::connect(req).map_err(|e| format!("connect: {e}"))?;
+        if let tungstenite::stream::MaybeTlsStream::Rustls(s) = ws.get_mut() {
+            let _ = s.sock.set_read_timeout(Some(Duration::from_millis(500)));
+        }
+        send(&mut ws, frame("CONNECT", &[("accept-version", "1.0,1.1,1.2"), ("heart-beat", "30000,0"), ("authorization", &format!("Bearer {token}"))], ""))?;
+        (ws, format!("sub-eas-{}", hex()))
+    };
+    // (cleared however this session ends)
+    let _active = scopeguard(|| OL_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst));
     // Launcher mode subscribes the way the launcher's social app does (its own deployment), which is
     // what makes Epic count the connection for presence in the general namespace.
     let dest = if launcher_mode() { format!("deploymentId/{LAUNCHER_DEPLOYMENT}/epicAccountId/{me}") } else { format!("deploymentId/{DEPLOYMENT}/epicAccountId/{me}") };
@@ -773,19 +1207,34 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
     let mut published_text = String::new();
     // Party check (user, 2026-12-08): read our account's current party with the EOS token (no
     // Fortnite sign-in) - a party held elsewhere (Fortnite on a phone) means "playing elsewhere".
-    let mut last_party = Instant::now() - Duration::from_secs(120);
-    log("eos: connecting");
+    // None = check at once. (Instant::now() - 120 s panicked on a PC up for less than two minutes, as
+    // when Steam starts with Windows: crash report #9, 2026-12-14.)
+    let mut last_party: Option<Instant> = None;
+    let mut token_cancelled = false;
+    let mut last_status = Instant::now();
+    log(if ol { "eos: connecting (Epic launcher's connection)" } else { "eos: connecting" });
     loop {
         if started.elapsed().as_secs() + 120 > ttl {
             return Ok(()); // token about to expire: reconnect with a new one
         }
-        if IN_GAME.load(std::sync::atomic::Ordering::SeqCst) && !game_running(state) {
+        if IN_GAME.load(std::sync::atomic::Ordering::SeqCst) && !game_running(state) && !(ol && ol_forced()) {
             log("eos: the Epic game closed; reconnecting the usual way");
+            PLANNED_END.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(conn) = &connection {
-                publish_offline(&token, &me, conn);
+                // (the launcher's connection: its status ends with the connection)
+                if !ol {
+                    publish_offline(&token, &me, conn);
+                }
             }
+            let _ = ws.close(None);
             return Ok(());
         }
+        if ol && connection.is_some() {
+            *OL_LAST_UP.lock().unwrap() = Some((Instant::now(), me.clone()));
+        }
+        // The launcher's connection publishes its status again every 15 min, as the launcher does
+        // (Epic may let an unrefreshed one lapse, and sends friends' presence only while it's there).
+        let status_due = ol && last_status.elapsed() > Duration::from_secs(15 * 60);
         // Steam went away / came back: publish it.
         if let Some(conn) = &connection {
             let away = crate::social::away();
@@ -794,6 +1243,25 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
             // Playing on another device: its status shows; weener doesn't publish over it.
             // Playing elsewhere, or an Epic game launched here: the game's own status shows; weener
             // stays connected (friends' presence, chat, invites) but doesn't publish over it.
+            // The launcher's connection can't remove its status or keep it out of a game's way:
+            // reconnect the other way (this connection's status ends with it).
+            if ol && ol_steps_aside(state) {
+                log("eos: Invisible; leaving Epic launcher's connection");
+                PLANNED_END.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = ws.close(None);
+                return Ok(());
+            }
+            // The launcher's connection chosen (socialLogin "ol") and nothing in its way any more
+            // (Invisible off, the game closed, not playing elsewhere): back to it.
+            if !ol && ol_forced() && !ol_steps_aside(state) {
+                log("eos: back to Epic launcher's connection");
+                PLANNED_END.store(true, std::sync::atomic::Ordering::SeqCst);
+                if !IN_GAME.load(std::sync::atomic::Ordering::SeqCst) {
+                    publish_offline(&token, &me, conn);
+                }
+                let _ = ws.close(None);
+                return Ok(());
+            }
             if crate::social::invisible() {
                 // Invisible: your status removed (you look offline), chat and friends stay connected.
                 if published_text != "(invisible)" {
@@ -803,32 +1271,71 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
                 published_text = String::from("(invisible)");
             } else if crate::social::is_playing_elsewhere() || game_running(state) {
                 // Our own session goes offline, so only the other device's status shows (no overlap).
+                // (The launcher's connection keeps a bare "online", published once and not refreshed
+                // while the game's status shows: Epic refuses removing it and sends friends' presence
+                // only to a connection that has one; refreshing it would hide the game's from Epic
+                // launcher viewers again.)
                 if published_text != "(elsewhere)" {
-                    publish_offline(&token, &me, conn);
+                    if ol {
+                        let _ = crate::olsocial::publish_status(&token, &me, conn, "online", None);
+                        last_status = Instant::now();
+                    } else {
+                        publish_offline(&token, &me, conn);
+                    }
+                    published_away = away;
                 }
                 published_text = String::from("(elsewhere)");
-            } else if away != published_away || text != published_text || REPUBLISH.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                if published_text == "(invisible)" {
+            } else if away != published_away || text != published_text || status_due || REPUBLISH.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                if !ol && published_text == "(invisible)" {
                     let _ = crate::social::xmpp_presence("available");
                 }
                 published_text = text;
-                publish(&token, &me, conn, away);
+                if ol {
+                    let _ = ol_publish(&token, &me, conn, away);
+                    last_status = Instant::now();
+                } else {
+                    publish(&token, &me, conn, away);
+                }
                 published_away = away;
             }
         }
         // Every minute, and at once when your own presence changes (a game on another device
         // closing or opening: its party goes with it).
-        if last_party.elapsed() > Duration::from_secs(60) || PARTY_CHECK_NOW.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            last_party = Instant::now();
+        // The token was cancelled by an Epic game's own sign-in (Fortnite's cancels it, 2026-12-14):
+        // the live connection was authorised when it opened and is kept while the game runs, so
+        // friends' status keeps coming (the fallback gets none); once the game closes, a fresh
+        // connection (its status can't be published with a cancelled token).
+        if token_cancelled && !game_running(state) {
+            log("eos: the game closed; reconnecting with a fresh token");
+            PLANNED_END.store(true, std::sync::atomic::Ordering::SeqCst);
+            *CACHE.lock().unwrap() = None;
+            let _ = std::fs::remove_file(token_file());
+            let _ = ws.close(None);
+            return Ok(());
+        }
+        if !token_cancelled && (last_party.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) || PARTY_CHECK_NOW.swap(false, std::sync::atomic::Ordering::SeqCst)) {
+            last_party = Some(Instant::now());
             if !check_party(&token, &me) {
-                return Err("token rejected (401)".into());
+                if !ol && game_running(state) {
+                    log("eos: token cancelled by the game's sign-in; keeping the live connection while the game runs");
+                    token_cancelled = true;
+                } else {
+                    return Err("token rejected (401)".into());
+                }
             }
         }
         // Renew before Epic ends it: a fresh token ~5 min before this one expires (no outage).
         if started.elapsed().as_secs() + 300 >= ttl {
             log("eos: token about to expire; reconnecting with a fresh one");
-            *CACHE.lock().unwrap() = None;
+            // (the launcher's connection runs on legendary's login: the saved EOS token is kept)
+            if !ol {
+                *CACHE.lock().unwrap() = None;
+            }
+            let _ = ws.close(None);
             return Ok(());
+        }
+        if TEST_DROP.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err("IO error: dropped for a test (social.testDrop)".into());
         }
         if last_beat.elapsed() > Duration::from_secs(25) {
             send(&mut ws, "\n".into())?;
@@ -853,6 +1360,10 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
             log(&format!("eos: {cmd} {kind}"));
         }
         match cmd.as_str() {
+            "CONNECTED" if !subscribed && ol => {
+                crate::olsocial::subscribe(&mut ws, &sub, &me)?;
+                subscribed = true;
+            }
             "CONNECTED" if !subscribed => {
                 send(&mut ws, frame("SUBSCRIBE", &[("id", &sub), ("destination", &dest), ("ec-coord-accept-language", "en"), ("authorization", &format!("Bearer {token}"))], ""))?;
                 // Party messages (invites) come on a second, "parties-internal" subscription.
@@ -861,10 +1372,49 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
                 send(&mut ws, frame("SUBSCRIBE", &[("id", &psub), ("destination", &dest), ("ec-coord-accept-language", "en"), ("ec-coord-temporary-subscription", "parties-internal"), ("authorization", &format!("Bearer {token}"))], ""))?;
                 subscribed = true;
             }
-            "ERROR" => return Err(format!("STOMP error: {}", body.chars().take(200).collect::<String>())),
+            "ERROR" => {
+                let line = crate::olsocial::scrub(body.chars().take(200).collect::<String>(), &token);
+                if ol {
+                    ol_refused("STOMP error");
+                }
+                return Err(format!("STOMP error: {line}"));
+            }
             "MESSAGE" => {
                 let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 match v["type"].as_str().unwrap_or("") {
+                    // (once per connection, both ways: the party subscription gets its own copy)
+                    "core.connect.v1.connected" if connection.is_some() => {}
+                    "core.connect.v1.connected" if ol => {
+                        if let Some(c) = v["connectionId"].as_str() {
+                            // One connection id for everything (status, party join), as the launcher.
+                            *RAW_CONN.lock().unwrap() = Some(c.to_string());
+                            *PARTY_CONNS.lock().unwrap() = Some((c.to_string(), c.to_string()));
+                            // Epic sends friends' presence once this connection has a status: publish
+                            // it at once (bare while a game's own status shows).
+                            let in_game = crate::social::is_playing_elsewhere() || game_running(state);
+                            let r = if in_game { crate::olsocial::publish_status(&token, &me, c, "online", None) } else { ol_publish(&token, &me, c, crate::social::away()) };
+                            if let Err(e) = r {
+                                // (only a real refusal counts: a 429 or a network hiccup doesn't)
+                                if e.contains("HTTP 401") || e.contains("HTTP 403") {
+                                    ol_refused("status refused");
+                                }
+                                return Err(e);
+                            }
+                            OL_REFUSED.store(0, std::sync::atomic::Ordering::SeqCst);
+                            OL_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+                            published_away = crate::social::away();
+                            last_status = Instant::now();
+                            published_text = if in_game { "(elsewhere)".into() } else { format!("{}{}", activity_text(published_away), if crate::social::dnd() { "dnd" } else { "" }) };
+                            crate::social::set_own_conn(c);
+                            connection = Some(c.to_string());
+                            crate::social::set_eos_connected(true, &me);
+                            crate::social::eos_resync();
+                            crate::social::link_update(state);
+                            log("eos: connected the launcher's way; status published");
+                        }
+                    }
+                    // Friendship changes (requests, accepted, removed, blocks): the lists again.
+                    t if ol && t.starts_with("friends.v1.") => crate::social::friendship_changed(),
                     "core.connect.v1.connected" => {
                         if let Some(c) = v["connectionId"].as_str() {
                             *RAW_CONN.lock().unwrap() = Some(c.to_string());
@@ -891,8 +1441,17 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
                             crate::social::set_own_conn(&conn);
                             connection = Some(conn);
                             crate::social::set_eos_connected(true, &me);
-                            state.emit("social.changed", json!(true));
-                            log("eos: connected; presence published (In Steam)");
+                            // The in-game fallback (IN_GAME) gets no friends' presence (it has no
+                            // status): friends keep their last-known status until the game closes,
+                            // then the usual connection resyncs them. Dropping them all made every
+                            // Epic friend look offline during a game (user: "friends randomly go offline").
+                            if IN_GAME.load(std::sync::atomic::Ordering::SeqCst) {
+                                log("eos: connected (in-game fallback); friends keep their last-known status until the game closes");
+                            } else {
+                                crate::social::eos_resync();
+                            }
+                            crate::social::link_update(state);
+                            log(if game_running(state) { "eos: connected; stepping aside for the game's status" } else { "eos: connected; presence published (In Steam)" });
                         }
                     }
                     "presence.v1.UPDATE" => {
@@ -914,7 +1473,11 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
                             log("eos invite sent");
                             continue;
                         }
-                        log(&format!("eos invite from {}", p["inviter_dn"].as_str().unwrap_or("?")));
+                        // (never a friend's name in the log: logs can go into crash reports)
+                        log("eos invite received");
+                        if !p["party_id"].as_str().is_some_and(valid_party_id) {
+                            continue;
+                        }
                         let inv = json!({ "partyId": p["party_id"], "from": p["inviter_id"], "fromName": p["inviter_dn"], "expires": p["expires_at"], "at": crate::accounts::now() });
                         remember_invite(inv.clone());
                         state.emit("social.invite", inv);
@@ -943,10 +1506,14 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
         let _ = &connection;
         if crate::social::offline() || state.accounts.lock().unwrap().active().map(|a| a.id.as_str()) != Some(me.as_str()) {
             // Going offline (or switching account): remove this connection's status first, or Epic
-            // keeps showing it after the connection closes.
+            // keeps showing it after the connection closes. (The launcher's way: the status ends
+            // with the connection.)
             if let Some(conn) = &connection {
-                publish_offline(&token, &me, conn);
+                if !ol {
+                    publish_offline(&token, &me, conn);
+                }
             }
+            let _ = ws.close(None);
             return Ok(());
         }
     }
@@ -955,38 +1522,60 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
 /// An Epic game launched through weener is running: its own presence (e.g. "Battle Royale
 /// Lobby") replaces weener's "Online in Steam" (user, 2026-12-08), so weener steps aside.
 pub fn game_running(state: &State) -> bool {
+    if TEST_GAME.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
     std::fs::read_dir(state.data_dir.join("launch")).into_iter().flatten().flatten().any(|e| e.path().extension().is_some_and(|x| x == "json"))
 }
 
 pub fn start(state: Arc<State>) {
+    publisher_start(state.clone());
     std::thread::spawn(move || {
-        let mut wait = 10;
+        let mut fails = 0;
         loop {
             while crate::social::offline() {
                 std::thread::sleep(Duration::from_secs(2));
             }
+            let began = Instant::now();
             let r = session(&state);
+            // Friends' presence is kept (social::set_eos_connected); the UI hears of the drop only if
+            // it lasts (social::link_update).
             crate::social::set_eos_connected(false, "");
-            state.emit("social.changed", json!(false));
-            match r {
-                Ok(()) => wait = 10,
+            crate::social::link_update(&state);
+            let planned = PLANNED_END.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let wait = match r {
+                // A planned end after a working session (the token renewed, the account switched, an
+                // Epic game closed), or one weener ended on purpose: connect again at once. Before, a
+                // renewal waited 10 s.
+                Ok(()) if planned || began.elapsed() > Duration::from_secs(30) => {
+                    fails = 0;
+                    Duration::from_millis(200)
+                }
+                Ok(()) => {
+                    fails += 1;
+                    crate::social::retry_after(fails, false)
+                }
                 Err(e) => {
                     log(&format!("eos: {e}"));
                     forget_token_if_rejected(&e);
-                    // A network failure (no connection, a timeout) is tried again within a minute:
-                    // after an outage chat stayed down 4.5 minutes (second PC, 2026-12-12). Epic
-                    // refusing the sign-in keeps the long backoff (no hammering Epic's logins).
-                    let network = ["URL error", "IO error", "Unable to connect", "timed out", "os error", "Connection"].iter().any(|w| e.contains(w));
-                    wait = (wait * 2).min(if network { 60 } else { 600 });
+                    fails += 1;
+                    // A network failure comes back within seconds, like Epic's launcher; Epic refusing
+                    // the sign-in keeps the long backoff (no hammering Epic's logins). While an Epic
+                    // game runs a refused EOS token is expected (Fortnite's own sign-in cancels it):
+                    // the next connect is the launcher's, which signs in nowhere, so it goes at once
+                    // (it waited 30 s, 2026-12-14).
+                    let refused = !crate::social::is_network_error(&e);
+                    // (the in-game fallback's sign-in is the launcher client's, not Fortnite's)
+                    let to_launcher = refused && !e.starts_with("launcher connection:") && game_running(&state);
+                    crate::social::retry_after(fails, refused && !to_launcher)
                 }
-            }
+            };
             // Waiting for an Epic game to close: reconnect as soon as it does, not after the
             // backoff (chat stayed down up to 10 minutes after Fortnite closed, 2026-12-10).
-            let mut slept = 0;
+            let until = Instant::now() + wait;
             let blocked_by_game = game_running(&state);
-            while slept < wait {
-                std::thread::sleep(Duration::from_secs(2));
-                slept += 2;
+            while Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(200).min(until.saturating_duration_since(Instant::now())));
                 if blocked_by_game && !game_running(&state) {
                     break;
                 }
@@ -1182,7 +1771,7 @@ fn launcher_mode() -> bool {
 }
 
 /// Seconds until legendary's "expires_at" ("2026-12-10T05:12:34.567Z"), if it can be read.
-fn chrono_left(expires: &str) -> Option<u64> {
+pub(crate) fn chrono_left(expires: &str) -> Option<u64> {
     let d = expires.get(..19)?;
     let (date, time) = d.split_once('T')?;
     let v: Vec<i64> = date.split('-').chain(time.split(':')).filter_map(|x| x.parse().ok()).collect();
