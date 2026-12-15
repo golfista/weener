@@ -101,6 +101,9 @@ fn inputs(game: &Value, sgdb: bool) -> String {
     let epic_first = if epic_key_art_first(game) {
         let rev = server_art(game).and_then(|a| a["rev"].as_str().map(str::to_string)).unwrap_or_default();
         format!("|epic-key-art=6|srv={rev}")
+    } else if let Some(rev) = server_art(game).and_then(|a| a["rev"].as_str().map(str::to_string)) {
+        // other games the server lists (Fortnite's modes: their icons); `start_watch` compares this
+        format!("|srv={rev}")
     } else {
         String::new()
     };
@@ -193,6 +196,14 @@ fn server_art(game: &Value) -> Option<Value> {
     entry["assets"].as_object().is_some_and(|a| !a.is_empty()).then_some(entry)
 }
 
+/// Where Steam draws the logo on the banner, as the server gives it (Steam's own logo position:
+/// `{ pinnedPosition, nWidthPct, nHeightPct }`), checked; None when absent or not one of Steam's.
+fn logo_position(v: &Value) -> Option<Value> {
+    let pin = v["pinnedPosition"].as_str().filter(|p| ["BottomLeft", "UpperLeft", "CenterCenter", "UpperCenter", "BottomCenter"].contains(p))?;
+    let pct = |k: &str| v[k].as_f64().filter(|n| (1.0..=100.0).contains(n));
+    Some(json!({ "pinnedPosition": pin, "nWidthPct": pct("nWidthPct")?, "nHeightPct": pct("nHeightPct")? }))
+}
+
 /// Only the stores' own image hosts are downloaded from links the server gives.
 fn allowed_art_url(url: &str) -> bool {
     ["https://cdn1.epicgames.com/", "https://cdn2.unrealengine.com/", "https://image.api.playstation.com/", "https://stats.cantv.us/art/"]
@@ -208,11 +219,17 @@ fn server_assets(agent: &ureq::Agent, entry: &Value) -> serde_json::Map<String, 
         let a = &entry["assets"][kind];
         let Some(url) = a["url"].as_str().filter(|u| allowed_art_url(u)) else { continue };
         let Some(b) = get_bytes(agent, url) else { continue };
-        let png = kind == "logo" || kind == "icon";
-        if png && !b.starts_with(b"\x89PNG") {
+        // a logo must be a PNG (transparency); an icon may be a JPEG (the PlayStation Store's tiles
+        // are, whatever the link says): Steam's UI turns it into a PNG
+        let is_png = b.starts_with(b"\x89PNG");
+        if kind == "logo" && !is_png {
             continue;
         }
-        let mut v = asset(b, if png { "png" } else { ext_of(url) }, None);
+        if kind == "icon" && !is_png && !b.starts_with(&[0xff, 0xd8]) {
+            continue;
+        }
+        let ext = if is_png { "png" } else if kind == "icon" { "jpg" } else { ext_of(url) };
+        let mut v = asset(b, ext, None);
         // crop: [w, h] or [w, h, top]
         if let Some(c) = a["crop"].as_array() {
             let n: Vec<f64> = c.iter().filter_map(Value::as_f64).collect();
@@ -333,6 +350,9 @@ fn asset(bytes: Vec<u8>, ext: &str, crop: Option<(u32, u32)>) -> Value {
     })
 }
 
+/// A 16x16 fully transparent PNG: the logo over a banner whose title is painted in.
+const BLANK_LOGO: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAGklEQVR4nGNkoBCwjBrAMBoGDKNhwDAswgAAggAAPmp6ZNoAAAAASUVORK5CYII=";
+
 fn ext_of(url: &str) -> &'static str {
     if url.split('?').next().unwrap_or(url).to_ascii_lowercase().ends_with(".png") { "png" } else { "jpg" }
 }
@@ -345,16 +365,21 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
     if let Some(v) = old.clone() {
         // A record kept after a lookup that came back without the main picture (no connection, a
         // store down) is tried again at `retryAt`, whatever its inputs say.
+        // New inputs (new pictures in the library, new links on the art server) are looked up at once,
+        // also during that wait (the Fortnite modes' covers and icons waited 2 hours, 2026-12-14).
+        let same_inputs = v["inputs"].as_str() == Some(inputs(game, sgdb_key.is_some()).as_str());
+        // a banner from Epic with no logo record from before the empty logo (2026-12-15): looked up again
+        let same_inputs = same_inputs && !(v["source"] == "epic" && v["assets"]["hero"].is_object() && !v["assets"]["logo"].is_object());
         let fresh = match v["retryAt"].as_u64() {
-            Some(r) => now < r,
-            None => v["inputs"].as_str() == Some(inputs(game, sgdb_key.is_some()).as_str()) && now.saturating_sub(v["resolvedAt"].as_u64().unwrap_or(0)) < MAX_AGE,
+            Some(r) => now < r && same_inputs,
+            None => same_inputs && now.saturating_sub(v["resolvedAt"].as_u64().unwrap_or(0)) < MAX_AGE,
         };
         if fresh {
             // Installed since: the game's own icon replaces the cached one (no other art changes).
             // Not Fortnite's: its icon is always the server's default blue "F" (a seasonal .exe icon
             // would bring a season's colour back; user, 2026-12-13).
             let mut v = v;
-            let keep_server_icon = epic_key_art_first(game) && v["source"] == "weener" && v["assets"]["icon"].is_object();
+            let keep_server_icon = v["serverIcon"] == true || (v["source"] == "weener" && v["assets"]["icon"].is_object());
             if let Some(b) = exe_icon(cache_dir, game).filter(|_| !keep_server_icon) {
                 if v["assets"]["icon"]["fp"].as_str() != Some(fingerprint(&b).as_str()) {
                     if let Some(assets) = v["assets"].as_object_mut() {
@@ -391,8 +416,22 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
         }
     }
 
+    // Other games weener's art server keeps current (Fortnite's modes; user, 2026-12-14: "banner art
+    // and icons too and they have to update"): everything it gives, the usual lookups fill the rest.
+    if out["source"] == "epic" && !epic_key_art_first(game) {
+        if let Some(entry) = server_art(game).filter(|e| e["assets"]["capsule"].is_object()) {
+            let got = server_assets(&agent, &entry);
+            if got.contains_key("capsule") {
+                out = json!({ "source": "weener", "assets": got });
+                if let Some(pos) = logo_position(&entry["assets"]["logoPosition"]) {
+                    out["logoPosition"] = pos;
+                }
+            }
+        }
+    }
+
     if out["source"] != "epic" {
-        // already found (Fortnite, above)
+        // already found (Fortnite and the server's games, above)
     } else if let Some(id) = steam_appid(&agent, title, game["developer"].as_str()) {
         // Steam's own list of the app's art (newer apps keep it under hashed paths), plus the
         // community icon used in the library list.
@@ -461,7 +500,14 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
                 assets.insert("header".into(), asset(b, ext_of(u), Some((920, 430))));
             }
         }
-        if let Some(u) = url(&["DieselGameBoxLogo"]) {
+        // Epic's wide art has the title painted in: as the banner, a logo over it (Epic's own, or
+        // Steam's name drawn as text when there is none) showed the title twice (user, 2026-12-15,
+        // Alan Wake 2, Control). The logo is an empty picture then, so the title shows once.
+        if assets.contains_key("hero") {
+            if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(BLANK_LOGO) {
+                assets.insert("logo".into(), asset(b, "png", None));
+            }
+        } else if let Some(u) = url(&["DieselGameBoxLogo"]) {
             if let Some(b) = get_bytes(&agent, &u) {
                 assets.insert("logo".into(), asset(b, "png", None));
             }
@@ -470,15 +516,32 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
     }
 
 
+    // An icon the art server keeps for a game (Fortnite's modes: Save the World, Festival, LEGO
+    // Fortnite: Odyssey, Rocket Racing; user, 2026-12-14: "find actual icons for them and keep it
+    // cached in our server") replaces whatever icon was found above. Fortnite's own came in above.
+    let mut server_icon = out["source"] == "weener" && out["assets"]["icon"].is_object();
+    if !epic_key_art_first(game) && !server_icon {
+        if let Some(entry) = server_art(game) {
+            let only_icon = json!({ "assets": { "icon": entry["assets"]["icon"].clone() } });
+            if let (Some(icon), Some(assets)) = (server_assets(&agent, &only_icon).remove("icon"), out["assets"].as_object_mut()) {
+                assets.insert("icon".into(), icon);
+                server_icon = true;
+            }
+        }
+    }
+
     // The game's own icon (its .exe's, what Windows and the Epic launcher show) wins for the
     // library list once the game is installed; kept after an uninstall.
-    let keep_server_icon = epic_key_art_first(game) && out["source"] == "weener" && out["assets"]["icon"].is_object();
+    let keep_server_icon = server_icon || (epic_key_art_first(game) && out["source"] == "weener" && out["assets"]["icon"].is_object());
     if let Some(b) = exe_icon(cache_dir, game).filter(|_| !keep_server_icon) {
         if let Some(assets) = out["assets"].as_object_mut() {
             assets.insert("icon".into(), asset(b, "png", None));
         }
     }
 
+    if server_icon {
+        out["serverIcon"] = json!(true);
+    }
     out["inputs"] = json!(inputs(game, sgdb_key.is_some()));
     out["resolvedAt"] = json!(now);
     let _ = std::fs::create_dir_all(cache_dir);
@@ -489,6 +552,7 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
         // read again now: a good record can have been written while this lookup ran (second PC)
         let now_saved = std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
         let good = |v: &Option<Value>| v.as_ref().is_some_and(|o| o["assets"].as_object().is_some_and(|a| a.contains_key("capsule")));
+        let looked_up_with = out["inputs"].clone();
         let mut keep = if good(&now_saved) {
             now_saved.unwrap()
         } else if good(&old) {
@@ -497,6 +561,8 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
             out
         };
         keep["retryAt"] = json!(now + RETRY_INCOMPLETE);
+        // the inputs this lookup was made with, so the wait isn't skipped as "new inputs" each time
+        keep["inputs"] = looked_up_with;
         if keep["assets"].as_object().is_some_and(|a| !a.is_empty()) {
             let _ = crate::sys::write_atomic(&cache, keep.to_string());
         }
@@ -553,9 +619,36 @@ pub fn save_icon(data_dir: &Path, app: &str, b64: &str) -> Result<std::path::Pat
     // icon?"). The same picture as an .ico serves both Steam's list and the desktop.
     let Some(ico) = png_to_ico(&bytes) else { return Ok(path) };
     let ico_path = dir.join(format!("{name}.ico"));
-    crate::sys::write_atomic(&ico_path, ico).map_err(|e| e.to_string())?;
+    crate::sys::write_atomic(&ico_path, &ico).map_err(|e| e.to_string())?;
+    // The same icon under a second name: Steam redraws a shortcut's icon only when its path changes
+    // (rewriting the file isn't seen), so an updated icon moves the shortcut to the other name
+    // (`icon_repoint`). Both always hold the current icon (desktop shortcuts copy either path).
+    let _ = crate::sys::write_atomic(&alt_icon_path(&ico_path), &ico);
     fix_desktop_shortcuts(data_dir);
     Ok(ico_path)
+}
+
+/// `<name>.ico` → `<name>-2.ico`.
+fn alt_icon_path(ico: &Path) -> std::path::PathBuf {
+    let stem = ico.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    ico.with_file_name(format!("{stem}-2.ico"))
+}
+
+/// After an icon changed (not its first time): the path the shortcut should move to so Steam redraws
+/// it, when the shortcut still shows weener's icon (`current`, its icon in shortcuts.vdf); None when
+/// the person picked another icon in Properties (kept) or the shortcut isn't known.
+pub fn icon_repoint(ico_path: &Path, current: Option<&str>) -> Option<std::path::PathBuf> {
+    let norm = |p: &str| p.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    let cur = norm(current?);
+    let main = norm(&ico_path.to_string_lossy());
+    let alt = alt_icon_path(ico_path);
+    if cur == main {
+        Some(alt)
+    } else if cur == norm(&alt.to_string_lossy()) {
+        Some(ico_path.to_path_buf())
+    } else {
+        None
+    }
 }
 
 /// A PNG wrapped as a one-image .ico (PNG-compressed icons: Windows Vista and later).
@@ -575,6 +668,11 @@ pub fn png_to_ico(png: &[u8]) -> Option<Vec<u8>> {
     out.extend_from_slice(&22u32.to_le_bytes()); // the image follows the header
     out.extend_from_slice(png);
     Some(out)
+}
+
+/// True for a path to one of weener's list icons (`data\icons\…`, PNG or .ico).
+pub fn is_weener_icon(path: &str) -> bool {
+    path.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase().contains("\\weener\\data\\icons\\")
 }
 
 /// True for a path to one of weener's PNG list icons (`data\icons\<name>.png`).
@@ -637,15 +735,70 @@ fn file_fp(path: &Path) -> Option<String> {
     std::fs::read(path).ok().map(|b| fingerprint(&b))
 }
 
-/// The assets of `art` that should be applied now. `applied` is what weener applied before,
-/// `{ kind: { fp, file } }` (`fp` = source asset, `file` = fingerprint of the file Steam wrote).
-/// - weener applied it and the file is unchanged: apply only if the source asset changed;
-/// - the file differs from what weener wrote, or is gone: the user changed or cleared it, so
-///   it is theirs from now on;
-/// - weener never applied it but a file exists: the user's own art, left alone.
-pub fn pending(art: &Value, applied: &Value, grid: &Path, app_id: u64) -> Value {
+/// Every file Steam has for this kind (`<appid>p.png` and `<appid>p.jpg` can both be there: Steam
+/// keeps the other extension when art of another type is set), newest first, with fingerprints.
+fn grid_files(grid: &Path, app_id: u64, kind: &str) -> Vec<(std::path::PathBuf, String, std::time::SystemTime)> {
+    let Some(suffix) = KINDS.iter().find(|k| k.0 == kind).map(|k| k.1) else { return Vec::new() };
+    let mut v: Vec<_> = ["png", "jpg", "jpeg", "webp"]
+        .iter()
+        .map(|e| grid.join(format!("{app_id}{suffix}.{e}")))
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok().filter(|m| m.is_file())?;
+            Some((p.clone(), file_fp(&p)?, m.modified().ok()?))
+        })
+        .collect();
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v
+}
+
+/// When weener last applied art for this game here: the newest grid file (of any kind) that is one
+/// weener recorded, or a record's `at`. None when nothing is known.
+fn weener_since(applied: &Value, grid: &Path, app_id: u64) -> Option<std::time::SystemTime> {
+    let mut best: Option<std::time::SystemTime> = None;
+    for (kind, _) in KINDS.iter() {
+        let rec = &applied[*kind];
+        let known = known_files(rec);
+        for (_, f, at) in grid_files(grid, app_id, kind) {
+            if known.contains(&f) && best.is_none_or(|b| at > b) {
+                best = Some(at);
+            }
+        }
+        if let Some(t) = rec["at"].as_u64().map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s)) {
+            if best.is_none_or(|b| t > b) {
+                best = Some(t);
+            }
+        }
+    }
+    // a minute's grace: Steam writes the kinds of one apply a few seconds apart
+    best.map(|b| b - Duration::from_secs(60))
+}
+
+/// The file fingerprints weener has written for a kind: the current one and earlier ones.
+fn known_files(rec: &Value) -> Vec<String> {
+    let mut k: Vec<String> = rec["files"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    if let Some(f) = rec["file"].as_str() {
+        k.push(f.to_string());
+    }
+    k
+}
+
+/// The assets of `art` that should be applied now, so art follows its source like a Steam game's
+/// (user, 2026-12-15: "it needs to detect changes and auto update, like a steam game"). `applied`
+/// is what weener applied before, `{ kind: { fp, file } }` (`fp` = source asset, `file` =
+/// fingerprint of the file Steam wrote); `user` = `{ kind: true }` for art the person set through
+/// Steam (its custom-art action, seen by the UI: `art.userSet`) or an icon of their own.
+/// - set by the person: left alone;
+/// - weener applied it and the file is unchanged: apply when the source asset changed;
+/// - the file differs from what weener wrote (replaced outside Steam, e.g. a grid tool): theirs;
+/// - no file, or weener has no record of it (lost: reinstalls, resets; the second PC kept the 2017
+///   Fortnite art although the server had the season's): weener's, applied.
+pub fn pending(art: &Value, applied: &Value, grid: &Path, app_id: u64, user: &Value) -> Value {
     let mut out = serde_json::Map::new();
+    let since = weener_since(applied, grid, app_id);
     for (kind, a) in art["assets"].as_object().into_iter().flatten() {
+        if user[kind.as_str()] == true {
+            continue;
+        }
         let rec = &applied[kind.as_str()];
         // The list icon is weener's own file (data\icons), which the shortcut points at; the
         // user picking another icon points Steam elsewhere, so ours can always be refreshed.
@@ -658,20 +811,51 @@ pub fn pending(art: &Value, applied: &Value, grid: &Path, app_id: u64) -> Value 
             }
             continue;
         }
-        let file = grid_file(grid, app_id, kind);
-        let apply = if rec.is_object() {
-            match file.as_deref().and_then(file_fp) {
-                Some(now) if rec["file"].as_str() == Some(now.as_str()) => rec["fp"] != a["fp"],
-                _ => false,
+        // The newest copy decides (an older copy in another format is a leftover); any file weener
+        // ever wrote for it counts as weener's (the second PC: its header was weener's earlier one,
+        // its cover's old .png sat beside weener's current .jpg, and both read as the user's).
+        // A file older than weener's latest art for this game can't be a picture the person put there
+        // afterwards: it's left from before (the second PC's 2017 set came from a weener that kept no
+        // record, and weener's later files sat beside it as .jpg copies).
+        let files = grid_files(grid, app_id, kind);
+        let known = known_files(rec);
+        // when weener applied this kind: its record's time (kept since 2026-12-15); for an older
+        // record, when weener last applied any kind here (once, for records from before)
+        let kind_since = rec["at"].as_u64().map(|t| std::time::UNIX_EPOCH + Duration::from_secs(t.saturating_sub(60))).or(since);
+        let leftover = |f: &str, at: std::time::SystemTime| known.iter().any(|k| k == f) || kind_since.is_some_and(|s| at < s);
+        let apply = match (rec.is_object(), files.first()) {
+            (_, None) => true,
+            (false, Some(_)) => true,
+            (true, Some((_, newest, at))) if known.contains(newest) || leftover(newest, *at) => {
+                rec["fp"] != a["fp"] || rec["file"].as_str() != Some(newest.as_str()) || files.iter().skip(1).any(|(_, f, at)| leftover(f, *at))
             }
-        } else {
-            file.is_none()
+            (true, Some(_)) => false,
         };
         if apply {
             out.insert(kind.clone(), a.clone());
         }
     }
-    json!({ "source": art["source"], "assets": out })
+    // Kinds weener applied before that its art no longer has (a SteamGridDB logo left over a banner
+    // that now comes from Epic with the title painted in: the title showed twice; user, 2026-12-15):
+    // cleared, when the file there is still weener's.
+    let mut clear = Vec::new();
+    for (kind, _) in KINDS.iter() {
+        if art["assets"][*kind].is_object() || user[*kind] == true {
+            continue;
+        }
+        let rec = &applied[*kind];
+        if !rec.is_object() {
+            continue;
+        }
+        let files = grid_files(grid, app_id, kind);
+        let Some((_, newest, at)) = files.first() else { continue };
+        let known = known_files(rec);
+        let kind_since = rec["at"].as_u64().map(|t| std::time::UNIX_EPOCH + Duration::from_secs(t.saturating_sub(60))).or(since);
+        if known.contains(newest) || kind_since.is_some_and(|s| *at < s) {
+            clear.push(json!(kind));
+        }
+    }
+    json!({ "source": art["source"], "assets": out, "logoPosition": art["logoPosition"], "clear": clear })
 }
 
 /// What weener applied for one Steam account: a shortcuts.json entry's `artAppliedBy[account]`.
@@ -684,7 +868,20 @@ pub fn pending(art: &Value, applied: &Value, grid: &Path, app_id: u64) -> Value 
 pub fn applied_for(entry: &Value, account: &str, grid: &Path, app_id: u64) -> Value {
     let own = &entry["artAppliedBy"][account];
     if own.is_object() {
-        return own.clone();
+        // the old shared record's files were weener's too (the second PC's Fortnite header was one)
+        let mut own = own.clone();
+        for (kind, rec) in entry["artApplied"].as_object().into_iter().flatten() {
+            if let (Some(f), Some(r)) = (rec["file"].as_str(), own.get_mut(kind.as_str()).filter(|r| r.is_object())) {
+                if r["file"].as_str() != Some(f) {
+                    let mut files = r["files"].as_array().cloned().unwrap_or_default();
+                    if !files.iter().any(|x| x.as_str() == Some(f)) {
+                        files.push(json!(f));
+                    }
+                    r["files"] = Value::Array(files);
+                }
+            }
+        }
+        return own;
     }
     let mut shared = entry["artApplied"].clone();
     if let Some(m) = shared.as_object_mut() {
@@ -704,17 +901,32 @@ pub fn record_applied(grid: &Path, app_id: u64, kinds: &Value, applied: &mut Val
             continue;
         }
         // Steam writes the file right after SetCustomArtworkForApp resolves; allow a moment.
-        let mut file = None;
+        let mut files = Vec::new();
         for _ in 0..if wait { 25 } else { 1 } {
-            file = grid_file(grid, app_id, kind).as_deref().and_then(file_fp);
-            if file.is_some() {
+            files = grid_files(grid, app_id, kind);
+            if !files.is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        if let Some(f) = file {
-            applied[kind.as_str()] = json!({ "fp": fp, "file": f });
+        let Some((_, newest, _)) = files.first().cloned() else { continue };
+        // the files weener wrote before stay known (up to 20), so an older one of weener's is
+        // never taken for the user's
+        let prev = &applied[kind.as_str()];
+        let mut history = known_files(prev);
+        history.retain(|f| *f != newest);
+        history.dedup();
+        let keep = history.len().saturating_sub(20);
+        history.drain(..keep);
+        // older copies in another format go (Steam keeps them beside the new one): weener's own, and
+        // any older than the file just written (left from before; Steam shows the new one)
+        let newest_at = files.first().map(|x| x.2);
+        for (path, f, at) in files.iter().skip(1) {
+            if history.contains(f) || newest_at.is_some_and(|n| *at < n) {
+                let _ = std::fs::remove_file(path);
+            }
         }
+        applied[kind.as_str()] = json!({ "fp": fp, "file": newest, "files": history, "at": crate::accounts::now() });
     }
 }
 
@@ -733,6 +945,11 @@ mod tests {
         assert_eq!(&ico[22..], &png[..]);
         assert!(png_to_ico(b"not a png at all, nope").is_none());
         assert!(is_weener_png_icon(r"C:\program files (x86)\steam\weener\data\icons\Fortnite.png"));
+        let ico = Path::new(r"C:\Steam\weener\data\icons\Fortnite.ico");
+        assert_eq!(icon_repoint(ico, Some(r"c:\steam\weener\data\icons\fortnite.ico")).unwrap(), Path::new(r"C:\Steam\weener\data\icons\Fortnite-2.ico"));
+        assert_eq!(icon_repoint(ico, Some(r"C:\Steam\weener\data\icons\Fortnite-2.ico")).unwrap(), ico);
+        assert!(icon_repoint(ico, Some(r"D:\my icons\fn.ico")).is_none());
+        assert!(icon_repoint(ico, None).is_none());
         assert!(!is_weener_png_icon(r"C:\games\Fortnite.png"));
         assert!(!is_weener_png_icon(r"C:\program files (x86)\steam\weener\data\icons\Fortnite.ico"));
     }
@@ -773,14 +990,16 @@ mod tests {
     #[test]
     fn new_art_is_applied_when_nothing_is_there() {
         let g = grid();
-        assert_eq!(kinds(&pending(&art("a"), &Value::Null, &g, 7)), ["capsule"]);
+        assert_eq!(kinds(&pending(&art("a"), &Value::Null, &g, 7, &Value::Null)), ["capsule"]);
     }
 
     #[test]
-    fn users_own_art_is_never_touched() {
+    fn art_set_through_steam_is_never_touched() {
         let g = grid();
         std::fs::write(g.join("7p.png"), b"user's art").unwrap();
-        assert!(kinds(&pending(&art("a"), &Value::Null, &g, 7)).is_empty());
+        assert!(kinds(&pending(&art("a"), &Value::Null, &g, 7, &json!({ "capsule": true }))).is_empty());
+        // a file weener has no record of and nobody marked (records lost): weener's, refreshed
+        assert_eq!(kinds(&pending(&art("a"), &Value::Null, &g, 7, &Value::Null)), ["capsule"]);
     }
 
     #[test]
@@ -790,15 +1009,94 @@ mod tests {
         let mut applied = Value::Null;
         record_applied(&g, 7, &json!({ "capsule": "a" }), &mut applied, true);
         // Unchanged source: nothing to do.
-        assert!(kinds(&pending(&art("a"), &applied, &g, 7)).is_empty());
+        assert!(kinds(&pending(&art("a"), &applied, &g, 7, &Value::Null)).is_empty());
         // Source changed, file still ours: re-apply.
-        assert_eq!(kinds(&pending(&art("b"), &applied, &g, 7)), ["capsule"]);
+        assert_eq!(kinds(&pending(&art("b"), &applied, &g, 7, &Value::Null)), ["capsule"]);
         // The user replaced the file: theirs from now on.
         std::fs::write(g.join("7p.jpg"), b"user's art").unwrap();
-        assert!(kinds(&pending(&art("b"), &applied, &g, 7)).is_empty());
-        // The user cleared it: also left alone.
+        assert!(kinds(&pending(&art("b"), &applied, &g, 7, &Value::Null)).is_empty());
+        // The file is gone (not through Steam's clear, which the UI sees): applied again.
         std::fs::remove_file(g.join("7p.jpg")).unwrap();
-        assert!(kinds(&pending(&art("b"), &applied, &g, 7)).is_empty());
+        assert_eq!(kinds(&pending(&art("b"), &applied, &g, 7, &Value::Null)), ["capsule"]);
+    }
+
+    #[test]
+    fn weeners_older_files_stay_weeners() {
+        let g = grid();
+        // weener applied v1 as a .png, then v2 as a .jpg: Steam kept the .png beside it
+        std::fs::write(g.join("7p.png"), b"weener's art v1").unwrap();
+        let mut applied = Value::Null;
+        record_applied(&g, 7, &json!({ "capsule": "a" }), &mut applied, true);
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(g.join("7p.jpg"), b"weener's art v2").unwrap();
+        record_applied(&g, 7, &json!({ "capsule": "b" }), &mut applied, true);
+        // the old .png (weener's) went; nothing to do now
+        assert!(!g.join("7p.png").exists());
+        assert!(kinds(&pending(&art("b"), &applied, &g, 7, &Value::Null)).is_empty());
+        // an older file of weener's back on disk (lost update): weener's, applied again
+        std::fs::remove_file(g.join("7p.jpg")).unwrap();
+        std::fs::write(g.join("7p.png"), b"weener's art v1").unwrap();
+        assert_eq!(kinds(&pending(&art("b"), &applied, &g, 7, &Value::Null)), ["capsule"]);
+        // an older copy that isn't weener's stays, and doesn't make weener apply again and again
+        std::fs::write(g.join("7p.png"), b"someone's").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(g.join("7p.jpg"), b"weener's art v2").unwrap();
+        assert!(kinds(&pending(&art("b"), &applied, &g, 7, &Value::Null)).is_empty());
+    }
+
+    #[test]
+    fn files_from_before_weeners_record_are_weeners() {
+        let g = grid();
+        // an old weener's set with no record, then weener's recorded .jpg copies a while later
+        std::fs::write(g.join("7.png"), b"old header").unwrap();
+        std::fs::write(g.join("7p.png"), b"old cover").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for f in ["7.png", "7p.png"] {
+            std::fs::File::options().write(true).open(g.join(f)).unwrap().set_modified(old).unwrap();
+        }
+        std::fs::write(g.join("7p.jpg"), b"weener's cover").unwrap();
+        let rec = json!({ "capsule": { "fp": "a", "file": fingerprint(b"weener's cover") }, "header": { "fp": "a", "file": "0000000000000000" } });
+        let mut both = art("a");
+        both["assets"]["header"] = both["assets"]["capsule"].clone();
+        // header: the old file predates weener's cover, so it's weener's (stale); capsule: its old
+        // .png copy is a leftover
+        let got = kinds(&pending(&both, &rec, &g, 7, &Value::Null));
+        assert!(got.contains(&"header".to_string()) && got.contains(&"capsule".to_string()), "{got:?}");
+        // a picture replaced after weener applied that kind (with a time) stays the person's
+        let rec = json!({ "header": { "fp": "a", "file": "0000000000000000", "at": crate::accounts::now() - 7200 } });
+        std::fs::write(g.join("7.png"), b"the person's header").unwrap();
+        let mut h = art("a");
+        h["assets"] = json!({ "header": h["assets"]["capsule"].clone() });
+        assert!(kinds(&pending(&h, &rec, &g, 7, &Value::Null)).is_empty());
+    }
+
+    #[test]
+    fn a_kind_weener_no_longer_has_is_cleared() {
+        let g = grid();
+        std::fs::write(g.join("7_logo.png"), b"weener's old logo").unwrap();
+        let mut applied = Value::Null;
+        record_applied(&g, 7, &json!({ "logo": "l" }), &mut applied, true);
+        // the art now has no logo: weener's old one is cleared
+        assert_eq!(pending(&art("a"), &applied, &g, 7, &Value::Null)["clear"], json!(["logo"]));
+        // set by the person through Steam: kept
+        assert_eq!(pending(&art("a"), &applied, &g, 7, &json!({ "logo": true }))["clear"], json!([]));
+        // replaced by the person after weener applied it: kept
+        std::fs::write(g.join("7_logo.png"), b"the person's logo").unwrap();
+        assert_eq!(pending(&art("a"), &applied, &g, 7, &Value::Null)["clear"], json!([]));
+    }
+
+    #[test]
+    fn the_old_shared_record_counts_as_weeners() {
+        let g = grid();
+        std::fs::write(g.join("7.jpg"), b"weener's header v1").unwrap();
+        let mut shared = Value::Null;
+        record_applied(&g, 7, &json!({ "header": "a" }), &mut shared, true);
+        // a per-account record with a newer file than the one on disk
+        let entry = json!({ "artApplied": shared, "artAppliedBy": { "1": { "header": { "fp": "b", "file": "0000000000000000" } } } });
+        let applied = applied_for(&entry, "1", &g, 7);
+        let mut art_h = art("b");
+        art_h["assets"] = json!({ "header": art_h["assets"]["capsule"].clone() });
+        assert_eq!(kinds(&pending(&art_h, &applied, &g, 7, &Value::Null)), ["header"]);
     }
 
     #[test]
@@ -811,15 +1109,15 @@ mod tests {
         record_applied(&a, 7, &json!({ "capsule": "a", "icon": "i" }), &mut rec, true);
         let entry = json!({ "artApplied": rec });
         // Account B has no file: the shared record doesn't count there, so B gets the art.
-        assert_eq!(kinds(&pending(&art("a"), &applied_for(&entry, "2", &b, 7), &b, 7)), ["capsule"]);
+        assert_eq!(kinds(&pending(&art("a"), &applied_for(&entry, "2", &b, 7), &b, 7, &Value::Null)), ["capsule"]);
         // Account A keeps it as weener's (unchanged source: nothing to do).
-        assert!(kinds(&pending(&art("a"), &applied_for(&entry, "1", &a, 7), &a, 7)).is_empty());
-        // A per-account record wins over the shared one: cleared on B by the user stays cleared.
+        assert!(kinds(&pending(&art("a"), &applied_for(&entry, "1", &a, 7), &a, 7, &Value::Null)).is_empty());
+        // A per-account record wins over the shared one: art replaced on B stays B's.
         let mut own = Value::Null;
         std::fs::write(b.join("7p.jpg"), b"weener's art").unwrap();
         record_applied(&b, 7, &json!({ "capsule": "a" }), &mut own, true);
-        std::fs::remove_file(b.join("7p.jpg")).unwrap();
+        std::fs::write(b.join("7p.jpg"), b"user's art").unwrap();
         let entry = json!({ "artApplied": rec, "artAppliedBy": { "2": own } });
-        assert!(kinds(&pending(&art("b"), &applied_for(&entry, "2", &b, 7), &b, 7)).is_empty());
+        assert!(kinds(&pending(&art("b"), &applied_for(&entry, "2", &b, 7), &b, 7, &Value::Null)).is_empty());
     }
 }

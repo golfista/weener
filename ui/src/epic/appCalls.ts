@@ -89,7 +89,8 @@ export function startEpicAppCalls() {
   // Installed Epic games for Steam's Storage page (on the drive they're installed on).
   setEpicStorageApps(() =>
     allEpicGames()
-      .filter((g) => g.installed && g.lib && g.lib.installed && g.lib.installed.path)
+      // a game's mode (Fortnite Festival…) is its base game's files, listed once under that game
+      .filter((g) => g.installed && g.lib && g.lib.installed && g.lib.installed.path && !g.lib.launchVia)
       .map((g) => {
         const o = (window as any).appStore?.GetAppOverviewByAppID(g.appId);
         return { appId: g.appId, title: g.title, path: String(g.lib.installed.path), size: Number(g.lib.installed.size || 0), lastPlayed: (o && o.rt_last_time_played) || 0 };

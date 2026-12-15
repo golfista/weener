@@ -45,6 +45,7 @@ mod rpc;
 mod state;
 mod social;
 mod olsocial;
+mod eula;
 mod storepage;
 mod update;
 mod wallet;
@@ -327,6 +328,18 @@ fn main() {
         let r = eos::launcher_test(&cfg, argv.get(3).map(String::as_str));
         log(&format!("eos launcher test: {}", match &r { Ok(()) => "done".to_string(), Err(e) => format!("failed: {e}") }));
         std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
+    // `epicd eula-test <account folder> <AppName> <out file>` (dev): the agreements a launch of that
+    // game would show for that account (eula.rs), written to <out file>; read only, nothing accepted.
+    if argv.get(1).map(String::as_str) == Some("eula-test") {
+        let cfg = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
+        let weener = cfg.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|w| w.to_path_buf()).unwrap_or_default();
+        let _ = LOG_PATH.set(weener.join("logs").join("eula-test.log"));
+        let legendary = legendary::Legendary { exe: weener.join("legendary").join("legendary.exe") };
+        let items = eula::pending(&cfg, argv.get(3).map(String::as_str).unwrap_or(""), &legendary);
+        let account = cfg.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let ok = argv.get(4).is_some_and(|out| std::fs::write(out, serde_json::json!({ "account": account, "items": items }).to_string()).is_ok());
+        std::process::exit(if ok { 0 } else { 1 });
     }
     // `epicd social-data-test <account folder> <friend id>` (user-approved 2026-12-14): chat history,
     // last online and interactions, read once; field names and counts to <weener>\logs\social-data-test.log.
@@ -769,7 +782,7 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "0.12.1-alpha");
+        assert_eq!(super::version_label(), "0.12.2-alpha");
         assert_eq!(super::pids_from_tasklist("\"steam.exe\",\"1234\",\"Console\",\"1\",\"300,000 K\"\r\n\"steam.exe\",\"88\",\"Console\",\"1\",\"1 K\""), vec![1234, 88]);
         assert!(super::pids_from_tasklist("INFO: No tasks are running which match the specified criteria.").is_empty());
         assert_eq!(super::label_of("0.12.1-alpha"), "0.12.1-alpha");

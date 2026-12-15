@@ -300,13 +300,23 @@ export function epicFriendsStore(me: { id: string; displayName: string } | null)
 }
 
 /** The library shortcut of an Epic game by EOS product id / title (e.g. "Fortnite"). */
-function shortcutFor(product: string): { gameid: string; title: string; appId: number; icon?: string; logo?: string } | null {
-  if (!product) return null;
+function shortcutFor(product: string, name?: string | null): { gameid: string; title: string; appId: number; icon?: string; logo?: string } | null {
+  if (!product && !name) return null;
   const norm = (x: string) => String(x || '').replace(/[^0-9a-z]/gi, '').toLowerCase();
   // EOS product ids look like "prod-fn": the part after "prod-" is the game's Epic namespace.
   const n = norm(product);
   const ns = String(product).replace(/^prod-/i, '').toLowerCase();
-  const g = allEpicGames().find((x) => (x.lib && String(x.lib.namespace || '').toLowerCase() === ns) || norm(x.appName) === n || norm(x.title) === n);
+  const match = (x: any) => (x.lib && String(x.lib.namespace || '').toLowerCase() === ns) || norm(x.appName) === n || norm(x.title) === n;
+  // Fortnite's modes and Unreal Editor for Fortnite share Fortnite's namespace: the base game first
+  // (friends in Fortnite showed as playing "Fortnite Festival", 2026-12-14)
+  const all = allEpicGames();
+  // Some games' EOS product id isn't their namespace (Rocket League's is its own id): Epic's product
+  // name then finds the game by title (friends in Rocket League showed under Other Games with N/A,
+  // 2026-12-14)
+  const named = norm(name || '');
+  const byName = (x: any) => !!named && (norm(x.title) === named || norm(x.appName) === named);
+  const base = (x: any) => !(x.lib && x.lib.standaloneOf);
+  const g = (product ? all.find((x) => match(x) && base(x)) || all.find(match) : undefined) || all.find((x) => byName(x) && base(x)) || all.find(byName);
   if (!g) return null;
   try {
     const o = (window as any).appStore.GetAppOverviewByAppID(g.appId);
@@ -662,7 +672,7 @@ export function updateEpicFriend(f: { id: string; name: string; lastOnline?: num
   // group and shows its icon, as for a friend playing a non-Steam game); the status (island,
   // mode) is the rich-presence line.
   const playing = f.online && f.playing;
-  const sc = playing ? shortcutFor(f.product || '') : null;
+  const sc = playing ? shortcutFor(f.product || '', f.productName) : null;
   // A non-Steam game for Steam: its shortcut game id, app id 0 (is_in_nonsteam_game).
   ps.m_unGamePlayedAppID = 0;
   ps.m_gameid = playing ? (sc ? sc.gameid : '1') : '0';

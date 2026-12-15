@@ -40,6 +40,9 @@ pub struct Job {
     /// "uninstall": the folder epicd deletes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub move_from: Option<String>,
+    /// "uninstall" of an add-on in its base game's folder (no folder deleted).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub addon: bool,
     pub total_bytes: u64,
     pub downloaded_bytes: u64,
     pub written_bytes: u64,
@@ -164,6 +167,7 @@ pub fn new_job(app_name: &str, title: &str, app_id: u64, account: &str, kind: &s
         state: "queued".into(),
         base_path,
         move_from: None,
+        addon: false,
         total_bytes: 0,
         downloaded_bytes: 0,
         written_bytes: 0,
@@ -336,8 +340,14 @@ fn run_job(state: &Arc<State>, id: u64) {
                 args.push("--update-only".into());
                 // A game legendary marks "needs verification" (every import does) is repaired
                 // instead of updated: without this the old build was verified, nothing installed and
-                // the job ended "done", so Fortnite kept asking for its update (2026-12-09).
-                args.push("--repair-and-update".into());
+                // the job ended "done", so Fortnite kept asking for its update (2026-12-09). Only
+                // then: with it legendary hashes the whole installed game before downloading and
+                // keeps its progress in `.repair`, which the check while downloading (prehash.rs)
+                // doesn't follow, so every update re-read the game twice (user, 2026-12-15: "it still
+                // validates after updating").
+                if needs_verification(&cfg, &job.app_name) {
+                    args.push("--repair-and-update".into());
+                }
             }
             if let Some(base) = &job.base_path {
                 args.extend(["--base-path".into(), base.clone()]);
@@ -376,7 +386,11 @@ fn run_job(state: &Arc<State>, id: u64) {
             // finished files: they're gone now, a later install must not skip them
             let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, &job.app_name));
             let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, &job.app_name).with_extension("repair"));
-            args.extend(["uninstall".into(), job.app_name.clone(), "--skip-uninstaller".into(), "--keep-files".into()]);
+            args.extend(["uninstall".into(), job.app_name.clone(), "--skip-uninstaller".into()]);
+            // an add-on in its base game's folder: legendary deletes only its own files
+            if !job.addon {
+                args.push("--keep-files".into());
+            }
         }
         "move" => {
             let (Some(base), Some(from)) = (job.base_path.clone(), job.move_from.clone()) else {
@@ -445,7 +459,10 @@ fn run_job(state: &Arc<State>, id: u64) {
         for addon in dlcs {
             let base = with_job(state, id, |j| (j.downloaded_bytes.max(j.total_bytes), j.total_bytes.max(j.downloaded_bytes))).unwrap_or((0, 0));
             log(&format!("job {id}: updating add-on {addon} of {}", job.app_name));
-            let a: Vec<String> = ["-y", "install", addon.as_str(), "--skip-sdl", "--skip-dlcs", "--update-only", "--repair-and-update"].iter().map(|x| x.to_string()).collect();
+            let mut a: Vec<String> = ["-y", "install", addon.as_str(), "--skip-sdl", "--skip-dlcs", "--update-only"].iter().map(|x| x.to_string()).collect();
+            if needs_verification(&cfg, &addon) {
+                a.push("--repair-and-update".into());
+            }
             match run_legendary(state, id, &a, &cfg, base) {
                 Ok(r) => run = Run { tail: r.tail, last_err: r.last_err, exit_ok: r.exit_ok, code: r.code },
                 Err(e) => run = Run { tail: Default::default(), last_err: e, exit_ok: false, code: None },
@@ -994,4 +1011,13 @@ pub fn move_by(state: &State, app_id: u64, delta: i64) {
 fn kill_tree(pid: u32) {
     // legendary is a PyInstaller program (a bootstrap process plus Python): stop both.
     crate::sys::kill_tree(pid);
+}
+
+/// legendary's "needs verification" mark on an installed game (`installed.json`; every import has it
+/// until its first verify).
+fn needs_verification(cfg: &std::path::Path, app: &str) -> bool {
+    std::fs::read_to_string(cfg.join("installed.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|v| v[app]["needs_verification"].as_bool() == Some(true))
 }

@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "epicd"
-version = "0.12.1-alpha"
+version = "0.12.2-alpha"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -3002,7 +3002,7 @@ dependencies = [
 
 [[package]]
 name = "weener-apps"
-version = "0.12.1-alpha"
+version = "0.12.2-alpha"
 dependencies = [
  "serde_json",
  "windows-sys 0.101.0",
@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "weener-coexist-test"
-version = "0.12.1-alpha"
+version = "0.12.2-alpha"
 dependencies = [
  "retour",
  "serde_json",
@@ -3019,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "weener-loader"
-version = "0.12.1-alpha"
+version = "0.12.2-alpha"
 dependencies = [
  "retour",
  "windows-sys 0.101.0",
@@ -3027,14 +3027,14 @@ dependencies = [
 
 [[package]]
 name = "weener-preload"
-version = "0.12.1-alpha"
+version = "0.12.2-alpha"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "weener-setup"
-version = "0.12.1-alpha"
+version = "0.12.2-alpha"
 dependencies = [
  "serde_json",
  "sha2 0.11.3",

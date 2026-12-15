@@ -3,7 +3,7 @@
 // saves), auto-update and background-download behaviour. Cached here so Steam's pages can
 // read them synchronously.
 
-import { call } from '../ipc';
+import { call, on } from '../ipc';
 
 export interface GameSettings {
   launchOptions?: string;
@@ -17,6 +17,8 @@ let all: Record<string, GameSettings> = {};
 export async function loadGameSettings() {
   all = (await call('gameSettings.get')) || {};
 }
+// epicd changed them itself (launch options taken from the Epic Games Launcher)
+on('gameSettings.changed', () => void loadGameSettings().catch(() => {}));
 
 export function gameSettings(appName: string): GameSettings {
   return all[appName] || {};

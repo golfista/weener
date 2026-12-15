@@ -11,7 +11,7 @@
 
 import { h, useEffect, useState } from '../h';
 import { call, on } from '../ipc';
-import { steamModules } from '../steam/modules';
+import { steamChunkExports, steamModules } from '../steam/modules';
 import { emitFriendInviteRollup, emitFriendMessage } from '../steam/clienthooks';
 import { epicDnd, setEpicParty, setEpicRequests, setEpicSelfState, setInEpicParty, updateEpicSelf, testEpicPlatform } from './steamFriendsList';
 import { epicAway, epicOnline, epicPlayingElsewhere, onEpicPresenceChanged } from './social';
@@ -196,6 +196,30 @@ function state(f: Friend): 'ingame' | 'online' | 'offline' {
  * Steam's pop-up base class: the saved-size one its Friends List uses when a Friends List is
  * open, else the plain one every Steam window (the main window included) is made from.
  */
+let savedBase: any = null;
+/** Steam's saved-size pop-up class from its loaded code, also while no Friends List is open (the
+ * Epic window opened from the plain class forgot its size at every start; user, 2026-12-15: "this
+ * friend's tab resets the size i set everytime i close steam"). */
+function savedBaseFromChunks(): any {
+  if (savedBase) return savedBase;
+  for (const m of steamChunkExports()) {
+    for (const k of Object.keys(m)) {
+      let v: any;
+      try {
+        const d = Object.getOwnPropertyDescriptor(m, k);
+        v = d && 'value' in d ? d.value : undefined;
+      } catch {
+        continue;
+      }
+      if (typeof v !== 'function' || !v.prototype) continue;
+      try {
+        if (Object.prototype.hasOwnProperty.call(v.prototype, 'SetSavedDimensionsKey')) return (savedBase = v);
+      } catch {}
+    }
+  }
+  return null;
+}
+
 function popupBase(): { Base: any; saved: boolean } | null {
   const pm = (window as any).g_PopupManager;
   let plain: any = null;
@@ -205,11 +229,13 @@ function popupBase(): { Base: any; saved: boolean } | null {
       // The class that defines these itself (not Steam's Friends List class, which inherits them
       // and takes its own arguments).
       const own = (m: string) => c.prototype && Object.prototype.hasOwnProperty.call(c.prototype, m);
-      if (own('SetSavedDimensionsKey')) return { Base: c, saved: true };
+      if (own('SetSavedDimensionsKey')) return { Base: (savedBase = c), saved: true };
       if (own('Show') && own('RenderInternal')) plain = c;
       c = Object.getPrototypeOf(c.prototype)?.constructor;
     }
   }
+  const fromChunks = savedBaseFromChunks();
+  if (fromChunks) return { Base: fromChunks, saved: true };
   return plain ? { Base: plain, saved: false } : null;
 }
 

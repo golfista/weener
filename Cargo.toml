@@ -4,9 +4,9 @@ exclude = ["claimer"]
 resolver = "3"
 
 [workspace.package]
-# weener 0.12.1-alpha (from 0.12.0-alpha on, shown as is; user, 2026-12-14: "we are doing versions now
+# weener 0.12.2-alpha (from 0.12.0-alpha on, shown as is; user, 2026-12-14: "we are doing versions now
 # as normally required, 0.12.1 for example", "i mean it still alpha").
-version = "0.12.1-alpha"
+version = "0.12.2-alpha"
 edition = "2024"
 license = "GPL-3.0-only"
 

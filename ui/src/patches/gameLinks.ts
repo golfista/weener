@@ -15,6 +15,13 @@ import { withBoundary } from './boundary';
 import { currentPath, openInSteamBrowser } from '../steam/router';
 import { propertiesScope } from './properties';
 import { epicDlcById } from '../epic/dlc';
+import { onSteamTwins, steamTwinOf } from '../epic/news';
+import { PLATFORM_LOGO_PATHS } from '../epic/logo';
+
+/** The Steam store page of an Epic game's Steam version (its "twin"), in Steam's own store. */
+export function steamStoreUrl(steamAppId: number): string {
+  return `https://store.steampowered.com/app/${steamAppId}/`;
+}
 
 interface EpicLinks {
   dlcPages?: Record<string, string>;
@@ -45,18 +52,21 @@ function loc(token: string, fallback: string): string {
   return fallback;
 }
 
-function steamLinks(l: EpicLinks | null | undefined): any[] {
+function steamLinks(l: EpicLinks | null | undefined, twin: number): any[] {
   if (!l) return [];
   const out: any[] = [];
   if (l.store) out.push({ label: loc('#AppDetails_Links_Store', 'Store Page'), url: l.store });
+  // The same game on Steam (user, 2026-12-15: "add a steam store page button")
+  if (twin) out.push({ label: 'Steam Store Page', url: steamStoreUrl(twin) });
   if (l.dlc) out.push({ label: l.dlcLabel || loc('#AppDetails_Links_DLC', 'DLC'), url: l.dlc });
   // Like Steam's Support link, always there: the publisher's page, else Epic's help site.
   out.push({ label: loc('#AppDetails_Link_Support', 'Support'), url: l.support || 'https://www.epicgames.com/help/' });
   return out;
 }
 
-function EpicLinkRow(props: { type: any; steamProps: any; appName: string }) {
+function EpicLinkRow(props: { type: any; steamProps: any; appName: string; appId: number }) {
   const [, bump] = useState(0);
+  useEffect(() => onSteamTwins(() => bump((n: number) => n + 1)), []);
   useEffect(() => {
     if (known.has(props.appName)) return;
     let live = true;
@@ -68,7 +78,7 @@ function EpicLinkRow(props: { type: any; steamProps: any; appName: string }) {
       live = false;
     };
   }, [props.appName]);
-  return h(props.type, { ...props.steamProps, links: steamLinks(known.get(props.appName)) });
+  return h(props.type, { ...props.steamProps, links: steamLinks(known.get(props.appName), steamTwinOf(props.appId)) });
 }
 
 export const gameLinksPatch: JsxPatch = {
@@ -79,7 +89,7 @@ export const gameLinksPatch: JsxPatch = {
     if (!isEpicApp(appId)) return;
     const g = epicGame(appId);
     if (!g) return;
-    return withBoundary(create, 'epic-game-links', create(EpicLinkRow, { type, steamProps: props, appName: g.appName }), () => create(type, props), key);
+    return withBoundary(create, 'epic-game-links', create(EpicLinkRow, { type, steamProps: props, appName: g.appName, appId }), () => create(type, props), key);
   },
 };
 
@@ -156,3 +166,44 @@ export const dlcLinkPatch: JsxPatch = {
     return create('span', { style: { display: 'contents' }, onClickCapture: open, children: create(type, { ...props, href: page }) }, key);
   },
 };
+
+/**
+ * Steam's Developer line on an Epic game's page (`{ association: 'developer', data, label }`): a
+ * small Steam logo after the name, "View on Steam", when the game is also on Steam (user,
+ * 2026-12-15: "a view on steam button next to the developer name, it can be a steam icon"). The
+ * component has no app id: the open game page's is used.
+ */
+export const steamTwinDeveloperPatch: JsxPatch = {
+  id: 'epic-steam-twin-developer',
+  apply(type, props, key, create) {
+    if (!props || props.association !== 'developer' || !('data' in props) || ours.has(props)) return;
+    const m = /^\/library\/app\/(\d+)/.exec(currentPath());
+    const appId = m ? Number(m[1]) : 0;
+    if (!appId || !isEpicApp(appId)) return;
+    const twin = steamTwinOf(appId);
+    if (!twin) return;
+    const copy = { ...props };
+    ours.add(copy);
+    const icon = create(
+      'button',
+      {
+        type: 'button',
+        title: 'View on Steam',
+        'aria-label': 'View on Steam',
+        className: 'weener-view-on-steam',
+        onClick: (e: any) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openInSteamBrowser(steamStoreUrl(twin));
+        },
+        style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginLeft: 6, padding: 2, width: 20, height: 20, border: 0, borderRadius: 2, background: 'transparent', color: 'inherit', opacity: 0.6, cursor: 'pointer', flex: '0 0 auto' },
+        onMouseEnter: (e: any) => (e.currentTarget.style.opacity = '1'),
+        onMouseLeave: (e: any) => (e.currentTarget.style.opacity = '0.6'),
+        children: create('svg', { viewBox: '0 0 24 24', width: 14, height: 14, 'aria-hidden': true, children: create('path', { d: PLATFORM_LOGO_PATHS.steam, fill: 'currentColor' }) }),
+      },
+      'steam',
+    );
+    return create('div', { style: { display: 'flex', alignItems: 'center' }, children: [create(type, copy, 'row'), icon] }, key);
+  },
+};
+const ours = new WeakSet<object>();

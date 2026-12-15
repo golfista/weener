@@ -450,8 +450,39 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         "launch.choice" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
-            let choice = if p["choice"].as_str() == Some("retry") { "retry" } else { "continue" };
+            // "retry", a launch choice's index (Steam's chooser), else "continue"
+            let choice = match p["choice"].as_str() {
+                Some("retry") => "retry",
+                Some(s) if !s.is_empty() && s.len() <= 2 && s.chars().all(|c| c.is_ascii_digit()) => s,
+                _ => "continue",
+            };
             crate::sys::write_atomic(state.data_dir.join("launch").join(format!("{}.choice", crate::launch::file_name(app))), choice).map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+        // A launch's choices (Epic's catalog), for Steam's "choose how to launch" dialog.
+        "launch.options" => {
+            let app = p["appName"].as_str().ok_or("appName missing")?;
+            let file = state.data_dir.join("launch").join(format!("{}.options", crate::launch::file_name(app)));
+            Ok(std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!([])))
+        }
+        // The agreements a launch waits on (eula.rs), for Steam's license dialog; and the person's I Agree.
+        "launch.eula" => {
+            let app = p["appName"].as_str().ok_or("appName missing")?;
+            let file = state.data_dir.join("launch").join(format!("{}.agreements", crate::launch::file_name(app)));
+            Ok(std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| v["items"].clone()).unwrap_or(json!([])))
+        }
+        "launch.eulaAccept" => {
+            let app = p["appName"].as_str().ok_or("appName missing")?;
+            let key = p["key"].as_str().ok_or("key missing")?;
+            let version = p["version"].as_u64().ok_or("version missing")?;
+            let file = state.data_dir.join("launch").join(format!("{}.agreements", crate::launch::file_name(app)));
+            let v: Value = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("no agreement waiting")?;
+            // only an agreement this launch is waiting on, for the launch's own account
+            if !v["items"].as_array().into_iter().flatten().any(|i| i["key"].as_str() == Some(key) && i["version"].as_u64() == Some(version)) {
+                return Err("not an agreement this launch waits on".into());
+            }
+            let account = v["account"].as_str().filter(|a| a.chars().all(|c| c.is_ascii_hexdigit())).ok_or("no account")?;
+            crate::eula::accept(&state.data_dir.join("accounts").join(account), key, version, &state.legendary)?;
             Ok(json!(true))
         }
         // Steam's STOP / CANCEL on an Epic game: the launch closes the game the normal way.
@@ -833,7 +864,13 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                     m.remove("icon");
                 }
             }
-            Ok(art::pending(&art, &applied, &grid, app_id))
+            // Art the person set through Steam (`art.userSet`), and an icon of their own (the
+            // shortcut points at a file that isn't one of weener's)
+            let mut user = map[app]["userArt"][acct].clone();
+            if icon.as_deref().is_some_and(|i| !i.trim().is_empty() && !art::is_weener_icon(i)) {
+                user["icon"] = json!(true);
+            }
+            Ok(art::pending(&art, &applied, &grid, app_id, &user))
         }
         // Per-game settings Steam's Properties pages edit for Epic games
         // (data\gamesettings.json: { AppName: { launchOptions, cloudSync, autoUpdate, … } }).
@@ -927,7 +964,45 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "art.saveIcon" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
             let path = art::save_icon(&state.data_dir, app, p["b64"].as_str().ok_or("b64 missing")?)?;
+            // an updated icon (not the first): the shortcut moves to the icon's other name, so Steam
+            // redraws it (it ignores a rewritten file), unless the person set their own icon
+            if p["first"] == false {
+                if let (Some(app_id), Ok(grid)) = (p["appId"].as_u64(), grid_dir(state, &p)) {
+                    let vdf = grid.parent().map(|c| c.join("shortcuts.vdf"));
+                    let current = vdf.and_then(|f| std::fs::read(f).ok()).and_then(|b| crate::shortcutsvdf::parse(&b).ok()).and_then(|top| crate::shortcutsvdf::icon_of(&top, app_id as u32));
+                    if let Some(to) = art::icon_repoint(&path, current.as_deref()) {
+                        return Ok(json!({ "path": to.to_string_lossy(), "repoint": true }));
+                    }
+                }
+            }
             Ok(json!({ "path": path.to_string_lossy() }))
+        }
+        // The person set (set: true) or cleared (false) a game's custom art through Steam's own
+        // action (the UI watches SetCustomArtworkForApp / ClearCustomArtworkForApp): set art is
+        // theirs and kept; cleared art goes back to weener's current art, like a Steam game's.
+        "art.userSet" => {
+            let app = p["appName"].as_str().ok_or("appName missing")?;
+            let kind = p["kind"].as_str().filter(|k| ["capsule", "header", "hero", "logo"].contains(k)).ok_or("unknown kind")?;
+            let acct = p["steamAccount"].as_str().filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())).ok_or("steamAccount missing")?;
+            let file = state.data_dir.join("shortcuts.json");
+            let _guard = state.library_lock.lock().unwrap();
+            let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
+            if !map[app].is_object() {
+                return Ok(json!(false));
+            }
+            if p["set"] == true {
+                map[app]["userArt"][acct][kind] = json!(true);
+            } else {
+                if let Some(m) = map[app]["userArt"][acct].as_object_mut() {
+                    m.remove(kind);
+                }
+                if let Some(m) = map[app]["artAppliedBy"][acct].as_object_mut() {
+                    m.remove(kind);
+                }
+            }
+            crate::sys::write_keep_bak(&file, map.to_string()).map_err(|e| e.to_string())?;
+            crate::log(&format!("art: {app} {kind} {}", if p["set"] == true { "set by the user (kept)" } else { "cleared by the user (weener's again)" }));
+            Ok(json!(true))
         }
         "art.applied" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
@@ -944,6 +1019,11 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let acct = p["steamAccount"].as_str().unwrap_or_default();
             let mut applied = art::applied_for(&map[app], acct, &grid, app_id);
             art::record_applied(&grid, app_id, &p["kinds"], &mut applied, true);
+            for k in p["cleared"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
+                if let Some(m) = applied.as_object_mut() {
+                    m.remove(k);
+                }
+            }
             map[app]["artAppliedBy"][acct] = applied.clone();
             crate::sys::write_keep_bak(&file, map.to_string()).map_err(|e| e.to_string())?;
             Ok(applied)
@@ -1041,10 +1121,24 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             Ok(json!({ "jobId": id }))
         }
         "downloads.install" | "games.verify" | "games.repair" | "games.uninstall" | "games.update" | "games.move" => {
-            let app = p["appName"].as_str().ok_or("appName missing")?;
-            let app_id = p["appId"].as_u64().unwrap_or(0);
+            let mut app = p["appName"].as_str().ok_or("appName missing")?;
+            let mut app_id = p["appId"].as_u64().unwrap_or(0);
             let lib = read_library(state);
-            let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).cloned().unwrap_or(json!({}));
+            let find = |a: &str| lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(a))).cloned().unwrap_or(json!({}));
+            let mut game = find(app);
+            // A mode of a game (add_launch_modes) is that game's files: installing, updating,
+            // verifying or moving it acts on the game; it isn't uninstalled on its own.
+            let via = game["launchVia"].as_str().map(str::to_string);
+            if let Some(base) = via.as_deref() {
+                if method == "games.uninstall" {
+                    return Err(format!("{} is part of {}: uninstall {} to remove it.", game["title"].as_str().unwrap_or(app), find(base)["title"].as_str().unwrap_or(base), find(base)["title"].as_str().unwrap_or(base)));
+                }
+                game = find(base);
+                app_id = app_id_of(state, base);
+                app = game["appName"].as_str().unwrap_or(app);
+            }
+            let app = app.to_string();
+            let app = app.as_str();
             let title = game["title"].as_str().unwrap_or(app).to_string();
             // A kept install no signed-in account owns can still be uninstalled (Steam allows it too).
             let orphan_uninstall = method == "games.uninstall" && game["installed"]["source"].as_str() == Some("orphan");
@@ -1076,6 +1170,12 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 // and its folder.
                 job.total_bytes = game["installed"]["size"].as_u64().unwrap_or(0);
                 job.move_from = game["installed"]["path"].as_str().map(str::to_string);
+            }
+            // An add-on with its own entry (Unreal Editor for Fortnite) lives in its base game's
+            // folder: uninstalling it must never delete that folder (legendary removes its files).
+            if kind == "uninstall" && game["standaloneOf"].is_string() {
+                job.move_from = None;
+                job.addon = true;
             }
             let id = state.jobs.lock().unwrap().add(job);
             state.emit("downloads.state", jobs::snapshot(state));
@@ -1745,6 +1845,130 @@ pub fn refresh_library_async(state: Arc<State>) {
     });
 }
 
+/// A game's modes that Epic sells as their own catalog items but that run the base game (Fortnite
+/// Festival, LEGO Fortnite, Rocket Racing, Save the World: catalog `AdditionalCommandLine`
+/// "-epicapp=Fortnite -IslandOverride=…"): each its own library entry and Steam game (user,
+/// 2026-12-14: "for fortnite just do regular fortnite options no other launch options, do separate
+/// games for like uefn festival etc"), as Epic's launcher shows them. `launchVia` names the base
+/// game, `launchArgs` the mode's arguments; installed exactly when the base game is (its files).
+fn add_launch_modes(state: &State, games: &mut BTreeMap<String, Value>) {
+    let Some(any_account) = std::fs::read_dir(state.data_dir.join("accounts")).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.join("metadata").is_dir()) else { return };
+    let mut modes: Vec<(String, Value)> = Vec::new();
+    for (base_app, base) in games.iter() {
+        if base["standaloneOf"].is_string() {
+            continue;
+        }
+        for d in base["dlcs"].as_array().into_iter().flatten() {
+            let Some(dlc) = d["appName"].as_str().filter(|a| !a.starts_with("sdl:")) else { continue };
+            // an add-on with its own program (Unreal Editor for Fortnite) already has its own entry
+            if games.contains_key(dlc) {
+                continue;
+            }
+            let meta = crate::eula::catalog(&any_account, dlc);
+            let attrs = &meta["metadata"]["customAttributes"];
+            let line = attrs["AdditionalCommandLine"]["value"].as_str().or(attrs["AdditionalCommandline"]["value"].as_str()).unwrap_or("");
+            let Some(args) = mode_args(line, base_app).filter(|a| !a.is_empty()) else { continue };
+            let mut installed = base["installed"].clone();
+            if installed.is_object() {
+                installed["size"] = json!(0);
+            }
+            modes.push((
+                dlc.to_string(),
+                json!({
+                    "appName": dlc,
+                    "title": d["title"].as_str().unwrap_or(dlc).trim_end_matches(" Content"),
+                    "namespace": base["namespace"],
+                    "catalogItemId": d["catalogItemId"],
+                    "developer": base["developer"],
+                    "publisher": base["publisher"],
+                    "acquired": d["acquired"],
+                    "images": mode_images(&meta, d),
+                    "owners": base["owners"],
+                    "standaloneOf": base_app,
+                    "launchVia": base_app,
+                    "launchArgs": args,
+                    "catalogTitle": d["title"],
+                    "installed": installed,
+                }),
+            ));
+        }
+    }
+    // one entry per mode: Epic lists some twice (LEGO Fortnite's content pack and LEGO Fortnite:
+    // Odyssey open the same island); the one not named "… Content" wins
+    let mut kept: Vec<(String, Value)> = Vec::new();
+    for (app, entry) in modes {
+        let content = |e: &Value| e["catalogTitle"].as_str().unwrap_or("").ends_with(" Content");
+        match kept.iter_mut().find(|(_, k)| k["launchVia"] == entry["launchVia"] && k["launchArgs"] == entry["launchArgs"]) {
+            Some(k) if content(&k.1) && !content(&entry) => *k = (app, entry),
+            Some(_) => {}
+            None => kept.push((app, entry)),
+        }
+    }
+    for (app, mut entry) in kept {
+        if let Some(o) = entry.as_object_mut() {
+            o.remove("catalogTitle");
+        }
+        games.insert(app, entry);
+    }
+}
+
+/// A mode's pictures, `{ type: url }` like a game's, from its catalog entry (the tall cover is only
+/// there: the library's DLC list keeps one wide picture, so the modes had no cover and no list icon);
+/// the DLC list's picture when the catalog has none.
+fn mode_images(meta: &Value, dlc: &Value) -> Value {
+    let mut images = serde_json::Map::new();
+    for k in meta["metadata"]["keyImages"].as_array().into_iter().flatten() {
+        if let (Some(t), Some(u)) = (k["type"].as_str(), k["url"].as_str()) {
+            if u.starts_with("https://") {
+                images.entry(t.to_string()).or_insert_with(|| json!(u));
+            }
+        }
+    }
+    if images.is_empty() && dlc["image"].is_string() {
+        images.insert("DieselGameBox".into(), dlc["image"].clone());
+    }
+    Value::Object(images)
+}
+
+/// The arguments of a mode that runs `base` ("-epicapp=<base> …"), without the -epicapp one; None
+/// when the line doesn't launch that base game.
+fn mode_args(line: &str, base: &str) -> Option<String> {
+    let words: Vec<String> = crate::launch::split_args_pub(line);
+    let via = words.iter().any(|w| w.eq_ignore_ascii_case(&format!("-epicapp={base}")));
+    via.then(|| words.into_iter().filter(|w| !w.to_ascii_lowercase().starts_with("-epicapp=")).collect::<Vec<_>>().join(" "))
+}
+
+/// The Epic launcher's per-game "Additional command line arguments" become the game's launch
+/// options in Steam's Properties (user, 2026-12-14: "it also needs to import them from the egs
+/// launcher"), once per game: only when weener has no launch options recorded for it (an empty
+/// value set in Steam's Properties counts, so a cleared one is never filled again).
+fn import_launcher_args(state: &State, lib: &Value) {
+    let found = crate::egl::launch_args();
+    if found.is_empty() {
+        return;
+    }
+    let in_library = |app: &str| lib["games"].as_array().into_iter().flatten().any(|g| g["appName"].as_str() == Some(app));
+    let file = state.data_dir.join("gamesettings.json");
+    let _guard = state.library_lock.lock().unwrap();
+    let mut all: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
+    let mut changed = false;
+    for (app, args) in found {
+        if !in_library(&app) || !all[&app]["launchOptions"].is_null() {
+            continue;
+        }
+        if !all[&app].is_object() {
+            all[&app] = json!({});
+        }
+        all[&app]["launchOptions"] = json!(args);
+        log(&format!("{app}: launch options taken from the Epic Games Launcher"));
+        changed = true;
+    }
+    if changed {
+        let _ = crate::sys::write_keep_bak(&file, all.to_string());
+        state.emit("gameSettings.changed", json!(true));
+    }
+}
+
 fn refresh_library_once(state: Arc<State>) {
     {
         state.emit("library.refreshing", json!(true));
@@ -1756,6 +1980,7 @@ fn refresh_library_once(state: Arc<State>) {
                 crate::libscan::write_manifests(&state, &lib);
                 // Windows' Installed apps and Start menu, like Steam's games (winapps.rs).
                 crate::winapps::sync(&state, &lib);
+                import_launcher_args(&state, &lib);
                 if crate::libscan::import_found(&state, &lib) > 0 {
                     refresh_library_async(state.clone());
                     return;
@@ -2099,6 +2324,7 @@ fn refresh_library_inner(state: &State) -> Result<Value, String> {
     }
     // Installed games of removed accounts (orphans.rs).
     crate::orphans::merge(&state.data_dir, &mut games);
+    add_launch_modes(state, &mut games);
     // The store's developer and release date (links.rs cache) over legendary's seller and listing date.
     for (app, g) in games.iter_mut() {
         let Some(info) = crate::links::cached_info(&state.data_dir, app) else { continue };
@@ -2153,6 +2379,14 @@ pub fn iso_to_unix(s: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_mode_runs_its_base_game() {
+        assert_eq!(super::mode_args("-epicapp=Fortnite -IslandOverride=playlist_juno", "Fortnite").as_deref(), Some("-IslandOverride=playlist_juno"));
+        assert_eq!(super::mode_args("-epicapp=Fortnite", "Fortnite").as_deref(), Some(""));
+        assert_eq!(super::mode_args("-IslandOverride=x", "Fortnite"), None);
+        assert_eq!(super::mode_args("", "Fortnite"), None);
+    }
+
     #[test]
     fn iso_dates() {
         assert_eq!(super::iso_to_unix("1970-01-01T00:00:00.000Z"), Some(0));

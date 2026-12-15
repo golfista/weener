@@ -1555,6 +1555,7 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
                         }
                         // (never a friend's name in the log: logs can go into crash reports)
                         log("eos invite received");
+                        record_invite_shape(state, p);
                         if !p["party_id"].as_str().is_some_and(valid_party_id) {
                             continue;
                         }
@@ -1668,6 +1669,34 @@ mod tests {
 /// accepts, kept in `data\presence-shapes.json` (local only): your own presence from other apps
 /// (product, status, the props' names, lobby/session structure), and the first in-Fortnite
 /// presence of a friend for comparison. No tokens; friends only by "friend".
+/// What a party invite carries, without who sent it or which party (`data\invite-shapes.json`, the
+/// last 20): its field names, and the values of fields that name a game, platform, build or service
+/// (user, 2026-12-14: Rocket League invites "should show as rl and join the lobby in there"; weener
+/// had only seen Fortnite's, so the shape of another game's invite is read from these first).
+fn record_invite_shape(state: &crate::state::State, p: &Value) {
+    let gameish = |k: &str| {
+        let k = k.to_ascii_lowercase();
+        ["platform", "build", "type", "app", "product", "deployment", "namespace", "game", "cfg", "version", "join", "source"].iter().any(|w| k.contains(w)) && !k.contains("dn") && !k.contains("_id") && !k.ends_with("id")
+    };
+    let pick = |o: &Value| -> Value {
+        let mut m = serde_json::Map::new();
+        for (k, v) in o.as_object().into_iter().flatten() {
+            let val = if gameish(k) && (v.is_string() || v.is_number() || v.is_boolean()) { v.clone() } else { json!(if v.is_object() { "{…}" } else if v.is_array() { "[…]" } else { "…" }) };
+            m.insert(k.clone(), val);
+        }
+        Value::Object(m)
+    };
+    let shape = json!({ "at": crate::accounts::now(), "fields": pick(p), "meta": pick(&p["meta"]) });
+    let file = state.data_dir.join("invite-shapes.json");
+    let mut all: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!([]));
+    if let Some(a) = all.as_array_mut() {
+        a.push(shape);
+        let extra = a.len().saturating_sub(20);
+        a.drain(..extra);
+    }
+    let _ = crate::sys::write_atomic(&file, serde_json::to_vec_pretty(&all).unwrap_or_default());
+}
+
 fn record_presence_shape(state: &crate::state::State, p: &Value, own: bool) {
     static FRIEND_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !own && FRIEND_DONE.load(std::sync::atomic::Ordering::Relaxed) {

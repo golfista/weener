@@ -13,7 +13,7 @@ import { call, on } from '../ipc';
 import { chooseLaunchAccount } from './installs';
 import { openInSteamBrowser } from '../steam/router';
 import { allEpicGames } from './state';
-import { emitGameActionEnd, emitGameActionShowError, emitGameActionStart, emitGameActionTaskFor, emitGameActionUserRequest, setEpicLaunchActions } from '../steam/clienthooks';
+import { emitGameActionEnd, emitGameActionShowError, emitGameActionStart, emitGameActionTaskFor, emitGameActionUserRequest, setEpicLaunchActions, setEulaProvider, setLaunchChoiceProvider } from '../steam/clienthooks';
 
 // Steam's EDisplayStatus values (from Steam's own table).
 const LAUNCHING = 1;
@@ -54,11 +54,40 @@ export function onLaunchChanged(cb: () => void): () => void {
   return () => listeners.delete(cb);
 }
 
+// ---- Epic agreements in Steam's license dialog ---------------------------------------------
+// Steam's dialog loads each agreement's text itself (axios GET of the url LoadEula gave, with
+// "?eulaLang=…&json=1" added, expecting { content: BBCode }). weener gives it an address on a
+// reserved name that never reaches the network, and Steam's own request is answered from the
+// text epicd gave (an XHR opened on that address reads a data: URL instead). Only that address.
+const EULA_HOST = 'https://weener-eula.invalid/';
+const eulaTexts = new Map<string, { content: string; title: string }>();
+const eulaAccepts = new Map<string, Promise<any>[]>();
+function eulaUrl(app: string, key: string): string {
+  return EULA_HOST + encodeURIComponent(app) + '/' + encodeURIComponent(key);
+}
+function serveEulaTexts() {
+  const proto = XMLHttpRequest.prototype as any;
+  if (proto.__weenerEula) return;
+  const open = proto.open;
+  proto.open = function (this: XMLHttpRequest, method: string, url: string | URL, ...rest: any[]) {
+    try {
+      const u = String(url);
+      if (u.startsWith(EULA_HOST)) {
+        const t = eulaTexts.get(u.split(/[?#]/)[0]);
+        const body = t ? { content: t.content, eulaLang: 'english' } : {};
+        url = 'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(body));
+      }
+    } catch {}
+    return open.call(this, method, url, ...rest);
+  };
+  proto.__weenerEula = true;
+}
+
 /** The display status weener's launch gives this Epic game now, or 0 (Steam's own). */
 export function launchDisplayStatus(appId: number): number {
   const l = launches.get(appId);
   if (!l) return closing.has(appId) ? TERMINATING : 0;
-  if (l.phase === 'syncing' || l.phase === 'starting' || l.phase === 'cloudfailed' || l.phase === 'chooseaccount' || PREREQ_PHASES.includes(l.phase)) return LAUNCHING;
+  if (l.phase === 'syncing' || l.phase === 'starting' || l.phase === 'cloudfailed' || l.phase === 'chooseaccount' || l.phase === 'eula' || l.phase === 'launchoption' || PREREQ_PHASES.includes(l.phase)) return LAUNCHING;
   if (l.phase === 'stopping') return TERMINATING;
   if (l.phase === 'finishing') {
     const g = allEpicGames().find((x) => x.appId === appId);
@@ -69,6 +98,7 @@ export function launchDisplayStatus(appId: number): number {
 
 function taskFor(phase: string): string {
   if (PREREQ_PHASES.includes(phase)) return 'RunningInstallScript';
+  if (phase === 'eula') return 'ShowEula';
   return phase === 'syncing' || phase === 'cloudfailed' ? 'SynchronizingCloud' : 'CreatingProcess';
 }
 
@@ -143,6 +173,27 @@ function apply(list: any[]) {
         () => void call('launch.stop', { appName: app }).catch(() => {}),
       );
       if (!shown) void call('launch.choice', { appName: app, choice: 'continue' }).catch(() => {});
+    } else if (l.phase === 'eula') {
+      // Epic agreements this account hasn't accepted yet (epicd eula.rs): Steam's own license
+      // dialog, raised by its "ShowEula" request; Steam then asks LoadEula (answered below), I Agree
+      // calls MarkEulaAccepted for each (recorded with Epic) and continues, Cancel stops the launch.
+      if (!l.actionId) {
+        l.actionId = nextAction++;
+        emitGameActionStart(l.actionId, l.gameid, 'LaunchApp', 100);
+      }
+      emitGameActionTaskFor(l.actionId, l.gameid, 'LaunchApp', 'ShowEula', '');
+      // the app id, not the 64-bit game id: Steam's dialog takes parseInt of it for the game's name
+      emitGameActionUserRequest(l.actionId, String(l.appId), 'LaunchApp', 'ShowEula', '');
+    } else if (l.phase === 'launchoption') {
+      // The game's launch choices (Epic's catalog): Steam's own "choose how to launch" dialog via
+      // its "ShowLaunchOption" request; Steam asks GetLaunchOptionsForApp (answered below) and
+      // answers with the chosen index (ContinueGameAction), or Cancel.
+      if (!l.actionId) {
+        l.actionId = nextAction++;
+        emitGameActionStart(l.actionId, l.gameid, 'LaunchApp', 100);
+      }
+      emitGameActionTaskFor(l.actionId, l.gameid, 'LaunchApp', 'CreatingProcess', '');
+      emitGameActionUserRequest(l.actionId, String(l.appId), 'LaunchApp', 'ShowLaunchOption', '');
     } else if (l.phase === 'cloudfailed') {
       // Steam Cloud failed before the launch: Steam's own "Unable to sync" dialog (its user request
       // "SynchronizingCloud" / "syncfailed"); Play anyway continues, Cancel stops the launch.
@@ -228,7 +279,7 @@ export function startEpicLaunches() {
     details(actionId) {
       for (const l of launches.values()) {
         if (l.actionId === actionId) {
-          return { strActionName: 'LaunchApp', strTaskName: taskFor(l.phase), strTaskDetails: l.phase === 'cloudfailed' ? 'syncfailed' : PREREQ_PHASES.includes(l.phase) ? l.detail : '', strNumDone: '0', strNumTotal: '0', bWaitingForUI: l.phase === 'cloudfailed' || l.phase === 'prereqsfailed', gameid: l.gameid, nGameActionID: actionId };
+          return { strActionName: 'LaunchApp', strTaskName: taskFor(l.phase), strTaskDetails: l.phase === 'cloudfailed' ? 'syncfailed' : PREREQ_PHASES.includes(l.phase) ? l.detail : '', strNumDone: '0', strNumTotal: '0', bWaitingForUI: l.phase === 'cloudfailed' || l.phase === 'prereqsfailed' || l.phase === 'eula' || l.phase === 'launchoption', gameid: l.gameid, nGameActionID: actionId };
         }
       }
       return null;
@@ -236,6 +287,20 @@ export function startEpicLaunches() {
     choose(actionId, choice) {
       for (const l of launches.values()) {
         if (l.actionId === actionId) {
+          // after the agreements: once Epic has recorded each I Agree (a refused one stops the launch)
+          if (l.phase === 'eula') {
+            const app = l.appName;
+            Promise.all(eulaAccepts.get(app) || [])
+              .then(() => call('launch.choice', { appName: app, choice: 'continue' }))
+              .catch(() => call('launch.stop', { appName: app }))
+              .catch(() => {})
+              .finally(() => eulaAccepts.delete(app));
+            return true;
+          }
+          if (l.phase === 'launchoption') {
+            call('launch.choice', { appName: l.appName, choice: /^\d{1,2}$/.test(String(choice)) ? String(choice) : '0' }).catch(() => {});
+            return true;
+          }
           call('launch.choice', { appName: l.appName, choice: choice === 'Retry' ? 'retry' : 'continue' }).catch(() => {});
           return true;
         }
@@ -251,6 +316,45 @@ export function startEpicLaunches() {
       }
       return false;
     },
+  });
+  setEulaProvider({
+    load(appid) {
+      const l = launches.get(appid);
+      if (!l || l.phase !== 'eula') return null;
+      const app = l.appName;
+      return call('launch.eula', { appName: app })
+        .then((items: any) => {
+          const list = (Array.isArray(items) ? items : []).filter((i) => i && typeof i.key === 'string' && typeof i.text === 'string');
+          for (const i of list) eulaTexts.set(eulaUrl(app, i.key), { content: i.text, title: String(i.title || '') });
+          return list.map((i) => ({ id: i.key, version: Number(i.version) || 0, url: eulaUrl(app, i.key) }));
+        })
+        .catch(() => []);
+    },
+    accept(appid, id, version) {
+      const l = launches.get(appid);
+      if (!l || l.phase !== 'eula') return false;
+      const list = eulaAccepts.get(l.appName) || [];
+      list.push(call('launch.eulaAccept', { appName: l.appName, key: id, version }));
+      eulaAccepts.set(l.appName, list);
+      return true;
+    },
+  });
+  serveEulaTexts();
+  setLaunchChoiceProvider((appid) => {
+    const l = launches.get(appid);
+    if (!l || l.phase !== 'launchoption') return null;
+    const g = allEpicGames().find((x) => x.appId === appid);
+    return call('launch.options', { appName: l.appName })
+      .then((list: any) =>
+        (Array.isArray(list) ? list : []).map((o: any) => ({
+          nIndex: Number(o.nIndex) || 0,
+          strDescription: String(o.strDescription || ''),
+          strGameName: g ? g.title : '',
+          eType: 0,
+          bIsDefault: Number(o.nIndex) === 0,
+        })),
+      )
+      .catch(() => []);
   });
   on('launch.status', apply);
   // A store page from an Epic launcher link (epicd uri.rs): Steam's browser.

@@ -65,6 +65,29 @@ fn v2_data() -> Option<PathBuf> {
     [registry_app_data(), Some(local.join("com.epicgames.eglv2"))].into_iter().flatten().find(|d| d.join("installations.jsonl").is_file())
 }
 
+/// The player's "Additional command line arguments" for each game in the new launcher
+/// (`<data>\settings\game-settings.json`: `games` keyed "<namespace>:<catalogItemId>:<AppName>",
+/// each `{ additionalCommandsEnabled, additionalCommands, … }`), by AppName; only switched-on,
+/// non-empty ones. (The classic launcher's settings are moved into this file by the new launcher.)
+pub fn launch_args() -> Vec<(String, String)> {
+    let Some(file) = v2_data().map(|d| d.join("settings").join("game-settings.json")) else { return Vec::new() };
+    let v: Value = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    args_from_game_settings(&v)
+}
+
+fn args_from_game_settings(v: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (key, g) in v["games"].as_object().into_iter().flatten() {
+        let app = key.rsplit(':').next().unwrap_or("").to_string();
+        let args = g["additionalCommands"].as_str().map(str::trim).unwrap_or("");
+        if app.is_empty() || args.is_empty() || g["additionalCommandsEnabled"] == json!(false) || args.len() > 2000 || args.chars().any(char::is_control) {
+            continue;
+        }
+        out.push((app, args.to_string()));
+    }
+    out
+}
+
 /// The classic launcher's manifests folder.
 pub fn manifests_dir() -> PathBuf {
     if let Some((_, Some(d))) = manual().map(|m| classify(&m)) {
@@ -537,6 +560,16 @@ pub fn restore_startup(value: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_launcher_game_arguments() {
+        let v = serde_json::json!({ "games": {
+            "fn:abc:Fortnite": { "additionalCommandsEnabled": true, "additionalCommands": " -dx12 " },
+            "ns:def:Sugar": { "additionalCommandsEnabled": false, "additionalCommands": "-noeac" },
+            "ns:ghi:Other": { "additionalCommands": "" }
+        }});
+        assert_eq!(super::args_from_game_settings(&v), vec![("Fortnite".to_string(), "-dx12".to_string())]);
+    }
+
     #[test]
     fn moves_paths() {
         assert_eq!(super::moved(r"R:\games\Fortnite", r"R:\games\Fortnite", r"R:\SteamLibrary\steamapps\epic\Fortnite").as_deref(), Some(r"R:\SteamLibrary\steamapps\epic\Fortnite"));

@@ -5,6 +5,47 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.2-alpha, 15 december 2026
+
+### fortnite's modes as their own games
+- **fortnite festival, rocket racing, save the world and lego fortnite are their own games in steam**, like the epic
+  launcher lists them. play opens fortnite straight into that mode; fortnite itself starts plain. installing,
+  updating, verifying or moving a mode does it to fortnite, a mode can't be uninstalled on its own, and modes don't
+  count twice in storage.
+- each mode has its own cover, banner, logo and icon from weener's art server, and they change with the seasons by
+  themselves. festival's logo sits in the middle of its banner.
+- fixed: uninstalling unreal editor for fortnite could delete all of fortnite (it lives in fortnite's folder).
+
+### launching
+- **the first launch asks for the game's terms in steam's own eula window** when the epic account hasn't accepted
+  them yet (fortnite's eula, epic's terms, a publisher's), like epic's launcher. accept records it with epic, cancel
+  stops the launch.
+- **launch choices in steam's own "select launch option" window**: rocket league's "launch without anti-cheat",
+  "launch in vr" and the like.
+- launch arguments: steam's launch options now understand steam's `%command%` form, and the epic games launcher's
+  per-game additional command line is brought over once.
+
+### art keeps itself current, like a steam game's
+- art follows its source and updates by itself; only art you set yourself (through steam, your own icon, a file you
+  replaced, a logo you moved) is kept.
+- fixed: old art that stayed forever on some pcs (fortnite's 2017 art), and games showing their title twice on the
+  banner (alan wake 2, control and others) after the steamgriddb key was lost. setting the key again in weener's
+  settings brings steamgriddb's art back.
+- epic shortcuts of games no signed-in account has any more (an account that was signed out) leave the library.
+
+### game pages
+- games that are also on steam get a **steam store page** link and a small steam logo next to the developer
+  ("view on steam").
+
+### updates
+- updates no longer read the whole game before downloading and again after: files are checked while they download,
+  and the check at the end only compares them.
+
+### epic friends
+- friends playing rocket league show under rocket league with its picture (they were under "other games" with n/a),
+  and friends in fortnite no longer show as playing fortnite festival.
+- the epic friends window keeps the size and place you give it.
+
 ## 0.12.1-alpha, 15 december 2026
 
 ### fewer restarts

@@ -340,6 +340,12 @@ function loadSteamTwins() {
 }
 setTimeout(loadSteamTwins, 0);
 
+/** Called once the Steam twins are known (the list loads after start). */
+export function onSteamTwins(cb: () => void): () => void {
+  listeners.add(cb);
+  return () => listeners.delete(cb);
+}
+
 /** The Steam app of the same game, for an Epic game without Epic news of its own (Fortnite has). */
 export function steamTwinOf(appId: number): number {
   const g = epicGame(appId);

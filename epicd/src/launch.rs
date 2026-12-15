@@ -71,14 +71,22 @@ impl Steps {
     /// Waits for Steam's answer to its cloud dialog: `<AppName>.choice` ("continue" or "retry"),
     /// or the stop file (Cancel).
     fn wait_choice(&self) -> Choice {
+        match self.wait_answer() {
+            None => Choice::Cancel,
+            Some(c) if c == "retry" => Choice::Retry,
+            Some(_) => Choice::Continue,
+        }
+    }
+    /// The answer Steam's dialog gave (`<AppName>.choice`), or None on Cancel (the stop file).
+    fn wait_answer(&self) -> Option<String> {
         let file = self.stop.with_extension("choice");
         loop {
             if self.stop.exists() {
-                return Choice::Cancel;
+                return None;
             }
             if let Ok(c) = std::fs::read_to_string(&file) {
                 let _ = std::fs::remove_file(&file);
-                return if c.trim() == "retry" { Choice::Retry } else { Choice::Continue };
+                return Some(c.trim().to_string());
             }
             std::thread::sleep(Duration::from_millis(300));
         }
@@ -116,12 +124,25 @@ pub fn file_name(app: &str) -> String {
     app.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
 }
 
-fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
+fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
     let data = weener_dir.join("data");
-    let steps = Steps::new(&data, app);
+    // Steam's launching state and its dialogs belong to the entry Steam started (a mode such as
+    // Fortnite Festival is its own Steam game); everything else plays its game.
+    let steps = Steps::new(&data, entry);
     steps.set("starting");
     let library: Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("weener's library isn't ready yet. Open the WEENER tab in Steam and try again.")?;
-    let game = library["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).ok_or_else(|| format!("{app} isn't in your Epic library."))?;
+    let find = |a: &str| library["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(a)));
+    let mut game = find(entry).ok_or_else(|| format!("{entry} isn't in your Epic library."))?;
+    // A game's mode (Festival, LEGO Fortnite…; rpc add_launch_modes): its base game, with the
+    // mode's arguments.
+    let mut mode_args: Vec<String> = Vec::new();
+    let mut app = entry;
+    if let Some(base) = game["launchVia"].as_str() {
+        mode_args = split_args(game["launchArgs"].as_str().unwrap_or(""));
+        log(&format!("{}: plays {base} with {}", game["title"].as_str().unwrap_or(entry), mode_args.join(" ")));
+        game = find(base).ok_or_else(|| format!("{base} isn't in your Epic library."))?;
+        app = game["appName"].as_str().unwrap_or(base);
+    }
     let title = game["title"].as_str().unwrap_or(app);
     if game["installed"]["source"].as_str() == Some("launcher") {
         return Err(format!(
@@ -144,7 +165,7 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
     // "Choose the Epic account when launching" for launches Steam's Play didn't ask for (desktop
     // shortcuts, steam://rungameid links; user, 2026-12-12): the UI shows Steam's Change account
     // window; the chosen account is active when this goes on, closing the window cancels.
-    if ask_account_here(&data, app, &owners) {
+    if ask_account_here(&data, entry, &owners) {
         steps.set("chooseaccount");
         if let Choice::Cancel = steps.wait_choice() {
             log(&format!("{title}: launch cancelled (no Epic account chosen)"));
@@ -169,6 +190,43 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
         }
     }
     log(&format!("{title}: playing as account {account}"));
+    // The game's agreements this account hasn't accepted yet (eula.rs): Steam's own license dialog
+    // (the UI raises Steam's "ShowEula" request from this step); I Agree records each with Epic and
+    // continues, Cancel stops the launch. Asking Epic never blocks a launch: on any failure, nothing.
+    let agreements = crate::eula::pending(&cfg, app, &legendary);
+    if !agreements.is_empty() {
+        let file = data.join("launch").join(format!("{}.agreements", file_name(entry)));
+        let _ = crate::sys::write_atomic(&file, json!({ "account": account, "items": agreements }).to_string());
+        steps.set("eula");
+        let choice = steps.wait_choice();
+        let _ = std::fs::remove_file(&file);
+        if matches!(choice, Choice::Cancel) {
+            log(&format!("{title}: launch cancelled (agreement not accepted)"));
+            return Ok(());
+        }
+        steps.set("starting");
+    }
+    // The game's launch choices (Epic's catalog: "Launch without Anti-Cheat", "Launch in VR"…), in
+    // Steam's own "choose how to launch" dialog (the UI raises Steam's "ShowLaunchOption" request
+    // from this step; Steam's "don't ask again" remembers a pick). Cancel stops the launch.
+    let mut choice_args: Vec<String> = Vec::new();
+    let choices = crate::eula::launch_choices(&cfg, app);
+    if choices.len() > 1 {
+        let file = data.join("launch").join(format!("{}.options", file_name(entry)));
+        let list: Vec<Value> = choices.iter().enumerate().map(|(i, (name, _))| json!({ "nIndex": i, "strDescription": name })).collect();
+        let _ = crate::sys::write_atomic(&file, Value::Array(list).to_string());
+        steps.set("launchoption");
+        let answer = steps.wait_answer();
+        let _ = std::fs::remove_file(&file);
+        let Some(answer) = answer else {
+            log(&format!("{title}: launch cancelled (no launch option chosen)"));
+            return Ok(());
+        };
+        let (name, args) = answer.parse::<usize>().ok().and_then(|i| choices.get(i)).unwrap_or(&choices[0]);
+        log(&format!("{title}: launching as \"{name}\""));
+        choice_args = split_args(args);
+        steps.set("starting");
+    }
     // The game's prerequisites, once, before its first launch (Steam's "Running install script").
     #[cfg(windows)]
     if let Some(pre) = crate::prereqs::pending(&cfg, app) {
@@ -282,10 +340,17 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
     let game_exe = PathBuf::from(p["game_directory"].as_str().unwrap_or_default()).join(p["game_executable"].as_str().unwrap_or_default());
     argv.push(game_exe.to_string_lossy().into_owned());
     argv.extend(strs(&p["game_parameters"]));
+    // a mode's own arguments (-IslandOverride=…), as Epic's launcher adds them
+    argv.extend(mode_args);
     argv.extend(strs(&p["egl_parameters"]));
     argv.extend(strs(&p["user_parameters"]));
-    // Launch options typed in Steam's Properties → General, appended like Steam does.
-    argv.extend(split_args(settings["launchOptions"].as_str().unwrap_or_default()));
+    // The launch choice picked in Steam's chooser (Epic's catalog).
+    argv.extend(choice_args);
+    // Launch options typed in Steam's Properties → General, appended like Steam does; Steam's
+    // "%command%" form keeps only what comes after it, and NAME=value before it sets the game's
+    // environment (Steam's own launch options work the same way).
+    let (opts, opt_env) = steam_launch_options(settings["launchOptions"].as_str().unwrap_or_default());
+    argv.extend(opts);
     // One launch's extra arguments from an Epic link (e.g. an island to join), see uri.rs.
     let once = data.join("launch").join(format!("{}.args", file_name(app)));
     if let Ok(extra) = std::fs::read_to_string(&once) {
@@ -316,6 +381,9 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
                 cmd.env(k, v);
             }
         }
+    }
+    for (k, v) in &opt_env {
+        cmd.env(k, v);
     }
     log(&format!("starting {} (cwd {})", argv[0], cwd.display()));
     if steps.stop_requested() {
@@ -379,6 +447,21 @@ pub fn split_args_pub(s: &str) -> Vec<String> {
     split_args(s)
 }
 
+/// Steam's launch options: plain arguments, or "NAME=value … %command% args" (only the arguments
+/// after %command% go to the game; NAME=value words before it are its environment; anything else
+/// before it, a wrapper program, isn't run).
+fn steam_launch_options(s: &str) -> (Vec<String>, Vec<(String, String)>) {
+    let words = split_args(s);
+    let Some(at) = words.iter().position(|w| w == "%command%") else { return (words, Vec::new()) };
+    let env = words[..at]
+        .iter()
+        .filter_map(|w| w.split_once('='))
+        .filter(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    (words[at + 1..].to_vec(), env)
+}
+
 fn split_args(s: &str) -> Vec<String> {
     let (mut out, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
     for c in s.chars() {
@@ -408,6 +491,12 @@ mod tests {
     fn splits_launch_options() {
         assert_eq!(super::split_args(r#"-dx12  -windowed "-name=a b" """#), ["-dx12", "-windowed", "-name=a b", ""]);
         assert!(super::split_args("   ").is_empty());
+    }
+
+    #[test]
+    fn steam_command_form() {
+        assert_eq!(super::steam_launch_options("-dx12 -windowed"), (vec!["-dx12".to_string(), "-windowed".into()], vec![]));
+        assert_eq!(super::steam_launch_options("FOO=1 wrapper.exe %command% -dx11"), (vec!["-dx11".to_string()], vec![("FOO".to_string(), "1".to_string())]));
     }
 }
 

@@ -53,6 +53,10 @@ pub fn write_manifests(state: &State, lib: &Value) {
     let libraries = library_folders(steam);
     for g in lib["games"].as_array().into_iter().flatten() {
         let (Some(app), Some(path)) = (g["appName"].as_str(), g["installed"]["path"].as_str()) else { continue };
+        // a game's mode (rpc add_launch_modes) is its base game's install, not one of its own
+        if g["launchVia"].is_string() {
+            continue;
+        }
         let install = PathBuf::from(path);
         let Some(epic) = library_epic_dir(&libraries, &install) else { continue };
         let m = json!({

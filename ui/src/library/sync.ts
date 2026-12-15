@@ -12,7 +12,7 @@ import { call } from '../ipc';
 import { applySearchAliases } from './searchAliases';
 import { onAppOverviewChanges, setPlaytimeProvider } from '../steam/clienthooks';
 import { loadAchievements } from '../epic/achievements';
-import { allEpicGames } from '../epic/state';
+import { allEpicGames, epicGame } from '../epic/state';
 import { loadPendingIds } from '../steam/restart';
 
 declare const SteamClient: any;
@@ -42,11 +42,16 @@ function overview(appId: number) {
 
 /** A shortcut's target (Steam's app details), or null. */
 function shortcutExe(appId: number): Promise<string | null> {
+  return shortcutDetails(appId).then((d) => d && d.exe);
+}
+
+/** A shortcut's program and launch options (Steam's app details). */
+function shortcutDetails(appId: number): Promise<{ exe: string; options: string } | null> {
   return new Promise((resolve) => {
     const apps = (window as any).SteamClient && (window as any).SteamClient.Apps;
     if (!apps || typeof apps.RegisterForAppDetails !== 'function') return resolve(null);
     let reg: any = null;
-    const done = (v: string | null) => {
+    const done = (v: { exe: string; options: string } | null) => {
       clearTimeout(timer);
       try {
         reg && reg.unregister && reg.unregister();
@@ -55,7 +60,7 @@ function shortcutExe(appId: number): Promise<string | null> {
     };
     const timer = setTimeout(() => done(null), 4000);
     try {
-      reg = apps.RegisterForAppDetails(appId, (d: any) => done(d && typeof d.strShortcutExe === 'string' ? d.strShortcutExe : null));
+      reg = apps.RegisterForAppDetails(appId, (d: any) => done(d && typeof d.strShortcutExe === 'string' ? { exe: d.strShortcutExe, options: typeof d.strLaunchOptions === 'string' ? d.strLaunchOptions : '' } : null));
     } catch {
       done(null);
     }
@@ -155,6 +160,45 @@ function steamAccount(): string {
   }
 }
 
+/** Games weener is applying art to right now (its own SetCustomArtworkForApp calls). */
+const weenerArt = new Set<number>();
+const KIND_OF_TYPE: Record<number, string> = Object.fromEntries(Object.entries(ASSET_TYPE).map(([k, t]) => [t, k]));
+
+/**
+ * Art the person sets or clears through Steam (Properties / the game page's "Set Custom Artwork",
+ * "Clear"): set art is theirs and kept, cleared art goes back to weener's current art, like a
+ * Steam game's (user, 2026-12-15: "it needs to detect changes and auto update, like a steam game").
+ * Steam's own calls are watched; weener's own (applyArt) are told apart by `weenerArt`.
+ */
+export function watchUserArt() {
+  const apps = (window as any).SteamClient?.Apps;
+  if (!apps || apps.__weenerUserArt) return;
+  const set = apps.SetCustomArtworkForApp;
+  const clear = apps.ClearCustomArtworkForApp;
+  if (typeof set !== 'function' || typeof clear !== 'function') return;
+  const note = (appId: number, type: number, isSet: boolean) => {
+    try {
+      const g = epicGame(Number(appId));
+      const kind = KIND_OF_TYPE[Number(type)];
+      const acct = steamAccount();
+      if (!g || !kind || !acct || weenerArt.has(Number(appId))) return;
+      void call('art.userSet', { appName: g.appName, appId: Number(appId), steamAccount: acct, kind, set: isSet })
+        .then(() => (isSet ? undefined : applyArt(Number(appId), g.appName)))
+        .catch(() => {});
+    } catch {}
+  };
+  apps.SetCustomArtworkForApp = function (appId: number, b64: string, ext: string, type: number, ...rest: any[]) {
+    note(appId, type, true);
+    return set.call(this, appId, b64, ext, type, ...rest);
+  };
+  apps.ClearCustomArtworkForApp = function (appId: number, type: number, ...rest: any[]) {
+    const r = clear.call(this, appId, type, ...rest);
+    Promise.resolve(r).finally(() => note(appId, type, false));
+    return r;
+  };
+  apps.__weenerUserArt = true;
+}
+
 /** Applies whatever art epicd says is new for this game. Returns the kinds applied. */
 async function applyArt(appId: number, appName: string): Promise<string[]> {
   const steamAccountId = steamAccount();
@@ -165,12 +209,13 @@ async function applyArt(appId: number, appName: string): Promise<string[]> {
     if (!a || !a.b64) continue;
     if (kind === 'icon') {
       // The library list icon: a square PNG file the shortcut points at.
-      const [w, h] = a.crop || [256, 256];
-      const png = await cropBase64(a.b64, a.ext, w, h, 'png');
-      const { path } = await call('art.saveIcon', { appName, b64: png });
-      // Point the shortcut at weener's file once; later refreshes just rewrite that file, so an
-      // icon the user picked in Properties stays theirs.
-      if (a.first) SteamClient.Apps.SetShortcutIcon(appId, path);
+      const [w, h, top] = a.crop || [256, 256];
+      const png = await cropBase64(a.b64, a.ext, w, h, 'png', typeof top === 'number' ? top : 0.5);
+      const saved = await call('art.saveIcon', { appName, b64: png, appId, steamAccount: steamAccountId, first: !!a.first });
+      // Point the shortcut at weener's file once; an updated icon moves it to the file's other name
+      // (`repoint`: Steam redraws an icon only when its path changes). An icon the user picked in
+      // Properties stays theirs (epicd sees it in shortcuts.vdf and doesn't repoint).
+      if (a.first || saved.repoint) SteamClient.Apps.SetShortcutIcon(appId, saved.path);
       kinds[kind] = a.fp;
       continue;
     }
@@ -182,11 +227,66 @@ async function applyArt(appId: number, appName: string): Promise<string[]> {
       b64 = await cropBase64(a.b64, a.ext, a.crop[0], a.crop[1], 'jpeg', typeof a.crop[2] === 'number' ? a.crop[2] : 0.5);
       ext = 'jpg';
     }
-    await SteamClient.Apps.SetCustomArtworkForApp(appId, b64, ext, type);
+    weenerArt.add(appId);
+    try {
+      await SteamClient.Apps.SetCustomArtworkForApp(appId, b64, ext, type);
+    } finally {
+      weenerArt.delete(appId);
+    }
     kinds[kind] = a.fp;
   }
-  if (Object.keys(kinds).length) await call('art.applied', { appName, appId, steamAccount: steamAccountId, kinds }, 30000);
+  // kinds weener applied before and its art no longer has (an old logo over a banner with the title
+  // painted in): cleared with Steam's own action
+  const cleared: string[] = [];
+  for (const kind of Array.isArray(art.clear) ? art.clear : []) {
+    const type = ASSET_TYPE[kind];
+    if (type === undefined) continue;
+    weenerArt.add(appId);
+    try {
+      await SteamClient.Apps.ClearCustomArtworkForApp(appId, type);
+      cleared.push(kind);
+    } catch {
+    } finally {
+      weenerArt.delete(appId);
+    }
+  }
+  if (Object.keys(kinds).length || cleared.length) await call('art.applied', { appName, appId, steamAccount: steamAccountId, kinds, cleared }, 30000);
+  for (const k of cleared) kinds[k] = '';
+  if (applyLogoPosition(appId, art.logoPosition)) kinds.logoPosition = '';
   return Object.keys(kinds);
+}
+
+/** Where Steam draws the logo on the banner, as weener's art server says (Fortnite Festival's in the
+ * middle; user, 2026-12-14), through Steam's own logo-position call (what its "Adjust logo position"
+ * saves). Only while the game has no position or the one weener set: one the person picked is kept. */
+const LOGO_POS_KEY = 'weener.logoPositions';
+function applyLogoPosition(appId: number, want: any): boolean {
+  try {
+    const store = (window as any).appDetailsStore;
+    const overview = (window as any).appStore?.GetAppOverviewByAppID(appId);
+    if (!store || !overview || typeof store.GetCustomLogoPosition !== 'function') return false;
+    const mine: Record<string, string> = JSON.parse(localStorage.getItem(LOGO_POS_KEY) || '{}');
+    const cur = store.GetCustomLogoPosition(overview); // null: Steam is still reading it
+    if (cur === null) return false;
+    const curJson = cur ? JSON.stringify(cur) : '';
+    const ours = mine[appId] !== undefined && mine[appId] === curJson;
+    const wantJson = want && typeof want === 'object' ? JSON.stringify(want) : '';
+    if (wantJson === curJson) {
+      // already there (weener's earlier run, or the same choice): weener's from now on
+      if (wantJson && !ours) localStorage.setItem(LOGO_POS_KEY, JSON.stringify({ ...mine, [appId]: wantJson }));
+      return false;
+    }
+    if (cur && !ours) return false; // the person's own position
+    if (wantJson) void store.SaveCustomLogoPosition(overview, want);
+    else if (ours) void store.ClearCustomLogoPosition(overview);
+    else return false;
+    if (wantJson) mine[appId] = wantJson;
+    else delete mine[appId];
+    localStorage.setItem(LOGO_POS_KEY, JSON.stringify(mine));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ---- Play time ---------------------------------------------------------------------------------
@@ -431,6 +531,7 @@ async function pool<T>(items: T[], n: number, fn: (x: T) => Promise<void>) {
 }
 
 export async function syncLibrary(): Promise<void> {
+  watchUserArt();
   if (status.running) return;
   status.running = true;
   status.errors = [];
@@ -535,6 +636,25 @@ export async function syncLibrary(): Promise<void> {
           SteamClient.Apps.RemoveShortcut(o.appid);
         }
       }
+    } catch {}
+    // weener shortcuts weener no longer tracks (`launch <AppName>` to epicd.exe, the game in no
+    // signed-in account's library and not installed): removed like any game that left the library
+    // (user, 2026-12-15, the second PC: ~192 shortcuts of an account no longer signed in there, with
+    // no EPIC badge, still counted in the EPIC GAMES collection). If the account comes back, they're
+    // made again with the same ids.
+    try {
+      const mine = new Set(Object.values(map as Record<string, ShortcutEntry>).map((e) => e && e.appId).concat(ready.map((r) => r.appId)));
+      const inLibrary = new Set(games.map((g) => g.appName));
+      const all: any[] = (window as any).appStore && (window as any).appStore.allApps ? (window as any).appStore.allApps : [];
+      const candidates = all.filter((o) => o && o.appid > 0x7fffffff && !mine.has(o.appid) && o.app_type === 1073741824);
+      await pool(candidates, 8, async (o: any) => {
+        const d = await shortcutDetails(o.appid);
+        const m = d && /epicd\.exe/i.test(d.exe) ? /^\s*launch\s+(\S+)/.exec(d.options) : null;
+        if (!m || inLibrary.has(m[1])) return;
+        console.warn('[weener] removing the shortcut of a game no signed-in account has', o.appid, o.display_name);
+        SteamClient.Apps.RemoveShortcut(o.appid);
+        status.removed = (status.removed || 0) + 1;
+      });
     } catch {}
     // Games no longer in the Epic library (an account signed out, or items that aren't games,
     // such as Unreal Engine assets) leave Steam's library too, as a lost licence does for a Steam

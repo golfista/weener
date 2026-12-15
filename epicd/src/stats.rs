@@ -63,7 +63,15 @@ fn running_game(state: &State) -> Option<(String, String, String)> {
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .find_map(|e| std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["appName"].as_str().map(str::to_string)))?;
     let lib = crate::rpc::read_library(state);
-    let game = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app.as_str()));
+    let find = |a: &str| lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(a)).cloned();
+    let mut game = find(&app);
+    // Fortnite's modes (Festival, Save the World…) are played in Fortnite: they count as Fortnite
+    let mut app = app;
+    if let Some(base) = game.as_ref().and_then(|g| g["launchVia"].as_str()).map(str::to_string) {
+        game = find(&base);
+        app = base;
+    }
+    let game = game.as_ref();
     let ns = game.and_then(|g| g["namespace"].as_str()).unwrap_or("").to_string();
     let item = game.and_then(|g| g["catalogItemId"].as_str()).unwrap_or("").to_string();
     Some((app, ns, item))

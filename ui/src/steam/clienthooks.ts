@@ -446,6 +446,20 @@ const actionEndListeners = new Set<Fn>();
 export function emitGameActionTask(actionId: number, appid: number, task: string, files = '0') {
   actionTaskListeners.forEach((cb) => cb(actionId, String(appid), String(appid), task, files));
 }
+/**
+ * Epic agreements for Steam's license dialog during an Epic launch (epic/launching.ts): `load`
+ * answers Steam's LoadEula for an Epic launch waiting on agreements (else null: Steam's own),
+ * `accept` takes Steam's MarkEulaAccepted for one of them (true = handled).
+ */
+let eulaProvider: { load(appid: number): Promise<any[]> | null; accept(appid: number, id: string, version: number): boolean } | null = null;
+export function setEulaProvider(p: typeof eulaProvider) {
+  eulaProvider = p;
+}
+/** A weener launch's choices for Steam's "choose how to launch" dialog (else null: Steam's own). */
+let launchChoiceProvider: ((appid: number) => Promise<any[]> | null) | null = null;
+export function setLaunchChoiceProvider(p: typeof launchChoiceProvider) {
+  launchChoiceProvider = p;
+}
 /** Epic play time in minutes for an Epic game's app id (library/sync.ts), for GetPlaytime. */
 let playtimeProvider: (appId: number) => number | undefined = () => undefined;
 export function setPlaytimeProvider(fn: (appId: number) => number | undefined) {
@@ -731,6 +745,18 @@ export function installClientHooks(): string[] {
     note('Apps', 'ContinueGameAction', [actionId, choice]);
     if (launchActions && launchActions.choose(Number(actionId), String(choice || ''))) return;
     return orig(actionId, choice, ...rest);
+  }));
+  ok('Apps.GetLaunchOptionsForApp', wrap('Apps', 'GetLaunchOptionsForApp', (orig) => (appid: number, ...rest: any[]) => {
+    const r = launchChoiceProvider && launchChoiceProvider(Number(appid));
+    return r || orig(appid, ...rest);
+  }));
+  ok('Apps.LoadEula', wrap('Apps', 'LoadEula', (orig) => (appid: number, ...rest: any[]) => {
+    const r = eulaProvider && eulaProvider.load(Number(appid));
+    return r || orig(appid, ...rest);
+  }));
+  ok('Apps.MarkEulaAccepted', wrap('Apps', 'MarkEulaAccepted', (orig) => (appid: number, id: string, version: number, ...rest: any[]) => {
+    if (eulaProvider && eulaProvider.accept(Number(appid), String(id), Number(version))) return;
+    return orig(appid, id, version, ...rest);
   }));
   ok('Apps.RegisterForGameActionTaskChange', wrap('Apps', 'RegisterForGameActionTaskChange', (orig) => (cb: Fn) => {
     actionTaskListeners.add(cb);
