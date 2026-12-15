@@ -144,7 +144,8 @@ fn main() {
                 let version = record["version"].as_str().unwrap_or(VERSION).to_string();
                 let size = |f: &str| std::fs::metadata(weener.join(f)).map(|m| m.len()).unwrap_or(0);
                 let size_kb = (size("epicd.exe") + size("legendary.exe") + std::fs::metadata(dir.join("secur32.dll")).map(|m| m.len()).unwrap_or(0)) / 1024;
-                sys::write_uninstall_entry(true, UNINSTALL_KEY, &version, &weener, &weener.join("weener-uninstall.exe"), size_kb as u32);
+                let uninstaller = machine_uninstaller().unwrap_or_else(|| weener.join("weener-uninstall.exe"));
+                sys::write_uninstall_entry(true, UNINSTALL_KEY, &version, &weener, &uninstaller, size_kb as u32);
                 sys::delete_user_key(UNINSTALL_KEY);
                 "installed for everyone".to_string()
             }),
@@ -466,14 +467,28 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
     // list (it doesn't inherit).
     #[cfg(windows)]
     {
-        let _ = run_hidden(Path::new("icacls"), &[&weener.to_string_lossy(), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q"]);
+        // Everyone's Users group only in an install for everyone (like Steam's own folder, which every
+        // user of the PC runs and updates); a "just me" install gives it to the person alone, so no
+        // other account on the PC can replace the program Steam starts (review 2026-12-15, I2).
+        if ALL_USERS.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = run_hidden(&sys::system_exe("icacls.exe"), &[&weener.to_string_lossy(), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q"]);
+        } else if let Some(sid) = sys::person_sid() {
+            let _ = run_hidden(&sys::system_exe("icacls.exe"), &[&weener.to_string_lossy(), "/grant", &format!("*{sid}:(OI)(CI)M"), "/Q"]);
+            // an earlier install for everyone's grant to all users goes
+            let _ = run_hidden(&sys::system_exe("icacls.exe"), &[&weener.to_string_lossy(), "/remove:g", "*S-1-5-32-545", "/Q"]);
+        } else {
+            let _ = run_hidden(&sys::system_exe("icacls.exe"), &[&weener.to_string_lossy(), "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q"]);
+        }
     }
     let size_kb = (epicd.len() + loader.len() + std::fs::metadata(&legendary).map(|m| m.len() as usize).unwrap_or(0)) / 1024;
     let mut note_extra = String::new();
     if ALL_USERS.load(std::sync::atomic::Ordering::SeqCst) {
         // For everyone: weener's entry for every user, the per-user one from before goes (it would
         // list weener twice), and the service that lists the Epic games for every user.
-        sys::write_uninstall_entry(true, UNINSTALL_KEY, &version, &weener, &uninstaller, size_kb as u32);
+        // The entry every user sees runs a copy kept in Program Files, where only administrators write
+        // (the weener folder is writable by every user; review 2026-12-15, I4).
+        let machine_uninstaller = machine_uninstaller().unwrap_or_else(|| uninstaller.clone());
+        sys::write_uninstall_entry(true, UNINSTALL_KEY, &version, &weener, &machine_uninstaller, size_kb as u32);
         sys::delete_user_key(UNINSTALL_KEY);
         if let Err(e) = install_service(steam) {
             note_extra = format!(" (epic games are listed in installed apps for you only: {e})");
@@ -541,7 +556,7 @@ fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Resu
 /// Deletes WebView2's temporary folder, and this program when it's the uninstaller's copy in
 /// %TEMP%, a few seconds after it exits (a hidden cmd waits for that).
 fn clean_up_later(web_data: &Path) {
-    let mut cmd = format!("ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"", web_data.display());
+    let mut cmd = format!("\"{}\" -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"", sys::system_exe("ping.exe").display(), web_data.display());
     if let Ok(me) = std::env::current_exe() {
         let name = me.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if name.starts_with("weener-uninstall-") && me.starts_with(std::env::temp_dir()) {
@@ -551,8 +566,10 @@ fn clean_up_later(web_data: &Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // raw_arg: cmd reads its /c line as written (quoted paths with spaces).
-        let _ = Command::new("cmd").arg("/c").raw_arg(&cmd).creation_flags(0x0800_0000).spawn();
+        // raw_arg: cmd reads its /c line as written (quoted paths with spaces). The whole line is
+        // quoted once more: cmd strips the first and last quote of a /c line that has more than two
+        // ("The filename, directory name, or volume label syntax is incorrect.", PC2 2026-12-15).
+        let _ = Command::new(sys::system_exe("cmd.exe")).current_dir(sys::system_dir()).arg("/c").raw_arg(format!("\"{cmd}\"")).creation_flags(0x0800_0000).spawn();
     }
 }
 
@@ -671,17 +688,71 @@ fn web_files(js: &dyn Fn(String)) -> Result<(Vec<u8>, Vec<u8>, String), String> 
     if sha256_hex(&bytes) != want {
         return Err("the download doesn't match github's sha-256; nothing was installed. try again.".into());
     }
+    files_from_zip(bytes, &version)
+}
+
+/// weener's two program files from a release zip, once its signed manifest says they are the release
+/// `version`'s (the part of `web_files` that decides what is trusted).
+fn files_from_zip(bytes: Vec<u8>, version: &str) -> Result<(Vec<u8>, Vec<u8>, String), String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("the download isn't a zip: {e}"))?;
     let mut take = |name: &str| -> Result<Vec<u8>, String> {
         let idx = (0..zip.len()).find(|&i| zip.by_index(i).ok().is_some_and(|f| f.name().ok().is_some_and(|full| full.rsplit(['/', '\\']).next().is_some_and(|n: &str| n.eq_ignore_ascii_case(name))))).ok_or(format!("{name} isn't in the download"))?;
-        let mut f = zip.by_index(idx).map_err(|e| e.to_string())?;
+        let f = zip.by_index(idx).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        std::io::Read::read_to_end(&mut f, &mut out).map_err(|e| e.to_string())?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(f, MAX_DOWNLOAD as u64 + 1), &mut out).map_err(|e| e.to_string())?;
+        if out.len() > MAX_DOWNLOAD {
+            return Err(format!("{name} in the download is too big"));
+        }
         Ok(out)
     };
+    // The release's Ed25519 signature, like weener's own updater requires (review 2026-12-15, I3):
+    // GitHub's digest comes from the server that serves the file, the signature from an offline key.
+    let manifest = take("update.json").map_err(|e| format!("the release isn't signed ({e}); nothing was installed."))?;
+    let sig = take("update.json.sig").map_err(|e| format!("the release isn't signed ({e}); nothing was installed."))?;
+    let signed = verify_release(&manifest, &String::from_utf8_lossy(&sig), &RELEASE_KEY)?;
+    let tag = version.trim_start_matches('v').to_string();
+    if signed.version.trim_start_matches('v') != tag {
+        return Err("the release's signed version doesn't match its tag; nothing was installed.".into());
+    }
     let epicd = take("epicd.exe")?;
     let loader = take("secur32.dll")?;
-    Ok((epicd, loader, if version.is_empty() { VERSION.to_string() } else { version }))
+    for (name, bytes) in [("epicd.exe", &epicd), ("secur32.dll", &loader)] {
+        let (want_sha, want_size) = signed.files.get(name).ok_or(format!("the signed release doesn't list {name}; nothing was installed."))?;
+        if bytes.len() as u64 != *want_size || sha256_hex(bytes) != *want_sha {
+            return Err(format!("{name} doesn't match the release's signature; nothing was installed."));
+        }
+    }
+    Ok((epicd, loader, if version.is_empty() { VERSION.to_string() } else { version.to_string() }))
+}
+
+/// weener's release key: the same public Ed25519 key as epicd/src/update.rs `PUBLIC_KEY` (a test
+/// keeps them equal).
+const RELEASE_KEY: [u8; 32] = [107, 137, 1, 185, 224, 166, 92, 21, 162, 243, 104, 134, 163, 85, 125, 240, 165, 194, 85, 211, 252, 53, 58, 168, 220, 98, 130, 186, 66, 68, 187, 70];
+
+/// A verified release manifest: its version and, per file, (SHA-256, size).
+struct SignedRelease {
+    version: String,
+    files: std::collections::BTreeMap<String, (String, u64)>,
+}
+
+/// The signature over update.json's exact bytes (Ed25519, base64), then its content (the format of
+/// epicd's `update::verify_manifest`: `{ "version", "files": { name: { "sha256", "size" } } }`).
+fn verify_release(manifest: &[u8], sig_b64: &str, key: &[u8; 32]) -> Result<SignedRelease, String> {
+    use base64::Engine;
+    let bad = |what: &str| format!("the release's signature isn't good ({what}); nothing was installed.");
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(|_| bad("key"))?;
+    let raw = base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()).map_err(|_| bad("encoding"))?;
+    let sig = ed25519_dalek::Signature::try_from(&raw[..]).map_err(|_| bad("shape"))?;
+    vk.verify_strict(manifest, &sig).map_err(|_| bad("doesn't match"))?;
+    let v: serde_json::Value = serde_json::from_slice(manifest).map_err(|_| bad("manifest"))?;
+    let version = v["version"].as_str().ok_or_else(|| bad("version"))?.to_string();
+    let files = v["files"]
+        .as_object()
+        .ok_or_else(|| bad("files"))?
+        .iter()
+        .filter_map(|(n, f)| Some((n.clone(), (f["sha256"].as_str()?.to_ascii_lowercase(), f["size"].as_u64()?))))
+        .collect();
+    Ok(SignedRelease { version, files })
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -714,12 +785,18 @@ fn unix_now() -> u64 {
 }
 
 /// A download with progress callbacks (bytes so far, total).
+/// A download is never kept past this size (what weener downloads is a few MB; review 2026-12-15, I3).
+const MAX_DOWNLOAD: usize = 200 * 1024 * 1024;
+
 fn download(url: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(300))).user_agent(format!("weener-setup/{VERSION}")).build().new_agent();
     let mut res = agent.get(url).call().map_err(|e| format!("download failed: {e}"))?;
     let total = res.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     let mut reader = res.body_mut().as_reader();
-    let mut out = Vec::with_capacity(total as usize);
+    if total as usize > MAX_DOWNLOAD {
+        return Err("the download is bigger than weener's files can be; nothing was installed.".into());
+    }
+    let mut out = Vec::with_capacity((total as usize).min(MAX_DOWNLOAD));
     let mut buf = vec![0u8; 256 * 1024];
     let mut last = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     loop {
@@ -728,6 +805,9 @@ fn download(url: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
             break;
         }
         out.extend_from_slice(&buf[..n]);
+        if out.len() > MAX_DOWNLOAD {
+            return Err("the download is bigger than weener's files can be; nothing was installed.".into());
+        }
         if last.elapsed() > Duration::from_millis(120) {
             progress(out.len() as u64, total);
             last = Instant::now();
@@ -738,7 +818,7 @@ fn download(url: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
 }
 
 fn running(names: &[&str]) -> bool {
-    let out = run_hidden(Path::new("tasklist"), &["/FO", "CSV", "/NH"]).to_lowercase();
+    let out = run_hidden(&sys::system_exe("tasklist.exe"), &["/FO", "CSV", "/NH"]).to_lowercase();
     names.iter().any(|n| out.contains(&format!("\"{n}\"")))
 }
 
@@ -749,7 +829,8 @@ fn running(names: &[&str]) -> bool {
 fn start_steam(steam: &Path) {
     let exe = steam.join("steam.exe");
     #[cfg(windows)]
-    if Command::new("explorer.exe").arg(&exe).spawn().is_ok() {
+    // Explorer from the Windows folder, by its full path
+    if Command::new(sys::windows_dir().join("explorer.exe")).arg(&exe).spawn().is_ok() {
         return;
     }
     let _ = Command::new(exe).spawn();
@@ -782,12 +863,12 @@ fn close_steam(steam: &Path) -> Result<(), String> {
 fn close_weener_processes(weener: &Path) {
     #[cfg(windows)]
     {
-        let dir = weener.to_string_lossy().replace('\'', "''");
+        let dir = ps_quote(&weener.to_string_lossy());
         let ps = format!("$d = '{dir}\\'; $p = Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }}; $p | Stop-Process -Force -ErrorAction SilentlyContinue; $t = [DateTime]::Now; while ((Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path.StartsWith($d, [StringComparison]::OrdinalIgnoreCase) }}) -and ([DateTime]::Now - $t).TotalSeconds -lt 15) {{ Start-Sleep -Milliseconds 250 }}");
-        let _ = run_hidden(Path::new("powershell"), &["-NoProfile", "-NonInteractive", "-Command", &ps]);
+        let _ = run_hidden(&sys::system_exe(r"WindowsPowerShell\v1.0\powershell.exe"), &["-NoProfile", "-NonInteractive", "-Command", &ps]);
         // anything epicd left that the path check couldn't see (another account's process): by name
         if running(&["epicd.exe"]) {
-            let _ = run_hidden(Path::new("taskkill"), &["/IM", "epicd.exe", "/F"]);
+            let _ = run_hidden(&sys::system_exe("taskkill.exe"), &["/IM", "epicd.exe", "/F"]);
             let t = Instant::now();
             while running(&["epicd.exe"]) && t.elapsed() < Duration::from_secs(10) {
                 std::thread::sleep(Duration::from_millis(250));
@@ -805,11 +886,25 @@ fn service_dir() -> PathBuf {
     PathBuf::from(pf).join("weener")
 }
 
+/// A copy of this program in `C:\Program Files\weener`, the uninstaller the entry for everyone runs.
+fn machine_uninstaller() -> Option<PathBuf> {
+    let dir = service_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let target = dir.join("weener-uninstall.exe");
+    let me = std::env::current_exe().ok()?;
+    if me == target {
+        return Some(target);
+    }
+    let bytes = std::fs::read(&me).ok()?;
+    replace_file(&target, &bytes).ok()?;
+    Some(target)
+}
+
 /// Stops weener's service if it runs (its file is in use while it does), 15 s at most.
 fn stop_service() {
-    let _ = run_hidden(Path::new("sc"), &["stop", SERVICE]);
+    let _ = run_hidden(&sys::system_exe("sc.exe"), &["stop", SERVICE]);
     let t = Instant::now();
-    while run_hidden(Path::new("sc"), &["query", SERVICE]).contains("RUNNING") || run_hidden(Path::new("sc"), &["query", SERVICE]).contains("PENDING") {
+    while run_hidden(&sys::system_exe("sc.exe"), &["query", SERVICE]).contains("RUNNING") || run_hidden(&sys::system_exe("sc.exe"), &["query", SERVICE]).contains("PENDING") {
         if t.elapsed() > Duration::from_secs(15) {
             break;
         }
@@ -834,27 +929,27 @@ fn install_service(steam: &Path) -> Result<(), String> {
     replace_file(&exe, SERVICE_EXE)?;
     remove_old_files(&[&dir]);
     let bin = format!("\"{}\"", exe.display());
-    let exists = run_hidden(Path::new("sc"), &["query", SERVICE]).contains("SERVICE_NAME");
+    let exists = run_hidden(&sys::system_exe("sc.exe"), &["query", SERVICE]).contains("SERVICE_NAME");
     let verb = if exists { "config" } else { "create" };
-    let out = run_hidden(Path::new("sc"), &[verb, SERVICE, "binPath=", &bin, "start=", "demand", "obj=", "LocalSystem", "DisplayName=", "weener Installed apps"]);
+    let out = run_hidden(&sys::system_exe("sc.exe"), &[verb, SERVICE, "binPath=", &bin, "start=", "demand", "obj=", "LocalSystem", "DisplayName=", "weener Installed apps"]);
     if !out.contains("SUCCESS") {
         return Err(format!("the service couldn't be set up ({})", out.trim()));
     }
-    let _ = run_hidden(Path::new("sc"), &["description", SERVICE, "Lists the Epic games weener installed in Windows' Installed apps for every user of this PC. Runs for a few seconds when a game is installed or uninstalled."]);
-    let _ = run_hidden(Path::new("sc"), &["privs", SERVICE, "SeChangeNotifyPrivilege"]);
-    let _ = run_hidden(Path::new("sc"), &["sdset", SERVICE, "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)(A;;LCRP;;;AU)"]);
+    let _ = run_hidden(&sys::system_exe("sc.exe"), &["description", SERVICE, "Lists the Epic games weener installed in Windows' Installed apps for every user of this PC. Runs for a few seconds when a game is installed or uninstalled."]);
+    let _ = run_hidden(&sys::system_exe("sc.exe"), &["privs", SERVICE, "SeChangeNotifyPrivilege"]);
+    let _ = run_hidden(&sys::system_exe("sc.exe"), &["sdset", SERVICE, "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)(A;;LCRP;;;AU)"]);
     sys::set_machine_string(r"SOFTWARE\weener", "SteamPath", &steam.to_string_lossy());
     sys::set_machine_dword(r"SOFTWARE\weener", "AllUsers", 1);
-    let _ = run_hidden(Path::new("sc"), &["start", SERVICE]);
+    let _ = run_hidden(&sys::system_exe("sc.exe"), &["start", SERVICE]);
     Ok(())
 }
 
 /// An install for everyone's own parts (administrator rights): the service, its folder, weener's
 /// entry for every user and the Epic games' ones, and `HKLM\SOFTWARE\weener`.
 fn remove_machine_parts() {
-    if run_hidden(Path::new("sc"), &["query", SERVICE]).contains("SERVICE_NAME") {
+    if run_hidden(&sys::system_exe("sc.exe"), &["query", SERVICE]).contains("SERVICE_NAME") {
         stop_service();
-        let _ = run_hidden(Path::new("sc"), &["delete", SERVICE]);
+        let _ = run_hidden(&sys::system_exe("sc.exe"), &["delete", SERVICE]);
     }
     let dir = service_dir();
     for _ in 0..20 {
@@ -866,7 +961,7 @@ fn remove_machine_parts() {
     #[cfg(windows)]
     {
         const PS: &str = r#"Get-ChildItem 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue | Where-Object { (Get-ItemProperty $_.PSPath).WeenerAppName } | Remove-Item -Recurse -Force"#;
-        let _ = run_hidden(Path::new("powershell"), &["-NoProfile", "-NonInteractive", "-Command", PS]);
+        let _ = run_hidden(&sys::system_exe(r"WindowsPowerShell\v1.0\powershell.exe"), &["-NoProfile", "-NonInteractive", "-Command", PS]);
     }
     sys::delete_machine_key(UNINSTALL_KEY);
     sys::delete_machine_key(r"SOFTWARE\weener");
@@ -883,18 +978,31 @@ fn remove_epic_games_from_windows(weener: &Path) {
             Some(sid) if sid.starts_with("S-1-") && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => format!("Registry::HKEY_USERS\\{sid}"),
             _ => "HKCU:".into(),
         };
-        let appdata = arg_value("--appdata").or_else(|| std::env::var("APPDATA").ok()).unwrap_or_default().replace('\'', "''");
+        let appdata = arg_value("--appdata").or_else(|| std::env::var("APPDATA").ok()).unwrap_or_default();
+        let appdata = ps_quote(&appdata);
         let ps = format!("$u = '{hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'; $appdata = '{appdata}'; {PS}");
         const PS: &str = r#"Get-ChildItem $u -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath; if ($p.WeenerAppName) { Remove-Item $_.PSPath -Recurse -Force } elseif ($p.WeenerHid -eq 1) { Remove-ItemProperty $_.PSPath -Name SystemComponent, WeenerHid -ErrorAction SilentlyContinue } }; $s = Join-Path $appdata 'Microsoft\Windows\Start Menu\Programs\Steam'; Get-ChildItem -LiteralPath $s -Filter *.url -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -ErrorAction SilentlyContinue) -contains '[weener]' } | Remove-Item -Force"#;
-        let _ = run_hidden(Path::new("powershell"), &["-NoProfile", "-NonInteractive", "-Command", &ps]);
+        let _ = run_hidden(&sys::system_exe(r"WindowsPowerShell\v1.0\powershell.exe"), &["-NoProfile", "-NonInteractive", "-Command", &ps]);
     }
     let _ = std::fs::remove_file(weener.join("data").join("winapps.json"));
+}
+
+/// Text for inside a PowerShell single-quoted string: PowerShell reads the typographic quotes
+/// (U+2018, U+2019, U+201A, U+201B) as single quotes too, so each is doubled like the plain one (a
+/// folder called `Steam’s games` is legal).
+fn ps_quote(s: &str) -> String {
+    s.chars().map(|c| if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') { format!("{c}{c}") } else { c.to_string() }).collect()
 }
 
 /// Runs a program without a console window; its output (stdout).
 fn run_hidden(exe: &Path, args: &[&str]) -> String {
     let mut c = Command::new(exe);
     c.args(args);
+    // Windows' own tools run from Windows' own folder, never from where this program sits (that can be
+    // writable by others); weener's epicd keeps the folder it was started in.
+    if exe.starts_with(sys::system_dir()) {
+        c.current_dir(sys::system_dir());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -943,6 +1051,27 @@ mod sys {
         candidates.into_iter().flatten().map(|p| PathBuf::from(p.replace('/', "\\"))).find(|p| p.join("steam.exe").exists())
     }
 
+    /// Windows' own System32 folder (asked of Windows, not read from an environment variable).
+    pub fn system_dir() -> PathBuf {
+        let mut buf = [0u16; 520];
+        let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n >= buf.len() { PathBuf::from(r"C:\Windows\System32") } else { PathBuf::from(String::from_utf16_lossy(&buf[..n])) }
+    }
+
+    /// Windows' own folder (explorer.exe lives there).
+    pub fn windows_dir() -> PathBuf {
+        let mut buf = [0u16; 520];
+        let n = unsafe { windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n >= buf.len() { PathBuf::from(r"C:\Windows") } else { PathBuf::from(String::from_utf16_lossy(&buf[..n])) }
+    }
+
+    /// A Windows tool by its full path (`sc.exe`, `WindowsPowerShell\v1.0\powershell.exe`, …): helper
+    /// programs are never started by bare name, which Windows would look up in this program's own
+    /// folder first (review 2026-12-15, I1).
+    pub fn system_exe(rel: &str) -> PathBuf {
+        system_dir().join(rel)
+    }
+
     /// True when this process has administrator rights (elevated).
     pub fn is_admin() -> bool {
         unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
@@ -950,9 +1079,15 @@ mod sys {
 
     /// The Windows account running this process, as a SID string (`whoami /user`).
     pub fn current_user_sid() -> Option<String> {
-        let out = super::run_hidden(Path::new("whoami"), &["/user", "/fo", "csv", "/nh"]);
+        let out = super::run_hidden(&system_exe("whoami.exe"), &["/user", "/fo", "csv", "/nh"]);
         let sid = out.trim().rsplit(',').next()?.trim().trim_matches('"').to_string();
         (sid.starts_with("S-1-") && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then_some(sid)
+    }
+
+    /// The person who started the setup (`--user-sid` when it elevated as another account), else the
+    /// account running it.
+    pub fn person_sid() -> Option<String> {
+        super::arg_value("--user-sid").filter(|s| s.starts_with("S-1-") && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).or_else(current_user_sid)
     }
 
     /// The person's own registry hive: theirs from `--user-sid` (the account that started the setup,
@@ -1100,6 +1235,49 @@ mod sys {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typographic_quotes_are_doubled_for_powershell() {
+        assert_eq!(super::ps_quote("C:\\Steam’s \"games\" it's"), "C:\\Steam’’s \"games\" it''s");
+    }
+
+    #[test]
+    fn release_signature_is_required() {
+        // the manifest and signature of epicd's own test (tools/sign-update.mjs, a throwaway key)
+        let pk = [164, 0, 235, 89, 235, 99, 100, 34, 65, 138, 223, 101, 22, 245, 235, 109, 19, 37, 212, 62, 52, 158, 49, 230, 63, 136, 124, 55, 11, 214, 165, 190];
+        let bytes = br#"{"version":"0.2.0","files":{"epicd.exe":{"sha256":"f729ad1e8568b3b2c2d1d545c66478742f0bb598c6f7856d269a36eb3035615a","size":8}}}"#;
+        let sig = "c7urYVAjy0wsLwqvYh36GYR8InBej2NqLJZ4/K/4YdA0XU+3rWHdD/1G/GQb6q3HFYJ7esHO17gGuB6GMHI6Bg==";
+        let r = super::verify_release(bytes, sig, &pk).unwrap();
+        assert_eq!(r.version, "0.2.0");
+        assert_eq!(r.files["epicd.exe"].1, 8);
+        let mut tampered = bytes.to_vec();
+        tampered[20] ^= 1;
+        assert!(super::verify_release(&tampered, sig, &pk).is_err());
+        assert!(super::verify_release(bytes, "not base64!", &pk).is_err());
+        assert!(super::verify_release(bytes, sig, &super::RELEASE_KEY).is_err());
+    }
+
+    /// The installer's copy of the release key is the updater's.
+    #[test]
+    fn release_key_is_the_updaters() {
+        let src = include_str!("../../epicd/src/update.rs");
+        let line = src.lines().find(|l| l.starts_with("const PUBLIC_KEY")).unwrap();
+        let nums: Vec<u8> = line.split("Some([").nth(1).unwrap().split("])").next().unwrap().split(", ").map(|t| t.trim().parse().unwrap()).collect();
+        assert_eq!(nums, super::RELEASE_KEY.to_vec());
+    }
+
+    /// A real release zip (set WEENER_TEST_RELEASE_ZIP to its path; nothing is downloaded or installed).
+    #[test]
+    fn a_real_release_verifies() {
+        let Some(path) = std::env::var_os("WEENER_TEST_RELEASE_ZIP") else { return };
+        let name = std::path::Path::new(&path).file_name().unwrap().to_string_lossy().to_string();
+        let version = name.strip_prefix("weener-").and_then(|n| n.strip_suffix("-windows.zip")).unwrap().to_string();
+        let (epicd, loader, v) = super::files_from_zip(std::fs::read(&path).unwrap(), &version).unwrap();
+        assert_eq!(v, version);
+        assert!(epicd.len() > 1000 && loader.len() > 1000);
+        // a different tag is refused
+        assert!(super::files_from_zip(std::fs::read(&path).unwrap(), "9.9.9").is_err());
+    }
+
     #[test]
     fn dates() {
         assert_eq!(super::iso_of(0), "1970-01-01T00:00:00Z");

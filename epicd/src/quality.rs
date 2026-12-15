@@ -266,7 +266,8 @@ pub fn note_orders_failed(state: &State, account: &str) {
 /// Signed-in accounts whose order history the hider still needs (none read in the last 3 days): their
 /// names, for the Free games page. While any is missing, nothing is hidden.
 pub fn missing_orders(state: &State) -> Vec<String> {
-    let list: Vec<(String, String)> = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).list.iter().map(|a| (a.id.clone(), a.display_name.clone())).collect();
+    let nicknames = crate::accounts::nicknames(&state.data_dir);
+    let list: Vec<(String, String)> = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).list.iter().map(|a| (a.id.clone(), crate::accounts::shown_name(&nicknames, &a.id, &a.display_name))).collect();
     list.into_iter().filter(|(id, _)| orders_at(state, id).is_none_or(|at| crate::accounts::now().saturating_sub(at) > 3 * 86_400)).map(|(_, n)| n).collect()
 }
 

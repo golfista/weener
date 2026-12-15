@@ -11,6 +11,12 @@
 import type { JsxPatch } from '../steam/jsxhook';
 import { WeenerPage } from '../pages/WeenerPage';
 import { FreeGamesPage } from '../pages/FreeGamesPage';
+import { withBoundary } from './boundary';
+
+/** weener's own page: a throw shows a line instead of blanking Steam's Settings window (review 2026-12-15). */
+function pageBoundary(create: (t: any, p: any, k?: any) => any, id: string, page: any) {
+  return withBoundary(create, id, page, () => create('div', { style: { padding: '24px 0', color: '#8b929a' }, children: "This page couldn't load. Restart Steam to try again." }));
+}
 
 let settingsRoot = '/settings';
 /** The weener page's route in Steam's Settings. */
@@ -100,9 +106,9 @@ export const settingsPagePatch: JsxPatch = {
     const at = (end: string) => pages.findIndex((p) => p && typeof p.route === 'string' && p.route.endsWith(end) && p.visible !== false);
     let i = at('/security');
     if (i < 0) i = at('/accessibility');
-    const page = { visible: true, title: 'weener', icon: icon(create), route: weenerSettingsRoute(), content: create(WeenerPage, { inSettings: true }) };
+    const page = { visible: true, title: 'weener', icon: icon(create), route: weenerSettingsRoute(), content: pageBoundary(create, 'weener-settings-page', create(WeenerPage, { inSettings: true })) };
     // its own page right under weener's (user, 2026-12-13: "this will be a tab under weener settings")
-    const free = { visible: true, title: 'Free games', icon: giftIcon(create), route: settingsRoot + '/weener-free', content: create(FreeGamesPage, {}) };
+    const free = { visible: true, title: 'Free games', icon: giftIcon(create), route: settingsRoot + '/weener-free', content: pageBoundary(create, 'weener-free-games-page', create(FreeGamesPage, {})) };
     const next = [...pages];
     next.splice(i >= 0 ? i + 1 : next.length, 0, page, free);
     // Desktop Settings hands Steam's setter in; Big Picture passes none (then nothing is kept:

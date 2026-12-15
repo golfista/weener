@@ -43,7 +43,11 @@ fn ask_catalog(namespace: &str) -> Result<(Option<String>, bool, serde_json::Map
     let status = res.status().as_u16();
     let body = res.body_mut().read_to_string().map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&body).map_err(|_| format!("Epic's catalog answered HTTP {status}"))?;
-    let offers = v["data"]["Catalog"]["catalogOffers"]["elements"].as_array().cloned().unwrap_or_default();
+    // An answer with `errors` and no data is a failure, not "no offers" (review 2026-12-15 B7: it was
+    // cached for 30 days).
+    let Some(offers) = v["data"]["Catalog"]["catalogOffers"]["elements"].as_array().cloned() else {
+        return Err(format!("Epic's catalog answered HTTP {status} with no offers"));
+    };
     let home = |o: &Value| -> Option<String> {
         o["catalogNs"]["mappings"].as_array().into_iter().flatten().chain(o["offerMappings"].as_array().into_iter().flatten()).find(|m| m["pageType"] == "productHome").and_then(|m| m["pageSlug"].as_str()).filter(|s| !s.is_empty()).map(str::to_string)
     };
@@ -104,6 +108,7 @@ pub fn for_game(data: &Path, app: &str, namespace: &str, metadata: Option<&Value
     let attr = |k: &str| attrs.and_then(|a| a[k]["value"].as_str()).filter(|s| s.starts_with("https://")).map(str::to_string);
     let support = attr("com.epicgames.portal.product.contactSupportUrl").or_else(|| attr("com.epicgames.portal.product.websiteUrl"));
     let has_dlc_meta = metadata.and_then(|m| m["dlcItemList"].as_array()).is_some_and(|l| !l.is_empty());
+    let mut failed = false;
     let (slug, add_ons, dlc_pages, controller, info) = match ask_catalog(namespace) {
         Ok(x) => x,
         Err(e) => {
@@ -112,6 +117,7 @@ pub fn for_game(data: &Path, app: &str, namespace: &str, metadata: Option<&Value
             if let Some(c) = cached {
                 return c;
             }
+            failed = true;
             (None, false, serde_json::Map::new(), None, Value::Null)
         }
     };
@@ -127,6 +133,11 @@ pub fn for_game(data: &Path, app: &str, namespace: &str, metadata: Option<&Value
         (None, None)
     };
     let out = json!({ "store": store, "dlc": dlc, "dlcLabel": dlc_label, "support": support, "dlcPages": dlc_pages, "controller": controller, "info": info, "at": crate::accounts::now(), "v": VERSION });
+    // A failed lookup is answered empty but not saved: it would count as fresh for 30 days (review
+    // 2026-12-15 B7). The next open asks again.
+    if failed {
+        return out;
+    }
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -141,13 +152,17 @@ pub fn for_game(data: &Path, app: &str, namespace: &str, metadata: Option<&Value
 pub fn catalog_item(namespace: &str, item_id: &str) -> Value {
     use std::collections::HashMap;
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<String, Value>>> = Mutex::new(None);
+    // A failed lookup (null) is kept five minutes, not for the whole run (review 2026-12-15 nit)
+    static CACHE: Mutex<Option<HashMap<String, (Value, std::time::Instant)>>> = Mutex::new(None);
     if namespace.is_empty() || item_id.is_empty() {
         return Value::Null;
     }
     let key = format!("{namespace}/{item_id}");
-    if let Some(v) = CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
-        return v.clone();
+    // (a failed lookup, null, is kept five minutes only; review 2026-12-15 nit)
+    if let Some((v, at)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        if !v.is_null() || at.elapsed() < Duration::from_secs(300) {
+            return v.clone();
+        }
     }
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).http_status_as_error(false).build().into();
     let query = "query($ns:String!,$id:String!){Catalog{catalogItem(namespace:$ns,id:$id){title keyImages{type url}}}}";
@@ -172,7 +187,7 @@ pub fn catalog_item(namespace: &str, item_id: &str) -> Value {
     } else {
         Value::Null
     };
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, out.clone());
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, (out.clone(), std::time::Instant::now()));
     out
 }
 

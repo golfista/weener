@@ -50,6 +50,17 @@ const MAX_FRAME: usize = 4 << 20;
 const CHUNK: usize = 1 << 20;
 /// A PC not heard from for this long is gone.
 const PEER_TIMEOUT: Duration = Duration::from_secs(20);
+/// Most PCs kept in the table of PCs heard on the network (review 2026-12-15, N2: unsigned hellos are
+/// free to make), and most of them from one address.
+const MAX_PEERS: usize = 64;
+const MAX_PEERS_PER_IP: usize = 4;
+/// Most connections at once (handshaking or serving), and from one address.
+const MAX_CONNECTIONS: u32 = 16;
+const MAX_PER_IP: u32 = 4;
+/// Most hellos read from one address in 10 s.
+const MAX_HELLOS: u32 = 40;
+/// A whole handshake takes at most this long (a stranger can't hold a connection slot longer).
+const HANDSHAKE_TIME: Duration = Duration::from_secs(8);
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
 // Frame kinds inside the encrypted channel.
@@ -109,7 +120,8 @@ pub struct Lan {
     lists: Mutex<HashMap<(String, String), Arc<HashMap<String, (String, u64)>>>>,
     /// Steam's "Stop Transfer" on the running download.
     stop_transfer: AtomicBool,
-    serving: std::sync::atomic::AtomicUsize,
+    /// Connections now (handshaking or serving) per address; `take_slot` reserves one before a thread starts.
+    slots: Mutex<HashMap<IpAddr, u32>>,
     /// The last settings from the UI, kept so a restarted epicd trusts the user's PCs at once
     /// (tester, 2026-12-09: after an epicd restart the UI had nothing new to send).
     settings_file: Option<PathBuf>,
@@ -136,7 +148,10 @@ pub fn start(state: Arc<State>, tcp: usize, udp: usize) {
     let _ = listener.set_nonblocking(false);
     let _ = udp.set_nonblocking(false);
     let _ = udp.set_broadcast(true);
-    let key = identity(&state.data_dir);
+    let Some(key) = identity(&state.data_dir) else {
+        log("local network: no random numbers for this PC's key; staying off");
+        return;
+    };
     let pk = key.verifying_key().to_bytes();
     let lan = Arc::new(Lan {
         id: device_id(&pk),
@@ -149,7 +164,7 @@ pub fn start(state: Arc<State>, tcp: usize, udp: usize) {
         uploads: Mutex::new(HashMap::new()),
         lists: Mutex::new(HashMap::new()),
         stop_transfer: AtomicBool::new(false),
-        serving: std::sync::atomic::AtomicUsize::new(0),
+        slots: Mutex::new(HashMap::new()),
         settings_file: Some(state.data_dir.join("lan-settings.json")),
     });
     if let Some(saved) = lan.settings_file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
@@ -182,7 +197,7 @@ pub fn start(state: Arc<State>, tcp: usize, udp: usize) {
 }
 
 /// This PC's key, made once.
-fn identity(data: &Path) -> SigningKey {
+fn identity(data: &Path) -> Option<SigningKey> {
     let file = data.join("lan-identity.json");
     if let Some(bytes) = crate::secret::read_string(&file).and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["secret"].as_str().and_then(|s| B64.decode(s).ok())) {
         if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
@@ -190,18 +205,55 @@ fn identity(data: &Path) -> SigningKey {
             if !crate::secret::is_encrypted(&file) {
                 let _ = crate::secret::write(&file, json!({ "secret": B64.encode(arr) }).to_string().as_bytes());
             }
-            return SigningKey::from_bytes(&arr);
+            return Some(SigningKey::from_bytes(&arr));
         }
     }
     let mut secret = [0u8; 32];
-    let _ = getrandom::getrandom(&mut secret);
+    // An all-zero key must never be used (review 2026-12-15).
+    getrandom::getrandom(&mut secret).ok()?;
     let _ = crate::secret::write(&file, json!({ "secret": B64.encode(secret) }).to_string().as_bytes());
-    SigningKey::from_bytes(&secret)
+    Some(SigningKey::from_bytes(&secret))
+}
+
+/// An address on the local network: private, link-local, shared (carrier-grade NAT, as VPN overlays use)
+/// or loopback. The ports are open on every network, so datagrams and connections from anywhere else
+/// are ignored.
+fn is_lan_addr(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_private() || a.is_loopback() || a.is_link_local() || (o[0] == 100 && (64..128).contains(&o[1]))
+        }
+        IpAddr::V6(a) => {
+            if let Some(v4) = a.to_ipv4_mapped() {
+                return is_lan_addr(&IpAddr::V4(v4));
+            }
+            let seg = a.segments();
+            a.is_loopback() || (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xfe00) == 0xfc00
+        }
+    }
 }
 
 fn device_id(pk: &[u8; 32]) -> String {
     let h = sha2::Sha256::digest(pk);
     h[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A reserved connection slot, given back when dropped.
+struct Slot {
+    lan: Arc<Lan>,
+    ip: IpAddr,
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut m = self.lan.slots.lock().unwrap();
+        if let Some(c) = m.get_mut(&self.ip) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
 }
 
 impl Lan {
@@ -250,6 +302,23 @@ impl Lan {
         }
     }
 
+    /// Is this one of the user's own PCs (Steam's cloud list)?
+    fn is_trusted(&self, id: &str, pk: &[u8; 32]) -> bool {
+        self.settings.lock().unwrap().trusted.get(id) == Some(pk)
+    }
+
+    /// Reserves a connection slot for an address (before any thread is spawned, so a burst of
+    /// connects can't exceed the limits; review 2026-12-15).
+    fn take_slot(self: &Arc<Self>, ip: IpAddr) -> Option<Slot> {
+        let mut m = self.slots.lock().unwrap();
+        let total: u32 = m.values().sum();
+        if total >= MAX_CONNECTIONS || m.get(&ip).copied().unwrap_or(0) >= MAX_PER_IP {
+            return None;
+        }
+        *m.entry(ip).or_insert(0) += 1;
+        Some(Slot { lan: self.clone(), ip })
+    }
+
     /// May this PC send game files to that one (Steam's "Allow transfers from this device to")?
     fn may_send_to(&self, level: &Level) -> bool {
         match self.mode() {
@@ -280,17 +349,17 @@ impl Lan {
         }
     }
 
-    /// The user's PCs and other weener PCs heard recently, for the UI.
+    /// The user's own PCs heard recently, for the UI (it uses no others, and a flood of made-up PCs
+    /// on the network can't reach Steam's UI this way; review 2026-12-15, N2). Sorted so an unchanged
+    /// list is the same text.
     pub fn peers_json(&self) -> Value {
         let peers = self.peers.lock().unwrap();
-        let list: Vec<Value> = peers
+        let mut list: Vec<Value> = peers
             .values()
-            .filter(|p| p.seen.elapsed() < PEER_TIMEOUT)
-            .map(|p| {
-                let me = self.level(&p.id, &p.pk, &p.steam) == Level::Me;
-                json!({ "id": p.id, "name": p.name, "me": me, "state": if me { p.state.clone() } else { Value::Null } })
-            })
+            .filter(|p| p.seen.elapsed() < PEER_TIMEOUT && self.level(&p.id, &p.pk, &p.steam) == Level::Me)
+            .map(|p| json!({ "id": p.id, "name": p.name, "me": true, "state": p.state.clone() }))
             .collect();
+        list.sort_by_key(|v| v["id"].as_str().unwrap_or("").to_string());
         json!({ "id": self.id, "pk": self.pk_b64(), "name": self.name, "peers": list })
     }
 
@@ -339,10 +408,9 @@ impl Lan {
     fn connect(&self, peer_id: &str) -> Result<Channel, String> {
         let peer = self.peers.lock().unwrap().get(peer_id).cloned().ok_or("that PC isn't on the local network")?;
         let stream = TcpStream::connect_timeout(&peer.addr, Duration::from_secs(4)).map_err(|e| format!("couldn't reach {}: {e}", peer.name))?;
-        let ch = handshake(self, stream, true).map_err(|e| format!("couldn't connect to {}: {e}", peer.name))?;
-        if ch.peer_id != peer.id || ch.peer_pk != peer.pk {
-            return Err(format!("{} answered with another key", peer.name));
-        }
+        // The PC must be the one heard on the network (its id and key), checked as soon as it
+        // answers, before this PC signs anything for it.
+        let ch = handshake(self, stream, true, Some((&peer.id, &peer.pk))).map_err(|e| format!("couldn't connect to {}: {e}", peer.name))?;
         Ok(ch)
     }
 }
@@ -351,11 +419,29 @@ impl Lan {
 
 fn udp_loop(lan: Arc<Lan>) {
     let mut buf = [0u8; 2048];
+    // Hellos read per address in the last 10 s (a flood is dropped before it is even parsed).
+    let mut rate: HashMap<IpAddr, (Instant, u32)> = HashMap::new();
     loop {
         let Ok((n, from)) = lan.udp.recv_from(&mut buf) else {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         };
+        let ip = from.ip();
+        // The port is open on every network: only the local network is listened to.
+        if !is_lan_addr(&ip) {
+            continue;
+        }
+        if rate.len() > 512 {
+            rate.clear();
+        }
+        let r = rate.entry(ip).or_insert((Instant::now(), 0));
+        if r.0.elapsed() > Duration::from_secs(10) {
+            *r = (Instant::now(), 0);
+        }
+        r.1 += 1;
+        if r.1 > MAX_HELLOS {
+            continue;
+        }
         let Ok(v) = serde_json::from_slice::<Value>(&buf[..n]) else { continue };
         if v["w"].as_str() != Some(MAGIC) || v["v"].as_u64() != Some(PROTOCOL) {
             continue;
@@ -364,21 +450,56 @@ fn udp_loop(lan: Arc<Lan>) {
         if id == lan.id || device_id(&pk) != id {
             continue;
         }
-        let port = v["port"].as_u64().filter(|p| *p > 0 && *p < 65536).unwrap_or(PORT as u64) as u16;
+        // With Steam's setting off this PC listens to nobody but the user's own PCs (it doesn't
+        // announce itself either, and refuses connections).
+        let me = lan.is_trusted(id, &pk);
+        let mode = lan.mode();
+        if mode == 0 && !me {
+            continue;
+        }
         let name: String = v["name"].as_str().unwrap_or("PC").chars().filter(|c| !c.is_control()).take(64).collect();
         let steam: String = v["steam"].as_str().unwrap_or("").chars().filter(|c| c.is_ascii_digit()).take(20).collect();
-        let addr = SocketAddr::new(from.ip(), port);
+        // Always the fixed port: a hello can't send this PC's connections to another port.
+        let addr = SocketAddr::new(ip, PORT);
         let is_new = {
             let mut peers = lan.peers.lock().unwrap();
-            let was = peers.get(id).filter(|p| p.seen.elapsed() < PEER_TIMEOUT).map(|p| p.addr);
+            let existing = peers.get(id).map(|p| (p.seen.elapsed() < PEER_TIMEOUT, p.addr.ip()));
+            // A PC heard recently keeps its address: a hello from another address (made up, or the same PC
+            // on a second network card) only takes over after it has been silent.
+            if let Some((true, old_ip)) = existing {
+                if old_ip != ip {
+                    continue;
+                }
+            }
+            if existing.is_none() {
+                if peers.len() >= MAX_PEERS {
+                    peers.retain(|_, p| p.seen.elapsed() < PEER_TIMEOUT);
+                }
+                if !me {
+                    let from_here = peers.values().filter(|p| p.addr.ip() == ip).count();
+                    if peers.len() >= MAX_PEERS || from_here >= MAX_PEERS_PER_IP {
+                        continue;
+                    }
+                } else if peers.len() >= MAX_PEERS {
+                    // the user's own PC always gets in: the one heard longest ago that isn't one goes
+                    let out = peers.values().filter(|p| !lan.is_trusted(&p.id, &p.pk)).min_by_key(|p| p.seen).map(|p| p.id.clone());
+                    match out {
+                        Some(k) => {
+                            peers.remove(&k);
+                        }
+                        None => continue,
+                    }
+                }
+            }
+            let was = existing.filter(|(fresh, _)| *fresh).is_some();
             let state = peers.get(id).map(|p| p.state.clone()).unwrap_or(Value::Null);
             peers.insert(id.to_string(), Peer { id: id.to_string(), name: name.clone(), steam, pk, addr, seen: Instant::now(), state });
-            was.is_none()
+            !was
         };
-        if is_new && lan.mode() > 0 {
+        if is_new && mode > 0 {
             log(&format!("local network: found {name}"));
             // Answer at once so it finds this PC too, without waiting for the next broadcast.
-            lan.announce(Some(SocketAddr::new(from.ip(), PORT)));
+            lan.announce(Some(SocketAddr::new(ip, PORT)));
         }
     }
 }
@@ -459,38 +580,81 @@ fn read_plain(s: &mut TcpStream, max: usize) -> std::io::Result<Vec<u8>> {
     Ok(b)
 }
 
+/// What a hello says (after the checks every hello passes).
+struct Hello {
+    pk: [u8; 32],
+    eph: [u8; 32],
+    id: String,
+    name: String,
+    steam: String,
+}
+
+/// A hello frame: weener's magic and version, an ephemeral key, and a device id that is the hash of the
+/// public key it carries.
+fn parse_hello(bytes: &[u8]) -> Result<Hello, String> {
+    let h: Value = serde_json::from_slice(bytes).map_err(|_| "bad hello")?;
+    if h["w"].as_str() != Some(MAGIC) || h["v"].as_u64() != Some(PROTOCOL) {
+        return Err("not weener".into());
+    }
+    let key = |f: &str| h[f].as_str().and_then(|x| B64.decode(x).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).ok_or("bad key");
+    let (pk, eph) = (key("pk")?, key("eph")?);
+    let id = device_id(&pk);
+    if h["id"].as_str() != Some(id.as_str()) {
+        return Err("id doesn't match key".into());
+    }
+    Ok(Hello {
+        pk,
+        eph,
+        id,
+        name: h["name"].as_str().unwrap_or("PC").chars().filter(|c| !c.is_control()).take(64).collect(),
+        steam: h["steam"].as_str().unwrap_or("").chars().filter(|c| c.is_ascii_digit()).take(20).collect(),
+    })
+}
+
 /// Both sides prove their key (ed25519 over the whole exchange) and agree on session keys (X25519).
-/// The initiator checks the answer is from the PC it meant; the listener decides what the caller may
-/// do from its key (`Lan::level`).
-fn handshake(lan: &Lan, mut s: TcpStream, initiator: bool) -> Result<Channel, String> {
+/// The initiator checks the answer is from the PC it meant (`expect`: id and key, checked when its hello
+/// arrives); the listener decides what the caller may do from its key (`Lan::level`). The listener
+/// reads and checks the caller's hello before it sends its own (security review, 2026-12-15, N1: it
+/// used to answer any bytes with this PC's name, Steam id and key), and the whole handshake has to
+/// finish within `HANDSHAKE_TIME`.
+fn handshake(lan: &Lan, mut s: TcpStream, initiator: bool, expect: Option<(&str, &[u8; 32])>) -> Result<Channel, String> {
     let io = |e: std::io::Error| e.to_string();
-    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(io)?;
+    let deadline = Instant::now() + HANDSHAKE_TIME;
+    // Every step waits only for what is left of the handshake's time.
+    let step = |s: &TcpStream| -> Result<(), String> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("handshake took too long".into());
+        }
+        s.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+        s.set_write_timeout(Some(left)).map_err(|e| e.to_string())
+    };
+    step(&s)?;
     s.set_nodelay(true).ok();
     let mut eph = [0u8; 32];
-    let _ = getrandom::getrandom(&mut eph);
+    getrandom::getrandom(&mut eph).map_err(|_| "no random numbers")?;
     let eph = x25519_dalek::StaticSecret::from(eph);
     let mut hello = lan.hello_json();
     hello["eph"] = json!(B64.encode(x25519_dalek::PublicKey::from(&eph).as_bytes()));
     let mine = hello.to_string().into_bytes();
-    let (theirs, client, server) = if initiator {
+    let (client, server, h) = if initiator {
         write_plain(&mut s, &mine).map_err(io)?;
+        step(&s)?;
         let t = read_plain(&mut s, 4096).map_err(io)?;
-        (t.clone(), mine.clone(), t)
+        let h = parse_hello(&t)?;
+        (mine.clone(), t, h)
     } else {
         let t = read_plain(&mut s, 4096).map_err(io)?;
+        let h = parse_hello(&t)?;
         write_plain(&mut s, &mine).map_err(io)?;
-        (t.clone(), t, mine.clone())
+        (t, mine.clone(), h)
     };
-    let h: Value = serde_json::from_slice(&theirs).map_err(|_| "bad hello")?;
-    if h["w"].as_str() != Some(MAGIC) || h["v"].as_u64() != Some(PROTOCOL) {
-        return Err("not weener".into());
+    if let Some((id, pk)) = expect {
+        if h.id != id || &h.pk != pk {
+            return Err("answered with another key".into());
+        }
     }
-    let peer_pk = h["pk"].as_str().and_then(|x| B64.decode(x).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).ok_or("bad key")?;
-    let peer_eph = h["eph"].as_str().and_then(|x| B64.decode(x).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).ok_or("bad key")?;
-    let peer_id = device_id(&peer_pk);
-    if h["id"].as_str() != Some(peer_id.as_str()) {
-        return Err("id doesn't match key".into());
-    }
+    let (peer_pk, peer_eph, peer_id) = (h.pk, h.eph, h.id.clone());
     let mut t = sha2::Sha256::new();
     t.update(b"weener-lan-1");
     t.update((client.len() as u32).to_be_bytes());
@@ -500,7 +664,9 @@ fn handshake(lan: &Lan, mut s: TcpStream, initiator: bool) -> Result<Channel, St
     let transcript: [u8; 32] = t.finalize().into();
     let (my_tag, their_tag): (&[u8], &[u8]) = if initiator { (b"C", b"S") } else { (b"S", b"C") };
     let sig = lan.key.sign(&[my_tag, transcript.as_slice()].concat());
+    step(&s)?;
     write_plain(&mut s, &sig.to_bytes()).map_err(io)?;
+    step(&s)?;
     let their_sig = read_plain(&mut s, 64).map_err(io)?;
     let their_sig = Signature::from_bytes(&<[u8; 64]>::try_from(their_sig.as_slice()).map_err(|_| "bad signature")?);
     VerifyingKey::from_bytes(&peer_pk).map_err(|_| "bad key")?.verify(&[their_tag, transcript.as_slice()].concat(), &their_sig).map_err(|_| "signature doesn't match")?;
@@ -511,6 +677,7 @@ fn handshake(lan: &Lan, mut s: TcpStream, initiator: bool) -> Result<Channel, St
     hk.expand(b"s2c", &mut s2c).map_err(|_| "hkdf")?;
     let (tx, rx) = if initiator { (c2s, s2c) } else { (s2c, c2s) };
     s.set_read_timeout(Some(Duration::from_secs(60))).map_err(io)?;
+    s.set_write_timeout(Some(Duration::from_secs(60))).map_err(io)?;
     Ok(Channel {
         stream: s,
         tx: ChaCha20Poly1305::new((&tx).into()),
@@ -519,8 +686,8 @@ fn handshake(lan: &Lan, mut s: TcpStream, initiator: bool) -> Result<Channel, St
         nrx: 0,
         peer_id,
         peer_pk,
-        peer_name: h["name"].as_str().unwrap_or("PC").chars().filter(|c| !c.is_control()).take(64).collect(),
-        peer_steam: h["steam"].as_str().unwrap_or("").chars().filter(|c| c.is_ascii_digit()).take(20).collect(),
+        peer_name: h.name,
+        peer_steam: h.steam,
     })
 }
 
@@ -578,20 +745,30 @@ fn accept_loop(lan: Arc<Lan>, state: Arc<State>, listener: TcpListener) {
             use std::os::windows::io::AsRawSocket;
             crate::sys::no_inherit(stream.as_raw_socket() as usize);
         }
-        if lan.serving.load(Ordering::SeqCst) >= 16 {
-            continue; // dropped: too many at once
-        }
+        // With Steam's setting off, nobody gets an answer, not even a hello (security review,
+        // 2026-12-09 and 2026-12-15: it used to tell any host this PC's name, Steam id and key).
+        // Neither does an address outside the local network.
+        let Some(ip) = stream.peer_addr().ok().map(|a| a.ip()).filter(|ip| lan.mode() > 0 && is_lan_addr(ip)) else { continue };
+        // The slot is taken here, before the thread starts, so a burst of connects can't pass the limit.
+        let Some(slot) = lan.take_slot(ip) else { continue };
         let (lan, state) = (lan.clone(), state.clone());
         std::thread::spawn(move || {
-            lan.serving.fetch_add(1, Ordering::SeqCst);
-            let peer = stream.peer_addr().ok();
-            match handshake(&lan, stream, false) {
-                Ok(ch) => serve(&lan, &state, ch),
+            let _slot = slot;
+            match handshake(&lan, stream, false, None) {
+                Ok(ch) => {
+                    // Only a PC that may do something here keeps its slot: the user's own PCs, and
+                    // PCs Steam's setting lets copy game files. Anyone else is let go at once.
+                    let level = lan.level(&ch.peer_id, &ch.peer_pk, &ch.peer_steam);
+                    if level == Level::Me || lan.may_send_to(&level) {
+                        serve(&lan, &state, ch);
+                    } else {
+                        log_once(&format!("local network: refused {} ({ip}): not allowed here", ch.peer_name));
+                    }
+                }
                 // A connection that closes before saying anything (a port check) isn't worth a line.
                 Err(e) if e.contains("fill whole buffer") => {}
-                Err(e) => log_once(&format!("local network: refused a connection from {}: {e}", peer.map(|p| p.ip().to_string()).unwrap_or_default())),
+                Err(e) => log_once(&format!("local network: refused a connection from {ip}: {e}")),
             }
-            lan.serving.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
@@ -990,6 +1167,7 @@ fn copy_from(state: &Arc<State>, lan: &Lan, job_id: u64, peer: &Peer, app: &str,
             let tmp = dest.with_file_name(format!("{}.weenerlan", dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
             let mut h = sha1::Sha1::new();
             let mut n = 0u64;
+            let file_start = Instant::now();
             // Received into a temporary file, removed whatever goes wrong.
             let received = (|| -> Result<(), String> {
             let mut out = std::io::BufWriter::with_capacity(CHUNK, std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
@@ -997,6 +1175,15 @@ fn copy_from(state: &Arc<State>, lan: &Lan, job_id: u64, peer: &Peer, app: &str,
                 let (k, b) = ch.recv().map_err(|e| e.to_string())?;
                 match k {
                     K_DATA => {
+                        // A sender can't stall an install with empty frames or a trickle (review 2026-12-15):
+                        // data has to keep coming, at least 16 KB/s after the first 30 s of a file.
+                        if b.is_empty() {
+                            return Err("empty data frame".into());
+                        }
+                        let el = file_start.elapsed().as_secs();
+                        if el > 30 && n < el * 16 * 1024 {
+                            return Err("the other PC is sending too slowly".into());
+                        }
                         // Steam's PAUSE / Remove / Stop Transfer take effect at once, not after a
                         // file of several GB.
                         if lan.stop_transfer.load(Ordering::SeqCst) || !crate::jobs::with_job(state, job_id, |j| j.state == "running").unwrap_or(false) {
@@ -1023,7 +1210,7 @@ fn copy_from(state: &Arc<State>, lan: &Lan, job_id: u64, peer: &Peer, app: &str,
                                 j.eta_secs = eta;
                                 j.percent = (got as f64 * 100.0 / total.max(1) as f64).min(99.9);
                             });
-                            crate::jobs::publish(state);
+                            crate::jobs::publish_progress(state);
                             (window, t0, last_pub) = (0, Instant::now(), Instant::now());
                         }
                     }
@@ -1077,6 +1264,8 @@ fn copy_from(state: &Arc<State>, lan: &Lan, job_id: u64, peer: &Peer, app: &str,
     ));
     crate::jobs::with_job(state, job_id, |j| {
         j.lan_peer = None;
+        // counted in the job's total and done bytes from here on, like Steam's own local transfers
+        j.lan_bytes = j.lan_bytes.saturating_add(got);
         j.net_bps = 0;
         j.disk_bps = 0;
         j.downloaded_bytes = 0;
@@ -1115,6 +1304,78 @@ mod tests {
     }
 
     #[test]
+    fn only_the_local_network_is_listened_to() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for ok in ["192.168.1.5", "10.0.0.2", "172.16.4.4", "169.254.1.1", "127.0.0.1", "100.100.1.1", "fe80::1", "fd12::1", "::ffff:192.168.0.4"] {
+            assert!(is_lan_addr(&ip(ok)), "{ok}");
+        }
+        for no in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
+            assert!(!is_lan_addr(&ip(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn hellos_are_checked_before_anything_is_answered() {
+        let lan = Arc::new(Lan {
+            key: SigningKey::from_bytes(&[3; 32]),
+            id: device_id(&SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes()),
+            name: "secret-name".into(),
+            settings: Mutex::new(Settings::default()),
+            peers: Mutex::new(HashMap::new()),
+            udp: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            conns: Mutex::new(HashMap::new()),
+            uploads: Mutex::new(HashMap::new()),
+            lists: Mutex::new(HashMap::new()),
+            stop_transfer: AtomicBool::new(false),
+            slots: Mutex::new(HashMap::new()),
+            settings_file: None,
+        });
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let lan2 = lan.clone();
+        let srv = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            handshake(&lan2, s, false, None).err()
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write_plain(&mut c, b"{}").unwrap();
+        // nothing comes back (no name, no Steam id, no key): the connection just ends
+        let mut got = Vec::new();
+        let _ = c.read_to_end(&mut got);
+        assert!(got.is_empty(), "answered a stranger: {}", String::from_utf8_lossy(&got));
+        assert!(srv.join().unwrap().is_some());
+    }
+
+    #[test]
+    fn connection_slots_are_limited_and_given_back() {
+        let lan = Arc::new(Lan {
+            key: SigningKey::from_bytes(&[4; 32]),
+            id: "x".into(),
+            name: "x".into(),
+            settings: Mutex::new(Settings::default()),
+            peers: Mutex::new(HashMap::new()),
+            udp: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            conns: Mutex::new(HashMap::new()),
+            uploads: Mutex::new(HashMap::new()),
+            lists: Mutex::new(HashMap::new()),
+            stop_transfer: AtomicBool::new(false),
+            slots: Mutex::new(HashMap::new()),
+            settings_file: None,
+        });
+        let a: IpAddr = "192.168.0.2".parse().unwrap();
+        let held: Vec<_> = (0..MAX_PER_IP).map(|_| lan.take_slot(a).expect("slot")).collect();
+        assert!(lan.take_slot(a).is_none());
+        drop(held);
+        assert!(lan.take_slot(a).is_some());
+        // all of them used by different addresses
+        let held: Vec<_> = (0..MAX_CONNECTIONS).map(|i| lan.take_slot(format!("10.0.0.{}", i + 1).parse().unwrap()).expect("slot")).collect();
+        assert!(lan.take_slot("10.0.1.1".parse().unwrap()).is_none());
+        drop(held);
+        assert!(lan.slots.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn handshake_and_frames() {
         let mk = |n: &str| Lan {
             key: SigningKey::from_bytes(&[if n == "a" { 1 } else { 2 }; 32]),
@@ -1127,7 +1388,7 @@ mod tests {
             uploads: Mutex::new(HashMap::new()),
             lists: Mutex::new(HashMap::new()),
             stop_transfer: AtomicBool::new(false),
-            serving: std::sync::atomic::AtomicUsize::new(0),
+            slots: Mutex::new(HashMap::new()),
             settings_file: None,
         };
         let (a, b) = (Arc::new(mk("a")), Arc::new(mk("b")));
@@ -1136,13 +1397,13 @@ mod tests {
         let b2 = b.clone();
         let srv = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
-            let mut ch = handshake(&b2, s, false).unwrap();
+            let mut ch = handshake(&b2, s, false, None).unwrap();
             let v = ch.recv_json().unwrap();
             ch.send_json(&json!({ "echo": v })).unwrap();
             ch.send(K_DATA, &vec![7u8; 3 << 20]).unwrap();
             ch.peer_id.clone()
         });
-        let mut ch = handshake(&a, TcpStream::connect(addr).unwrap(), true).unwrap();
+        let mut ch = handshake(&a, TcpStream::connect(addr).unwrap(), true, Some((&b.id, &b.key.verifying_key().to_bytes()))).unwrap();
         assert_eq!(ch.peer_id, b.id);
         ch.send_json(&json!({ "hi": 1 })).unwrap();
         assert_eq!(ch.recv_json().unwrap()["echo"]["hi"], 1);
@@ -1230,7 +1491,7 @@ pub fn check_written(state: &State, job_id: u64, cfg: &Path, app: &str, since: u
                 if last.elapsed() > std::time::Duration::from_millis(500) {
                     last = std::time::Instant::now();
                     crate::jobs::with_job(state, job_id, |j| j.percent = done as f64 * 100.0 / total as f64);
-                    crate::jobs::publish(state);
+                    crate::jobs::publish_progress(state);
                 }
             }
             Some(format!("{:x}", h.finalize()) == *sha)

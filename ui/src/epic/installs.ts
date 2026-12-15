@@ -18,6 +18,7 @@ import { dlcAppId, epicDlcById } from './dlc';
 import { navigate } from '../steam/router';
 import { autoUpdates, nextWindowStart, pendingUpdates, startEpicUpdates } from './updates';
 import { showLaunchError } from './launching';
+import { setThrottleSuspended, startDownloadPolicy, throttleSuspended } from './downloadPolicy';
 
 declare const SteamClient: any;
 
@@ -215,7 +216,7 @@ function steamAppFor(j: any): number {
  * their games are matched to this PC's shortcuts by Epic AppName, and its uploads are its
  * "Hosting Network Transfer".
  */
-function toSteam(jobs: any[], remote?: { history: any[]; uploads: any[] }) {
+function toSteam(jobs: any[], remote?: { history: any[]; uploads: any[] }, hold = false) {
   const hist = remote ? remote.history : history;
   const ups = remote ? remote.uploads : uploads;
   const seen = new Set<number>();
@@ -253,13 +254,17 @@ function toSteam(jobs: any[], remote?: { history: any[]; uploads: any[] }) {
       completed_time: j.finishedAt || 0,
       buildid: 0,
       target_buildid: 1,
-      launch_on_completion: false,
+      // Downloads' "Launch when Complete" shows its tick from this (epicd keeps it on the job)
+      launch_on_completion: !!j.launchWhenComplete && !done,
+      // Steam's slot reads an item's own percent when the overview isn't for it (SA(item))
+      overall_percent_complete: done ? 100 : j.totalBytes > 0 && (j.state === 'paused' || !j.percent) ? Math.min(99, Math.floor((j.downloadedBytes * 100) / j.totalBytes)) : Math.floor(j.percent || 0),
       update_type_info: [
         {
           has_update: true,
           completed: done,
           progress: stages(done ? j.totalBytes : j.downloadedBytes, j.totalBytes, eta),
-          overall_percent_complete: done ? 100 : Math.floor(j.percent),
+          // a paused job's percent is 0 while its bytes say how far it got (Downloads' slot reads this)
+          overall_percent_complete: done ? 100 : j.state === 'paused' && j.totalBytes > 0 ? Math.min(99, Math.floor((j.downloadedBytes * 100) / j.totalBytes)) : Math.floor(j.percent),
           overall_estimated_time_remaining_sec: eta,
         },
         emptyTypeInfo(),
@@ -327,6 +332,66 @@ function toSteam(jobs: any[], remote?: { history: any[]; uploads: any[] }) {
     hist.push({ appid: run.appId, rt_sample_time: Math.floor(Date.now() / 1000), disc_bytes_per_second: run.diskBps, network_bytes_per_second: run.netBps, is_upload: false });
     if (hist.length > 130) hist.splice(0, hist.length - 130);
   }
+  // Downloads held back while a game runs (Steam's "Allow downloads during gameplay", downloadPolicy.ts): Steam has
+  // no state of its own for it, so the queue shows Steam's device-level Paused (the head of the queue says "Paused"
+  // and Steam's Resume lifts it), not a pause of the item as if the person had paused it.
+  const held = !remote && hold && !run && !up && queued.some((j) => j.state === 'queued');
+  const heldOverview = held
+    ? {
+        remote_client_id: '0',
+        update_state: 'None',
+        update_state_flags: 0,
+        update_appid: 0,
+        update_is_upload: false,
+        update_network_bytes_per_second: 0,
+        update_peak_network_bytes_per_second: 0,
+        update_disc_bytes_per_second: 0,
+        progress: stages(0, 0, -1),
+        overall_percent_complete: 0,
+        overall_estimated_time_remaining_sec: -1,
+        update_start_time: 0,
+        update_is_install: false,
+        update_is_workshop: false,
+        update_is_shader: false,
+        update_is_prefetch_estimate: false,
+        paused: true,
+        throttling_suspended: throttleSuspended(),
+        lan_peer_hostname: '',
+        history: [...hist],
+      }
+    : null;
+  // The top of the queue paused by the person: Steam's own paused download (the top slot says Paused with
+  // Resume). Without it Steam's idle overview (paused false) made the slot read "0% complete" with a Pause
+  // button for a paused Epic item (PC2, 2026-12-15).
+  const head = !remote && !run && !up && !held ? queued[0] : null;
+  const pausedOverview =
+    head && head.state === 'paused'
+      ? {
+          remote_client_id: '0',
+          // Steam's "Paused" (#Downloads_State_Paused) under the game's name
+          update_state: 'Paused',
+          update_state_flags: 0,
+          update_appid: head.appId,
+          update_is_upload: false,
+          update_network_bytes_per_second: 0,
+          update_peak_network_bytes_per_second: 0,
+          update_disc_bytes_per_second: 0,
+          progress: stages(head.downloadedBytes, head.totalBytes, -1),
+          // Steam's slot prints this as "n% complete"; a paused job's percent can be 0 while its bytes
+          // say otherwise (PC2: slot "0% complete", footer 6%), so the bytes decide when there are any
+          overall_percent_complete: head.totalBytes > 0 ? Math.min(99, Math.floor((head.downloadedBytes * 100) / head.totalBytes)) : Math.floor(head.percent || 0),
+          overall_estimated_time_remaining_sec: -1,
+          update_start_time: head.startedAt || 0,
+          update_is_install: freshInstall(head),
+          update_is_workshop: false,
+          update_is_shader: false,
+          update_is_prefetch_estimate: false,
+          paused: true,
+          throttling_suspended: throttleSuspended(),
+          lan_peer_hostname: '',
+          history: [...hist],
+        }
+      : null;
   const overview = run
     ? {
         remote_client_id: '0',
@@ -348,13 +413,14 @@ function toSteam(jobs: any[], remote?: { history: any[]; uploads: any[] }) {
         update_is_shader: false,
         update_is_prefetch_estimate: false,
         paused: false,
-        throttling_suspended: false,
+        // Downloads' "Suspend Download Limit" (Steam's own flag is replaced by this overview while an Epic job runs)
+        throttling_suspended: throttleSuspended(),
         // Copying the build from another PC first: Steam's "Transferring game files on local
         // network from device" line, with Stop Transfer (lan.rs).
         lan_peer_hostname: run.lanPeer || '',
         history: [...hist],
       }
-    : null;
+    : heldOverview || pausedOverview;
   return { items, overview, active: !!run };
 }
 /** A failed update job that started from the build installed now (so it still applies). */
@@ -402,6 +468,8 @@ export async function installHere(appName: string) {
 }
 /** Steam's pause / resume of all downloads, for this PC's Epic jobs. */
 export function enableAllEpic(enable: boolean) {
+  // Resume All also lifts a hold for a running game (Steam shows the held queue as Paused)
+  if (enable && lastHold) void call('downloads.release').catch(() => {});
   for (const j of lastJobs) {
     if (!enable && (j.state === 'running' || j.state === 'queued')) void call('downloads.pause', { appId: j.appId }).catch(() => {});
     if (enable && j.state === 'paused') void call('downloads.resume', { appId: j.appId }).catch(() => {});
@@ -485,7 +553,33 @@ function appIdOfGameId(gameid: any): number {
     return 0;
   }
 }
-function applyJobs(raw: any[]) {
+let lastHold = false;
+/** Starts a game through Steam the way its Play button does (Steam's own call, so the shortcut, overlay and play time work). */
+function launchThroughSteam(appId: number) {
+  const run = () => {
+    try {
+      const w = window as any;
+      const overview = w.appStore.GetAppOverviewByAppID(appId);
+      if (!overview) return;
+      if (w.appDetailsStore && w.appDetailsStore.BHasRecentlyLaunched && w.appDetailsStore.BHasRecentlyLaunched(appId)) return;
+      if (w.appDetailsStore && w.appDetailsStore.MarkAppAsRecentlyLaunched) w.appDetailsStore.MarkAppAsRecentlyLaunched(appId);
+      SteamClient.Apps.RunGame(overview.GetGameID(), '', -1, 100);
+      if (w.SteamUIStore && w.SteamUIStore.SetRunningApp) w.SteamUIStore.SetRunningApp(appId);
+    } catch (e) {
+      console.warn('[weener] launch when complete', e);
+    }
+  };
+  // The job just ended: the library still lists the old build until epicd's refresh arrives, and the run
+  // guard would start another update for it. Wait for the library (20 s at most).
+  const until = Date.now() + 20_000;
+  const wait = () => {
+    if (pendingUpdates().some((p) => p.appId === appId) && Date.now() < until) return void setTimeout(wait, 500);
+    run();
+  };
+  setTimeout(wait, 1500);
+}
+
+function applyJobs(raw: any[], hold: boolean = lastHold) {
   // A job started without the Steam app id (any caller but Steam's own buttons) still belongs to
   // the game's shortcut: without it Steam's toast read "unknown is ready to play" (2026-12-09).
   const jobs = raw.map((j) => {
@@ -505,6 +599,15 @@ function applyJobs(raw: any[]) {
       setTimeout(() => emitDownloadComplete(j.appId, dlc), 500);
     }
   }
+  // Downloads' "Launch when Complete": the job finished, so start the game through Steam, once.
+  for (const j of jobs) {
+    const was = lastJobs.find((x) => x.id === j.id);
+    if (j.state !== 'done' || !was || was.state === 'done' || !j.launchWhenComplete || isDlcJob(j) || launchAfter.has(j.appId)) continue;
+    if (j.kind === 'install' || j.kind === 'update') {
+      void call('downloads.launchWhenComplete', { appId: 0 }).catch(() => {});
+      launchThroughSteam(j.appId);
+    }
+  }
   // Play pressed while the game had to update first: launch it now, like Steam's
   // "launch on completion".
   for (const j of jobs) {
@@ -518,8 +621,11 @@ function applyJobs(raw: any[]) {
     else if (j.state === 'paused' && j.errorCode === DISK_FULL) launchAfter.delete(j.appId), showLaunchError(j.appId, DISK_FULL, steamSize(j.spaceNeeded || j.totalBytes || 0));
   }
   lastJobs = jobs;
+  lastHold = hold;
+  // "Suspend Download Limit" lasts for the download it was pressed on
+  if (throttleSuspended() && !jobs.some((j) => j.state === 'running')) setThrottleSuspended(false);
   setJobs(jobs.map((j) => ({ appId: j.appId, appName: j.appName, kind: j.kind, state: j.state, percent: j.percent, fromVersion: j.fromVersion })));
-  setEpicDownloads(toSteam(jobs));
+  setEpicDownloads(toSteam(jobs, undefined, hold));
 }
 
 async function loadLibrary() {
@@ -540,7 +646,7 @@ export function startEpicInstalls() {
       const g = epicGame(appId);
       const job = lastJobs.find((j) => j.appId === appId && j.state !== 'done' && j.state !== 'error');
       if (!job && g && pendingUpdates().some((p) => p.appId === appId)) return call('games.update', { appName: g.appName, appId });
-      return call('downloads.resume', { appId });
+      return call('downloads.resume', { appId, user: true });
     },
     remove: (appId) => call('downloads.remove', { appId }),
     moveUp: (appId) => call('downloads.move', { appId, delta: -1 }),
@@ -567,6 +673,18 @@ export function startEpicInstalls() {
     continueInstall: () => void continueInstall(),
     cancelInstall,
     inInstallSession: () => !!session,
+    // Downloads → "Launch when Complete": epicd keeps the flag on the game's job; the UI starts the game
+    // when the job is done (applyJobs). Only a job on this PC takes it.
+    launchWhenComplete: (appId) => {
+      if (!appId) {
+        void call('downloads.launchWhenComplete', { appId: 0 }).catch(() => {});
+        return true;
+      }
+      if (!lastJobs.some((j) => j.appId === appId && (j.kind === 'install' || j.kind === 'update') && j.state !== 'done' && j.state !== 'error')) return false;
+      void call('downloads.launchWhenComplete', { appId }).catch((e) => console.error('[weener] launch when complete', e));
+      return true;
+    },
+    setThrottleSuspended: (suspend) => setThrottleSuspended(suspend),
     uninstall: (appids) => {
       for (const appId of appids) {
         const g = epicGame(appId);
@@ -597,6 +715,8 @@ export function startEpicInstalls() {
     }
     if (!pendingUpdates().some((p) => p.appId === appId)) return false;
     launchAfter.set(appId, run);
+    // Play is the person's own request: downloads held for another running game go on
+    if (lastHold) void call('downloads.release').catch(() => {});
     const job = lastJobs.find((j) => j.appId === appId && j.kind === 'update' && j.state !== 'done' && j.state !== 'error');
     if (job) {
       if (job.state === 'paused') void call('downloads.resume', { appId }).catch(() => {});
@@ -620,7 +740,7 @@ export function startEpicInstalls() {
     const appId = installQueue.shift()!;
     void openInstallWizard([appId]).catch((err) => console.error('[weener] install', err));
   }, 1000);
-  on('downloads.state', (s) => applyJobs(s.jobs || []));
+  on('downloads.state', (s) => applyJobs(s.jobs || [], !!s.hold));
   // Uninstall from Windows' Installed apps (epicd winapps.rs): Steam's own confirm, as Steam's
   // steam://uninstall/<id> shows it for its games.
   on('games.confirmUninstall', (e: any) => {
@@ -633,7 +753,8 @@ export function startEpicInstalls() {
   on('library.changed', () => void loadLibrary());
   on('shortcuts.changed', () => void loadLibrary());
   void loadLibrary();
-  void call('downloads.state').then((s) => applyJobs(s.jobs || []));
+  void call('downloads.state').then((s) => applyJobs(s.jobs || [], !!s.hold));
+  startDownloadPolicy();
 }
 
 export { loadLibrary };

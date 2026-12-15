@@ -16,6 +16,14 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// A folder name from a manifest: one name, nothing that leaves the library's `steamapps\epic` (no
+/// separators, `..` or drive letters). Manifests sit on drives and SD cards that move between PCs
+/// (review 2026-12-15 R9).
+pub fn safe_dir_name(d: &str) -> Option<&str> {
+    let bad = d.is_empty() || d == "." || d == ".." || d.contains(['/', '\\', ':']) || d.ends_with(['.', ' ']);
+    (!bad).then_some(d)
+}
+
 /// Steam's library folders, from `<Steam>\steamapps\libraryfolders.vdf` (the Steam folder first).
 pub fn library_folders(steam: &Path) -> Vec<PathBuf> {
     let mut out = vec![steam.to_path_buf()];
@@ -85,7 +93,8 @@ pub fn write_manifests(state: &State, lib: &Value) {
                 continue;
             }
             let Some(m) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
-            let Some(dir) = m["installDir"].as_str().filter(|d| !d.is_empty()) else { continue };
+            // (a manifest with an unsafe name is left alone: it is neither trusted nor deleted)
+            let Some(dir) = m["installDir"].as_str().and_then(safe_dir_name) else { continue };
             if !epic.join(dir).is_dir() {
                 let _ = std::fs::remove_file(e.path());
                 crate::log(&format!("library folder: removed the manifest of {} (folder gone)", m["appName"].as_str().unwrap_or("?")));
@@ -97,7 +106,7 @@ pub fn write_manifests(state: &State, lib: &Value) {
 /// The folder a game is installed to in a library's `steamapps\epic`, if one is there with files:
 /// from its manifest, else the folder legendary would make (its metadata's FolderName).
 pub fn existing_install(base: &Path, app: &str, cfg: &Path) -> Option<PathBuf> {
-    let from_manifest = std::fs::read_to_string(manifest_file(base, app)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|m| m["installDir"].as_str().map(|d| base.join(d)));
+    let from_manifest = std::fs::read_to_string(manifest_file(base, app)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|m| m["installDir"].as_str().and_then(safe_dir_name).map(|d| base.join(d)));
     let from_metadata = std::fs::read_to_string(cfg.join("metadata").join(format!("{app}.json")))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -110,7 +119,7 @@ pub fn existing_install(base: &Path, app: &str, cfg: &Path) -> Option<PathBuf> {
 pub fn import_found(state: &Arc<State>, lib: &Value) -> usize {
     let Some(steam) = state.weener_dir.parent() else { return 0 };
     let installed: Vec<&str> = lib["games"].as_array().into_iter().flatten().filter(|g| g["installed"].is_object()).filter_map(|g| g["appName"].as_str()).collect();
-    let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
+    let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
     let mut taken = 0;
     for library in library_folders(steam) {
         let epic = epic_dir(&library);
@@ -121,7 +130,7 @@ pub fn import_found(state: &Arc<State>, lib: &Value) -> usize {
                 continue;
             }
             let Some(m) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
-            let (Some(app), Some(dir)) = (m["appName"].as_str(), m["installDir"].as_str()) else { continue };
+            let (Some(app), Some(dir)) = (m["appName"].as_str(), m["installDir"].as_str().and_then(safe_dir_name)) else { continue };
             let folder = epic.join(dir);
             if installed.contains(&app) || !folder.is_dir() {
                 continue;
@@ -129,9 +138,9 @@ pub fn import_found(state: &Arc<State>, lib: &Value) -> usize {
             // An account that owns the game (the active one first).
             let owners: Vec<String> = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app)).and_then(|g| g["owners"].as_array()).map(|o| o.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
             let Some(account) = active.clone().filter(|a| owners.contains(a)).or_else(|| owners.first().cloned()) else { continue };
-            let cfg = state.accounts.lock().unwrap().config_dir(&account);
+            let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);
             let result = {
-                let _guard = state.library_lock.lock().unwrap();
+                let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
                 state.legendary.run(&cfg, &["import", app, &folder.to_string_lossy(), "--with-dlcs"])
             };
             match result {
@@ -158,5 +167,17 @@ mod tests {
         assert_eq!(libs.len(), 3);
         assert_eq!(libs[2].to_string_lossy(), "Q:\\SteamLibrary");
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod safe_name_tests {
+    #[test]
+    fn manifest_folder_names_stay_inside_the_library() {
+        assert_eq!(super::safe_dir_name("Fortnite"), Some("Fortnite"));
+        assert_eq!(super::safe_dir_name("Rocket League"), Some("Rocket League"));
+        for bad in ["", ".", "..", "..\\..\\X", "a/b", "C:\\Windows", "D:", "x\\y"] {
+            assert_eq!(super::safe_dir_name(bad), None, "{bad}");
+        }
     }
 }

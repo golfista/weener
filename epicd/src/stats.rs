@@ -31,8 +31,21 @@ const STATS_URL: &str = "https://stats.cantv.us/beat";
 const EVERY: Duration = Duration::from_secs(5 * 60);
 
 fn enabled(state: &State) -> bool {
-    !STATS_URL.is_empty()
-        && std::fs::read_to_string(state.data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_none_or(|v| v["shareStats"] != json!(false))
+    !STATS_URL.is_empty() && sharing_on(&state.data_dir)
+}
+
+/// Whether "Share usage stats" is on, read the way the rest of weener reads settings (`settings.json`,
+/// else its last good copy `settings.json.bak`). On when there are no settings yet (the default); a file
+/// that exists but can't be read, with no good copy, means off: a corrupt file must never turn sharing
+/// on for someone who turned it off (2026-12-15 review). Used by the crash reports too.
+pub(crate) fn sharing_on(data_dir: &std::path::Path) -> bool {
+    let file = data_dir.join("settings.json");
+    let readable = |p: &std::path::Path| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some_and(|v| v.is_object());
+    let unreadable = file.exists() && !readable(&file);
+    match crate::rpc::read_settings_file(&file) {
+        Ok(v) => !(unreadable && v.as_object().is_none_or(|o| o.is_empty())) && v["shareStats"] != json!(false),
+        Err(_) => false,
+    }
 }
 
 /// Today's random install id (a new one each UTC day, so an install can't be followed over days).
@@ -47,7 +60,11 @@ fn daily_id(state: &State) -> String {
         }
     }
     let mut b = [0u8; 16];
-    let _ = getrandom::getrandom(&mut b);
+    if getrandom::getrandom(&mut b).is_err() {
+        // (no random source: the clock and the process id still make a day's id nobody else shares)
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        b = (n ^ ((std::process::id() as u128) << 96)).to_le_bytes();
+    }
     let id: String = b.iter().map(|x| format!("{x:02x}")).collect();
     let _ = crate::sys::write_atomic(&file, json!({ "day": day, "id": id }).to_string());
     id
@@ -86,14 +103,17 @@ fn proof(state: &State) -> Option<String> {
     };
     let file = state.data_dir.join("stats-proof.json");
     let now = crate::accounts::now() as i64;
+    let mut old: Option<Value> = None;
     if let Some(v) = crate::secret::read_string(&file).and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
         if v["account"].as_str() == Some(me.as_str()) && v["exp"].as_i64().unwrap_or(0) > now + 2 * 3600 {
             return v["token"].as_str().map(str::to_string);
         }
-        // a failed try is retried after an hour, not every heartbeat
-        if v["account"].as_str() == Some(me.as_str()) && v["token"].is_null() && v["tried"].as_i64().unwrap_or(0) > now - 3600 {
-            return None;
+        // a failed try is retried after an hour, not every heartbeat; the proof it was renewing (valid
+        // until its `exp`, renewal starts 2 hours before) stays in use meanwhile
+        if v["account"].as_str() == Some(me.as_str()) && v["tried"].as_i64().unwrap_or(0) > now - 3600 {
+            return if v["exp"].as_i64().unwrap_or(0) > now { v["token"].as_str().map(str::to_string) } else { None };
         }
+        old = Some(v);
     }
     let user: Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok())?;
     match crate::eos::stats_id_token(user["access_token"].as_str()?) {
@@ -103,8 +123,17 @@ fn proof(state: &State) -> Option<String> {
         }
         Err(e) => {
             crate::log(&format!("stats: proof failed: {e}"));
-            let _ = crate::secret::write(&file, json!({ "account": me, "token": null, "tried": now }).to_string().as_bytes());
-            None
+            // (the old proof stays in the file, still good until its `exp`, with the time of this try)
+            let kept = old.filter(|v| v["account"].as_str() == Some(me.as_str()) && v["exp"].as_i64().unwrap_or(0) > now && v["token"].is_string());
+            let record = match kept {
+                Some(mut v) => {
+                    v["tried"] = json!(now);
+                    v
+                }
+                None => json!({ "account": me, "token": null, "tried": now }),
+            };
+            let _ = crate::secret::write(&file, record.to_string().as_bytes());
+            record["token"].as_str().map(str::to_string)
         }
     }
 }

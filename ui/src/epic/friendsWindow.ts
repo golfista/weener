@@ -769,7 +769,15 @@ function friendsStyle(d: any) {
   if (d.body.classList.contains('DesktopUI')) d.body.classList.remove('DesktopUI');
   if (!d.body.classList.contains('friendsui-container')) d.body.classList.add('friendsui-container');
 }
+// Checked every 30 ms only while the Epic window is open (it was 33 wake-ups a second for good;
+// performance review 2026-12-15): a 1 s check starts the quick one when the window shows.
+let menuStyler: any = null;
 setInterval(() => {
+  const open = !!popup && isEpicWindowActive();
+  if (open && !menuStyler) menuStyler = setInterval(styleEpicMenus, 30);
+  else if (!open && menuStyler) (clearInterval(menuStyler), (menuStyler = null));
+}, 1000);
+function styleEpicMenus() {
   if (!popup || !isEpicWindowActive()) return;
   const pm = (window as any).g_PopupManager;
   for (const p of pm ? pm.GetPopups() : []) {
@@ -780,7 +788,7 @@ setInterval(() => {
     // Steam may set the class again when it reuses the menu window: keep it.
     new p.m_popup.MutationObserver(() => isEpicWindowActive() && friendsStyle(d)).observe(d.body, { attributes: true, attributeFilter: ['class'] });
   }
-}, 30);
+}
 
 // Your Epic party: a "Fortnite Party" group in the Epic window (Steam's category group).
 on('social.party', (party: any) => {

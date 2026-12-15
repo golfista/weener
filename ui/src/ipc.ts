@@ -24,7 +24,13 @@ export function call<T = any>(method: string, params: any = {}, timeoutMs = 3000
       reject(new Error(`epicd did not answer ${method}`));
     }, timeoutMs);
     pending.set(id, { resolve, reject, timer });
-    send(JSON.stringify({ id, method, params }));
+    try {
+      send(JSON.stringify({ id, method, params }));
+    } catch (e) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(e);
+    }
   });
 }
 

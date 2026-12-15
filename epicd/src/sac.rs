@@ -142,6 +142,10 @@ pub fn apply(state: &Arc<State>, code: &str) -> Result<String, String> {
     if code.is_empty() {
         return Err("no creator code".into());
     }
+    // One at a time: the site's form toggles when a code is submitted twice, so two applies running side by
+    // side (after a sign-in, the daily one, the UI's) could leave the code removed (review 2026-12-15, 2.7).
+    static APPLYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = APPLYING.lock().unwrap_or_else(|e| e.into_inner());
     with_site(state, |site| apply_on(site, code))
 }
 

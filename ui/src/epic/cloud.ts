@@ -3,11 +3,12 @@
 // by each sync `epicd launch` runs (down before a session, up after it) and by a check that compares
 // the local saves with Epic's newest cloud save without moving anything (at start, hourly, and when
 // a game without a record is shown). Steam's EAppCloudStatus: 3 Up to date, 4 Checking, 5 Out of
-// sync, 8 Sync failed, 2 Unknown (legendary can't work out the save folder), 0 not checked yet.
+// sync, 9 Conflict (both sides changed; Steam's Cloud Conflict dialog, cloudConflict.ts), 8 Sync failed, 2 Unknown (legendary can't work out the save folder), 0 not checked yet.
 // Steam's Retry on Out of sync / Sync failed (SteamClient.Cloud.RetryAppSync) runs a real sync.
 
 import { call, on } from '../ipc';
 import { emitCloudSyncFailure } from '../steam/clienthooks';
+import { startCloudConflict } from './cloudConflict';
 import { allEpicGames, epicGame } from './state';
 
 type CloudRecord = { ok: boolean; lastSync: number; direction: string; message?: string; state?: string };
@@ -82,6 +83,7 @@ function hookRetry() {
 export function startCloudStatus() {
   void refresh();
   hookRetry();
+  startCloudConflict();
   on('cloud.changed', (e: any) => {
     if (e && e.appName && !e.checking) syncing.delete(e.appName);
     void refresh();
@@ -100,6 +102,8 @@ export function epicCloudStatus(appName: string, ask = false): number {
     return checking ? 4 : 0;
   }
   if (!r.ok) return 8;
+  // both the saves here and Epic's cloud save changed since the last sync: Steam's Conflict, whose dialog asks (cloudConflict.ts)
+  if (r.state === 'conflict') return 9;
   if (r.state === 'outofsync') return 5;
   if (r.state === 'unknown') return 2;
   return 3;

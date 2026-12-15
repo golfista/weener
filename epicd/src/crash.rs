@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 const URL: &str = "https://stats.cantv.us/crash";
 
@@ -37,7 +37,8 @@ pub fn install_panic_hook() {
 
 fn allowed() -> bool {
     let Some((data, _)) = DIRS.get() else { return false };
-    std::fs::read_to_string(data.join("settings.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_none_or(|v| v["shareStats"] != json!(false))
+    // (like the rest of weener, through settings.json.bak when the file is broken; unreadable = off)
+    crate::stats::sharing_on(data)
 }
 
 fn first_time(kind: &str, message: &str) -> bool {
@@ -47,7 +48,7 @@ fn first_time(kind: &str, message: &str) -> bool {
 }
 
 /// What a report holds, for the question.
-const WHAT: &str = "It has weener's version, the error and weener's last log lines, with Epic account ids, your Windows user name and e-mail addresses masked and lines naming people left out.";
+const WHAT: &str = "It has weener's version, the error and weener's last log lines, with Epic account ids, your Windows user name, this PC's name, network addresses and e-mail addresses masked and lines naming people or PCs on your network left out.";
 
 /// weener didn't start or broke while starting (user, 2026-12-13: "if it errors at start or does not
 /// load, it will prompt to upload crash data or not"): a Yes / No question, once per run; Yes sends it.
@@ -109,7 +110,7 @@ fn log_tail(path: &Path, n: usize) -> String {
 
 fn names_people(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
-    ["signed in epic account", "invite from", "own presence", "stanza", "friend", "display", "account elsewhere", "playing as account", "chat", "message", "sac", "creator", "name"].iter().any(|w| l.contains(w))
+    ["local network:", "signed in epic account", "invite from", "own presence", "stanza", "friend", "display", "account elsewhere", "playing as account", "chat", "message", "sac", "creator", "name"].iter().any(|w| l.contains(w))
 }
 
 /// Masks Epic account ids (32 hex digits), the Windows user name in paths and e-mail addresses.
@@ -136,8 +137,77 @@ fn mask_tokens(s: &str) -> String {
     out.join(" ")
 }
 
+/// Masks this PC's name (whole words, any case): it often holds a real name.
+fn mask_host(s: &str, host: &str) -> String {
+    if host.chars().count() < 3 {
+        return s.to_string();
+    }
+    let (lower, h) = (s.to_lowercase(), host.to_lowercase());
+    // (lengths can differ after lower-casing a few letters: only when both agree is it safe to cut by index)
+    if lower.len() != s.len() {
+        return s.to_string();
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    while let Some(i) = lower[at..].find(&h).map(|i| i + at) {
+        let end = i + h.len();
+        let before_ok = s[..i].chars().next_back().is_none_or(|c| !word(c));
+        let after_ok = s[end..].chars().next().is_none_or(|c| !word(c));
+        out.push_str(&s[at..i]);
+        out.push_str(if before_ok && after_ok { "<pc>" } else { &s[i..end] });
+        at = end;
+    }
+    out.push_str(&s[at..]);
+    out
+}
+
+/// Masks IPv4 (four numbers) and IPv6 (with "::") addresses; LAN addresses name a person's network.
+fn mask_ips(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_hexdigit() || c == ':' || c == '.' {
+            let mut j = i;
+            while j < chars.len() && (chars[j].is_ascii_hexdigit() || chars[j] == ':' || chars[j] == '.') {
+                j += 1;
+            }
+            // (the run without the dots and colons a sentence puts after it)
+            let mut k = j;
+            while k > i && (chars[k - 1] == '.' || chars[k - 1] == ':') {
+                k -= 1;
+            }
+            let run: String = chars[i..k].iter().collect();
+            // (an IPv4 address may be followed by ":port", which stays)
+            let (addr, port) = if run.contains("::") { (run.as_str(), "") } else { run.split_at(run.find(':').unwrap_or(run.len())) };
+            let v4 = {
+                let parts: Vec<&str> = addr.split('.').collect();
+                parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()))
+            };
+            let v6 = run.contains("::") && run.chars().any(|c| c.is_ascii_hexdigit());
+            if v6 {
+                out.push_str("<ip>");
+            } else if v4 {
+                out.push_str("<ip>");
+                out.push_str(port);
+            } else {
+                out.push_str(&run);
+            }
+            out.extend(chars[k..j].iter());
+            i = j;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
 pub fn clean(s: &str) -> String {
     let masked = mask_tokens(s);
+    let masked = mask_host(&masked, &crate::sys::hostname());
     let s: &str = &masked;
     let mut out = String::with_capacity(s.len());
     // 1. user folders: ...\Users\<name>\... -> ...\Users\<user>\...
@@ -172,6 +242,7 @@ pub fn clean(s: &str) -> String {
         result.push(chars[i]);
         i += 1;
     }
+    let result = mask_ips(&result);
     result
         .split(' ')
         .map(|w| if w.contains('@') && w.contains('.') && !w.starts_with('@') { "<email>".to_string() } else { w.to_string() })
@@ -192,5 +263,10 @@ mod tests {
         assert_eq!(super::clean("jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.sig ok"), "jwt <token> ok");
         assert_eq!(super::clean("No bearer token found in authorization header."), "No bearer token found in authorization header.");
         assert!(!super::names_people("[1] library refreshed: 205 games"));
+        // host names and LAN addresses stay out of reports
+        assert!(super::names_people("local network: ready on port 27046 as GABRIEL-PC"));
+        assert_eq!(super::mask_host("copy from Gabriel-PC done, GABRIEL-PCX kept", "gabriel-pc"), "copy from <pc> done, GABRIEL-PCX kept");
+        assert_eq!(super::mask_ips("refused 192.168.1.20:27046 and fe80::1ff:fe23:4567:890a. ok 1.2.3 v0.12.3"), "refused <ip>:27046 and <ip>. ok 1.2.3 v0.12.3");
+        assert_eq!(super::mask_ips("at 12:34:56 wrote deadbeef"), "at 12:34:56 wrote deadbeef");
     }
 }

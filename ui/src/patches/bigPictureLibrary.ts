@@ -13,7 +13,7 @@
 
 import type { JsxPatch } from '../steam/jsxhook';
 import { epicCollectionId } from '../library/sync';
-import { isEpicApp } from '../epic/state';
+import { allEpicGames, isEpicApp } from '../epic/state';
 import { call, on } from '../ipc';
 
 let hideEpic = true;
@@ -50,6 +50,96 @@ function nonSteamView(collection: any): any {
     views.set(collection, view);
   }
   return view;
+}
+
+// Big Picture's All Games, Installed and Ready to Play tabs leave out every shortcut (Steam's
+// `IsGamepadUIWindowActive() && !BIsShortcut()`): an Epic game takes a Steam game's place there too
+// (parity review 2026-12-15), all of them in All Games, the installed ones in Installed and Ready to
+// Play. A read-only view of Steam's collection with the Epic games added; Steam's own is untouched.
+const WITH_EPIC: Record<string, 'all' | 'installed'> = { AllGames: 'all', Installed: 'installed', ReadyToPlay: 'installed' };
+const epicViews = new WeakMap<object, { key: string; view: any }>();
+function epicOverviews(which: 'all' | 'installed'): any[] {
+  const store = (window as any).appStore;
+  const out: any[] = [];
+  for (const g of allEpicGames()) {
+    if (which === 'installed' && !g.installed) continue;
+    let o: any = null;
+    try {
+      o = store && store.GetAppOverviewByAppID(g.appId);
+    } catch {}
+    if (o) out.push(o);
+  }
+  return out;
+}
+function visible(o: any): boolean {
+  try {
+    const cs = (window as any).collectionStore;
+    return cs && typeof cs.BIsVisible === 'function' ? !!cs.BIsVisible(o) : true;
+  } catch {
+    return true;
+  }
+}
+function withEpicView(collection: any, which: 'all' | 'installed'): any {
+  const games = allEpicGames();
+  const key = which + ':' + games.map((g) => (which === 'installed' && !g.installed ? '' : g.appId)).join(',');
+  const cached = epicViews.get(collection);
+  if (cached && cached.key === key) return cached.view;
+  const extra = epicOverviews(which);
+  const ids = new Set(extra.map((o) => o.appid));
+  const lists = new WeakMap<object, any>();
+  const plus = (v: any, filterVisible: boolean) => {
+    if (!Array.isArray(v)) return v;
+    const c = lists.get(v);
+    if (c) return c;
+    const out = v.filter((o: any) => !ids.has(o && o.appid)).concat(filterVisible ? extra.filter(visible) : extra);
+    lists.set(v, out);
+    return out;
+  };
+  const view = new Proxy(collection, {
+    get(target, prop, receiver) {
+      const v = Reflect.get(target, prop, receiver);
+      if (prop === 'allApps') return plus(v, false);
+      if (prop === 'visibleApps') return plus(v, true);
+      if (prop === 'GetAppCountWithToolsFilter')
+        return (filter: any) => {
+          let tools = false;
+          try {
+            tools = !!(filter && filter.BIncludesTools && filter.BIncludesTools());
+          } catch {}
+          return plus(Reflect.get(target, 'visibleApps', target), true).filter((o: any) => o && (tools || o.app_type != 4)).length;
+        };
+      return v;
+    },
+  });
+  epicViews.set(collection, { key, view });
+  return view;
+}
+/** A tab of Steam's with its collection swapped for the view (its content and count bubble). */
+function tabWithEpic(tab: any, create: (t: any, p: any, k?: any) => any): any {
+  const which = tab && WITH_EPIC[tab.id];
+  const content = tab && tab.content;
+  if (!which || !content || !content.props) return tab;
+  // Steam's tab content: a context provider around the grid ({ collection, eSortBy, … })
+  const inner = content.props.children;
+  const holder = inner && inner.props && 'collection' in inner.props ? inner : 'collection' in content.props ? null : undefined;
+  if (holder === undefined) return tab;
+  const steamCollection = holder ? holder.props.collection : content.props.collection;
+  if (!steamCollection) return tab;
+  const view = withEpicView(steamCollection, which);
+  const newContent = holder
+    ? create(content.type, { ...content.props, children: create(holder.type, { ...holder.props, collection: view }, holder.key) }, content.key)
+    : create(content.type, { ...content.props, collection: view }, content.key);
+  return {
+    ...tab,
+    content: newContent,
+    renderTabAddon: () => {
+      const el = tab.renderTabAddon ? tab.renderTabAddon() : null;
+      if (!el || !el.props) return el;
+      if ('collection' in el.props) return create(el.type, { ...el.props, collection: view }, el.key);
+      if ('count' in el.props) return create(el.type, { ...el.props, count: (view.visibleApps || []).length }, el.key);
+      return el;
+    },
+  };
 }
 
 const TAB_ID = 'WeenerEpicGames';
@@ -99,9 +189,16 @@ export const bigPictureLibraryPatch: JsxPatch = {
         content: create(content.type, { ...content.props, collection: view }, content.key),
       };
     }
+    const withEpic = (t: any) => {
+      try {
+        return tabWithEpic(t, create);
+      } catch {
+        return t;
+      }
+    };
     return create(
       type,
-      { ...props, tabs: [...tabs.slice(0, i), ns, tab, ...tabs.slice(i + 1)], activeTab: epicTabChosen ? TAB_ID : props.activeTab, onShowTab },
+      { ...props, tabs: [...tabs.slice(0, i).map(withEpic), ns, tab, ...tabs.slice(i + 1).map(withEpic)], activeTab: epicTabChosen ? TAB_ID : props.activeTab, onShowTab },
       key,
     );
   },

@@ -16,10 +16,15 @@ pub fn write_atomic(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io:
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_file_name(format!("{name}.{}-{n}.tmp", std::process::id()));
-    {
+    // (a failed write leaves no temporary file behind; review 2026-12-15 nit)
+    let written = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes.as_ref())?;
-        f.sync_all()?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -54,6 +59,40 @@ pub fn read_json_or_bak(path: &Path) -> Option<serde_json::Value> {
     read(path).or_else(|| read(&bak_of(path)))
 }
 
+/// A Windows tool epicd starts (reg, powershell, tasklist, taskkill, icacls, cmd, explorer, rundll32...) by its
+/// full path in Windows' own folders, never by a bare name. A bare name is looked up in epicd's own folder
+/// first (inside Steam's, which a game or a mod can write to) and then along PATH, so a planted `reg.exe`
+/// would run as this user (security review 2026-12-15 I1). `GetSystemDirectoryW` gives System32,
+/// `GetWindowsDirectoryW` the Windows folder (explorer.exe lives there). Elsewhere the name is used as is.
+pub fn windows_command(name: &str) -> Command {
+    Command::new(windows_tool(name))
+}
+
+/// The path `windows_command` starts.
+pub fn windows_tool(name: &str) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
+        fn dir(get: unsafe extern "system" fn(*mut u16, u32) -> u32, fallback: &str) -> std::path::PathBuf {
+            let mut buf = [0u16; 260];
+            let n = unsafe { get(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n == 0 || n >= buf.len() { std::path::PathBuf::from(fallback) } else { std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])) }
+        }
+        static SYSTEM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        static WINDOWS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let file = if name.to_ascii_lowercase().ends_with(".exe") { name.to_string() } else { format!("{name}.exe") };
+        match file.to_ascii_lowercase().as_str() {
+            "explorer.exe" => WINDOWS.get_or_init(|| dir(GetWindowsDirectoryW, r"C:\Windows")).join(file),
+            "powershell.exe" => SYSTEM.get_or_init(|| dir(GetSystemDirectoryW, r"C:\Windows\System32")).join(r"WindowsPowerShell\v1.0").join(file),
+            _ => SYSTEM.get_or_init(|| dir(GetSystemDirectoryW, r"C:\Windows\System32")).join(file),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from(name)
+    }
+}
+
 /// Child processes (legendary, helpers) run without a console window.
 pub fn hide_window(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -69,7 +108,7 @@ pub fn hide_window(cmd: &mut Command) -> &mut Command {
 pub fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
-        let _ = hide_window(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"])).output();
+        let _ = hide_window(windows_command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"])).output();
     }
     #[cfg(unix)]
     {
@@ -184,86 +223,149 @@ pub fn ask_box(title: &str, text: &str, error: bool) -> bool {
     }
 }
 
-/// Asks a game session to close the way a person would (Steam's STOP): every visible
-/// top-level window of the session's processes gets WM_CLOSE. Nothing is killed here.
+/// Ends a game session on Steam's STOP: the game's processes are ended at once, as Steam does for its
+/// own games.
 pub struct SessionCloser {
     #[cfg(windows)]
     job: usize,
 }
 
 impl SessionCloser {
-    /// Returns how many windows were asked to close.
-    pub fn close_windows(&self) -> usize {
+    /// Ends the session's game processes (never the launcher itself): Steam's STOP. Returns how many
+    /// were ended.
+    pub fn end_game(&self) -> usize {
         #[cfg(windows)]
         {
-            use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
-            use windows_sys::Win32::System::JobObjects::{JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject};
-            use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE};
-            // The list struct holds one id; ask with room for 256.
-            let mut buf = vec![0usize; 2 + 256];
-            let ok = unsafe { QueryInformationJobObject(self.job as _, JobObjectBasicProcessIdList, buf.as_mut_ptr().cast(), (buf.len() * size_of::<usize>()) as u32, std::ptr::null_mut()) };
-            if ok == 0 {
-                return 0;
-            }
-            let list = unsafe { &*(buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
-            let n = (list.NumberOfProcessIdsInList as usize).min(256);
-            let me = std::process::id() as usize;
-            let pids: Vec<u32> = buf[2..2 + n].iter().filter(|p| **p != me).map(|p| *p as u32).collect();
-            struct Ctx {
-                pids: Vec<u32>,
-                closed: usize,
-            }
-            unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> i32 {
-                let ctx = unsafe { &mut *(lp as *mut Ctx) };
-                let mut pid = 0u32;
-                unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-                if ctx.pids.contains(&pid) && unsafe { IsWindowVisible(hwnd) } != 0 {
-                    unsafe { PostMessageW(hwnd, WM_CLOSE, 0 as WPARAM, 0 as LPARAM) };
-                    ctx.closed += 1;
-                }
-                1
-            }
-            let mut ctx = Ctx { pids, closed: 0 };
-            unsafe { EnumWindows(Some(each), &mut ctx as *mut Ctx as LPARAM) };
-            ctx.closed
+            end_job_processes(self.job as _, std::process::id(), 256)
         }
         #[cfg(unix)]
         0
     }
 }
 
-impl SessionCloser {
-    /// Ends the session's game processes (never the launcher itself): Steam's STOP when the game
-    /// didn't close on its own. Returns how many were ended.
-    pub fn end_game(&self) -> usize {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::Foundation::CloseHandle;
-            use windows_sys::Win32::System::JobObjects::{JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject};
-            use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-            let mut buf = vec![0usize; 2 + 256];
-            let ok = unsafe { QueryInformationJobObject(self.job as _, JobObjectBasicProcessIdList, buf.as_mut_ptr().cast(), (buf.len() * size_of::<usize>()) as u32, std::ptr::null_mut()) };
-            if ok == 0 {
-                return 0;
+/// The process ids in a job object (a game session's). `cap` is the first guess of how many fit; the
+/// buffer grows while Windows answers ERROR_MORE_DATA (review 2026-12-15 B4: a job with more than 256
+/// processes made STOP do nothing). windows-sys 0.101 lays the struct out as two u32 and then the
+/// ids as `usize` (`ProcessIdList: [usize; 1]`), so the first id is the second `usize` of the buffer
+/// on x64 (the old code read from the third).
+#[cfg(windows)]
+fn job_pids(job: windows_sys::Win32::Foundation::HANDLE, mut cap: usize) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, GetLastError};
+    use windows_sys::Win32::System::JobObjects::{JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject};
+    let first = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+    loop {
+        let mut buf = vec![0usize; first + cap];
+        let ok = unsafe { QueryInformationJobObject(job, JobObjectBasicProcessIdList, buf.as_mut_ptr().cast(), (buf.len() * size_of::<usize>()) as u32, std::ptr::null_mut()) };
+        let list = unsafe { &*(buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
+        if ok != 0 {
+            let n = (list.NumberOfProcessIdsInList as usize).min(cap);
+            return buf[first..first + n].iter().map(|p| *p as u32).collect();
+        }
+        if unsafe { GetLastError() } != ERROR_MORE_DATA || cap >= (1 << 20) {
+            return Vec::new();
+        }
+        cap = (list.NumberOfAssignedProcesses as usize + 16).max(cap * 2);
+    }
+}
+
+/// Ends every process of the job except `me`; returns how many were ended.
+#[cfg(windows)]
+fn end_job_processes(job: windows_sys::Win32::Foundation::HANDLE, me: u32, cap: usize) -> usize {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    let mut ended = 0;
+    for pid in job_pids(job, cap).into_iter().filter(|p| *p != me && *p != 0) {
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !h.is_null() {
+            if unsafe { TerminateProcess(h, 1) } != 0 {
+                ended += 1;
             }
-            let list = unsafe { &*(buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
-            let n = (list.NumberOfProcessIdsInList as usize).min(256);
-            let me = std::process::id() as usize;
-            let mut ended = 0;
-            for pid in buf[2..2 + n].iter().filter(|p| **p != me) {
-                let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, *pid as u32) };
-                if !h.is_null() {
-                    if unsafe { TerminateProcess(h, 1) } != 0 {
-                        ended += 1;
+            unsafe { CloseHandle(h) };
+        }
+    }
+    ended
+}
+
+/// A running process's program (full path), if it can be read.
+pub fn process_image(pid: u32) -> Option<String> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+    #[cfg(unix)]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned())
+    }
+}
+
+/// Whether a folder can be a game's own folder: at least two path components under the root, so
+/// never a drive root or a folder right under one (`D:\Games`). The rule `delete_dir` has always used;
+/// `end_processes_in` uses it too (review 2026-12-15 B2).
+pub fn is_game_folder(dir: &Path) -> bool {
+    dir.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count() >= 2
+}
+
+/// Ends every process whose program is inside `dir` (a game's own install folder): Steam's STOP when
+/// weener's launcher can't (it's gone, or the game left its process group). Returns how many.
+pub fn end_processes_in(dir: &Path) -> usize {
+    let root = dir.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    // never a drive root or a folder right under one: only a game's own folder (review 2026-12-15 B2)
+    if !is_game_folder(dir) || root.len() < 6 || !root.contains('\\') {
+        return 0;
+    }
+    let prefix = format!("{root}\\");
+    end_processes_matching(&|img| img.starts_with(&prefix))
+}
+
+/// Ends every process whose program (full path, lower case, backslashes) `want` accepts, but never
+/// this one. Returns how many.
+pub fn end_processes_matching(want: &dyn Fn(&str) -> bool) -> usize {
+    let mut n = 0;
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+        use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let me = std::process::id();
+        let mut more = Process32FirstW(snap, &mut e) != 0;
+        while more {
+            let pid = e.th32ProcessID;
+            if pid != me && pid != 0 {
+                if let Some(img) = process_image(pid) {
+                    if want(&img.replace('/', "\\").to_ascii_lowercase()) {
+                        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                        if !h.is_null() {
+                            if TerminateProcess(h, 1) != 0 {
+                                n += 1;
+                            }
+                            CloseHandle(h);
+                        }
                     }
-                    unsafe { CloseHandle(h) };
                 }
             }
-            ended
+            more = Process32NextW(snap, &mut e) != 0;
         }
-        #[cfg(unix)]
-        0
+        CloseHandle(snap);
     }
+    #[cfg(not(windows))]
+    let _ = want;
+    n
 }
 
 /// Whether a process is still running.
@@ -357,8 +459,33 @@ impl GameSession {
     }
 }
 
+#[cfg(all(test, windows))]
+mod windows_tool_tests {
+    #[test]
+    fn windows_tools_come_from_windows_own_folders() {
+        let sys32 = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32");
+        for t in ["reg", "tasklist", "taskkill", "icacls", "cmd", "rundll32", "REG.EXE"] {
+            let p = super::windows_tool(t);
+            assert!(p.is_absolute() && p.parent().unwrap().to_string_lossy().eq_ignore_ascii_case(&sys32.to_string_lossy()), "{t}: {p:?}");
+            assert!(p.is_file(), "{p:?}");
+        }
+        let ps = super::windows_tool("powershell.exe");
+        assert!(ps.to_string_lossy().to_lowercase().starts_with(&sys32.to_string_lossy().to_lowercase()) && ps.ends_with("powershell.exe") && ps.is_file(), "{ps:?}");
+        assert_eq!(super::windows_tool("powershell"), ps);
+        let ex = super::windows_tool("explorer.exe");
+        assert_eq!(ex.parent().unwrap().to_string_lossy().to_lowercase(), sys32.parent().unwrap().to_string_lossy().to_lowercase());
+        assert!(ex.is_file());
+        // it really runs
+        assert!(super::windows_command("reg").arg("/?").output().is_ok());
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Tests that put this process or its children into job objects don't run side by side.
+    #[cfg(windows)]
+    static JOBS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn saves_never_leave_a_broken_file() {
         let dir = std::env::temp_dir().join(format!("weener-atomic-test-{}", std::process::id()));
@@ -381,6 +508,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn game_folder_rule() {
+        use std::path::Path;
+        assert!(!super::is_game_folder(Path::new("D:\\Games")));
+        assert!(!super::is_game_folder(Path::new("D:\\")));
+        assert!(super::is_game_folder(Path::new("D:\\Games\\Fortnite")));
+        assert!(super::is_game_folder(Path::new("/home/x/Fortnite")));
+        assert!(!super::is_game_folder(Path::new("/games")));
+    }
+
+    /// STOP ends every process of the job but the launcher, however many there are and wherever the
+    /// list puts them (review 2026-12-15 B4); a first guess of one slot makes Windows answer
+    /// ERROR_MORE_DATA and the buffer grows.
+    #[cfg(windows)]
+    #[test]
+    fn end_job_processes_ends_all_but_me() {
+        let _g = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        assert!(!job.is_null());
+        let spawn = || std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let (mut a, mut b, mut c) = (spawn(), spawn(), spawn());
+        for ch in [&a, &b, &c] {
+            let ok = unsafe { AssignProcessToJobObject(job, ch.as_raw_handle() as _) };
+            assert!(ok != 0, "assign failed: {}", unsafe { windows_sys::Win32::Foundation::GetLastError() });
+        }
+        let mut pids = super::job_pids(job, 1);
+        pids.sort();
+        let mut want = vec![a.id(), b.id(), c.id()];
+        want.sort();
+        assert_eq!(pids, want);
+        // `me` is spared: pretend the first process is the launcher
+        assert_eq!(super::end_job_processes(job, a.id(), 1), 2);
+        assert!(a.try_wait().unwrap().is_none());
+        let _ = (b.wait(), c.wait());
+        let _ = a.kill();
+        let _ = a.wait();
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
+    }
     #[test]
     fn disk_free_of_an_existing_folder() {
         assert!(super::disk_free(&std::env::temp_dir()) > 0);
@@ -391,6 +559,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn session_waits_for_orphaned_game_processes() {
+        let _g = JOBS.lock().unwrap_or_else(|e| e.into_inner());
         let s = super::GameSession::begin();
         assert!(s.active());
         // A "launcher" that starts the "game" in the background and exits at once.

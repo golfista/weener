@@ -105,8 +105,12 @@ mod win {
             return;
         }
         set_status(h, SERVICE_RUNNING);
+        // At most one pass every 10 s, however often the service is started or the files change: a
+        // loop of `sc start` and touching library.json can't keep a SYSTEM process busy (review
+        // 2026-12-15, I8).
+        wait_for_gap();
         let mut seen = stamp();
-        log(&sync().unwrap_or_else(|e| e));
+        log(&sync_and_note());
         // A few seconds more: a second game finishing meanwhile is done in this same run (a minute at most).
         let started = Instant::now();
         let mut quiet = Instant::now();
@@ -117,10 +121,39 @@ mod win {
                 seen = now;
                 quiet = Instant::now();
                 std::thread::sleep(Duration::from_millis(500));
-                log(&sync().unwrap_or_else(|e| e));
+                wait_for_gap();
+                log(&sync_and_note());
             }
         }
         set_status(h, SERVICE_STOPPED);
+    }
+
+    /// Passes are at least this far apart.
+    const MIN_GAP: Duration = Duration::from_secs(10);
+
+    /// Where the end of the last pass is noted (a file beside the program: only administrators write there).
+    fn note_file() -> Option<PathBuf> {
+        std::env::current_exe().ok()?.parent().map(|d| d.join("weener-apps.last"))
+    }
+
+    /// Waits until the last pass was MIN_GAP ago (or the service is told to stop).
+    fn wait_for_gap() {
+        let Some(file) = note_file() else { return };
+        while !STOP.load(SeqCst) {
+            let ago = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            match ago {
+                Some(a) if a < MIN_GAP => std::thread::sleep((MIN_GAP - a).min(Duration::from_millis(500))),
+                _ => return,
+            }
+        }
+    }
+
+    fn sync_and_note() -> String {
+        let out = sync().unwrap_or_else(|e| e);
+        if let Some(file) = note_file() {
+            let _ = std::fs::write(file, b"");
+        }
+        out
     }
 
     fn reg_string(root: HKEY, key: &str, value: &str) -> Option<String> {
@@ -193,9 +226,10 @@ mod win {
         Some(real.filter(|r| r.is_absolute()).unwrap_or(p))
     }
 
-    /// A JSON file of weener's, at most 64 MB (anything else counts as missing).
+    /// A JSON file of weener's, at most 16 MB (anything else counts as missing; a library of
+    /// hundreds of games is 0.2 MB).
     fn read_json(p: &Path) -> Value {
-        if std::fs::metadata(p).map(|m| !m.is_file() || m.len() > 64 * 1024 * 1024).unwrap_or(true) {
+        if std::fs::metadata(p).map(|m| !m.is_file() || m.len() > 16 * 1024 * 1024).unwrap_or(true) {
             return Value::Null;
         }
         std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)

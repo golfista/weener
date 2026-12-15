@@ -218,8 +218,14 @@ unsafe fn install_hook() -> Result<(), String> {
         HOOKED_BEFORE_US.store(true, Ordering::SeqCst);
         log("CreateProcessInternalW was already hooked (Millennium?): weener's hook will run before it");
     }
-    unsafe { detour.enable() }.map_err(|e| e.to_string())?;
+    // The trampoline exists from `RawDetour::new`: it is stored before the hook goes live, so a thread
+    // of steam.exe that reaches the hook the moment it is enabled never finds it empty (review
+    // 2026-12-15, L1).
     TRAMPOLINE.store(detour.trampoline() as *const () as usize, Ordering::SeqCst);
+    if let Err(e) = unsafe { detour.enable() } {
+        TRAMPOLINE.store(0, Ordering::SeqCst);
+        return Err(e.to_string());
+    }
     // The hook lives for the life of the process.
     Box::leak(Box::new(detour));
     Ok(())
@@ -240,7 +246,14 @@ unsafe extern "system" fn hooked_create_process_internal_w(
     pi: *mut PROCESS_INFORMATION,
     new_token: *mut HANDLE,
 ) -> i32 {
-    let orig: CreateProcessInternalWFn = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::SeqCst)) };
+    let trampoline = TRAMPOLINE.load(Ordering::SeqCst);
+    if trampoline == 0 {
+        // Never: the trampoline is stored before the hook is enabled. If it ever is, fail the call
+        // instead of calling address 0 inside steam.exe.
+        unsafe { windows_sys::Win32::Foundation::SetLastError(windows_sys::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED) };
+        return 0;
+    }
+    let orig: CreateProcessInternalWFn = unsafe { std::mem::transmute(trampoline) };
 
     if !cmd.is_null() && !si.is_null() {
         let line = unsafe { from_wide_ptr(cmd) };
@@ -367,13 +380,16 @@ unsafe fn launch_webhelper_with_pipe(
             }
             Some(ok)
         }
-        Some(failed) => {
-            log("webhelper launch with pipe failed; Steam will see the failure as usual");
+        Some(_failed) => {
+            // The failure may exist only because of weener's changes (the added pipe arguments, the
+            // handle list, inherited handles): no process was made, so Steam's own, unchanged call
+            // runs next, and Steam sees that call's result and error code (review 2026-12-15, L2).
+            log("webhelper launch with pipe failed; launching it unchanged instead");
             unsafe {
                 CloseHandle(parent_read);
                 CloseHandle(parent_write);
             }
-            Some(failed)
+            None
         }
         None => {
             log("could not build the handle list; launching webhelper unchanged");
@@ -510,11 +526,11 @@ unsafe fn splice_into_millennium(
             Some(ok)
         }
         other => {
-            // Failed launch: Steam sees the failure as usual. No handle list: `None` launches
-            // the webhelper exactly as Millennium set it up.
+            // Failed launch (or no handle list): `None` launches the webhelper exactly as Millennium
+            // set it up, so a failure that came from weener's changes isn't Steam's (review 2026-12-15, L2).
             log(if other.is_some() { "webhelper launch with the spliced pipe failed" } else { "could not build the handle list; launching the webhelper as Millennium set it up" });
             close(&[guest_read, guest_write, parent_read as usize, parent_write as usize]);
-            other
+            None
         }
     }
 }

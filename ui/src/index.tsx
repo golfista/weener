@@ -3,6 +3,7 @@
 // so the element hook is in place before Steam renders its windows.
 
 import { reportUiError } from './boot/early'; // first of all: startup errors reach epicd's log
+import { installInstalledFilter } from './patches/installedFilter';
 import { mobxTrace } from './debug/mobxTrace'; // first: hooks MobX before Steam creates it (debug flag only)
 import { mobxRecoveries, startMobxGuard } from './steam/mobxGuard';
 import { openGuide, startOnboarding } from './pages/Onboarding';
@@ -16,6 +17,7 @@ import { epicCloudStatus } from './epic/cloud';
 import { openEpicAccountChooser } from './epic/accountChooser';
 import './epic/creatorCode';
 import { startControllerSupport } from './epic/controller';
+import { startStoreFields, storeRecord } from './library/storeFields';
 import { startFortniteOverlayPosition } from './epic/fortniteOverlay';
 import { steamMenusPatch } from './patches/steamMenus';
 import { applyPreorderDates, epicControllerInfoPatch, epicFeaturesPatch, epicInfoClosedPatch } from './epic/features'; // the Item Shop's Support-A-Creator prompt (watches Steam's browser)
@@ -98,6 +100,8 @@ import { VERSION_LABEL as VERSION } from './version';
     registerPatch,
     forceUninstalled,
     allEpicGames,
+    /** What epicd gave an Epic game's overview for Steam's store fields (testing). */
+    storeRecord,
     navigate,
     syncLibrary,
     openEpicFriends,
@@ -155,6 +159,8 @@ import { VERSION_LABEL as VERSION } from './version';
   startFreeClaimNotes();
   // Steam Input per Epic game from Epic's "Controller Support" tag.
   startControllerSupport();
+  // Steam store data (tags, reviews, Metacritic, languages, Steam Deck rating) and size on disk in the overviews.
+  startStoreFields();
   // Fortnite's overlay notifications at the bottom left, Fortnite only.
   startFortniteOverlayPosition();
   // Pre-orders' release dates for Steam's pre-purchase line; again after each library change.
@@ -260,6 +266,8 @@ import { VERSION_LABEL as VERSION } from './version';
       // A desktop shortcut or controller layout for an Epic game still waiting for its shared id asks
       // to restart Steam first (restart.ts).
       installRestartGuards();
+      // Steam's Installed / Ready to play filters count only installed Epic games (installedFilter.ts).
+      installInstalledFilter();
       // The Epic account linked to this Steam account becomes active at Steam's start (epicd applies
       // it once per Steam start; weener's Settings → "Use … with <Steam account>").
       const steamLogin = (tries = 0) => {

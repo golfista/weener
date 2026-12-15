@@ -168,15 +168,39 @@ function mergedOverview() {
         update_disc_bytes_per_second: 0,
         overall_percent_complete: 0,
         overall_estimated_time_remaining_sec: 0,
+        paused: false,
+        throttling_suspended: false,
       }
     : null;
 }
 
-export function setEpicDownloads(next: EpicDownloads) {
-  epic = next;
+// Steam rebuilds its whole downloads store on each call (18-53 ms, performance review 2026-12-15):
+// an unchanged list isn't sent again, and changes reach Steam at most about once a second (Steam's
+// own downloads update its page once a second).
+let lastDownloadsJson = '';
+let lastDownloadsAt = 0;
+let downloadsTimer: any = null;
+function flushEpicDownloads() {
+  downloadsTimer = null;
+  lastDownloadsAt = Date.now();
   itemListeners.forEach((cb) => cb(steamDownloading || epic.active, mergedItems()));
   const ov = mergedOverview();
   if (ov) overviewListeners.forEach((cb) => cb(ov));
+}
+export function setEpicDownloads(next: EpicDownloads) {
+  let json = '';
+  try {
+    json = JSON.stringify(next);
+  } catch {}
+  if (json && json === lastDownloadsJson) return;
+  lastDownloadsJson = json;
+  epic = next;
+  const wait = 900 - (Date.now() - lastDownloadsAt);
+  if (wait > 0) {
+    if (!downloadsTimer) downloadsTimer = setTimeout(flushEpicDownloads, wait);
+    return;
+  }
+  flushEpicDownloads();
 }
 
 // ---- Routing: which app ids are Epic games -----------------------------------------------
@@ -202,6 +226,13 @@ export interface EpicActions {
   uninstall(appids: number[]): void;
   /** True while weener is running an install dialog session (Steam's dialog, Epic data). */
   inInstallSession(): boolean;
+  /**
+   * Downloads' "Launch when Complete" (`SetLaunchOnUpdateComplete(appid | 0)`): 0 clears; an app id
+   * is taken (true) when a local Epic job of that game exists.
+   */
+  launchWhenComplete(appid: number): boolean;
+  /** Downloads' "Suspend Download Limit" pressed (this PC): Epic downloads stop being paced. */
+  setThrottleSuspended(suspend: boolean): void;
 }
 let actions: EpicActions | null = null;
 export function setEpicActions(a: EpicActions) {
@@ -613,6 +644,32 @@ export function installClientHooks(): string[] {
     if (isRemote(rest[0]) && remote && remote.has(String(rest[0]))) remote.act(String(rest[0]), 'enableAll', 0, !!enable);
     else if (!isRemote(rest[0]) && lanHooks) lanHooks.enableAll(!!enable);
     return orig(enable, ...rest);
+  }));
+  // Downloads → an item's "Launch when Complete" calls SetLaunchOnUpdateComplete(flag ? 0 : appid): 0 clears
+  // (read from Steam's Downloads chunk, 2026-12-15). Steam keeps one such game at a time (inferred from the
+  // single argument), so the Epic side keeps one too: an Epic game's job takes it and clears Steam's, a Steam
+  // game's call clears Epic's. The call carries no device id, so Epic acts only for a job on this PC.
+  ok('Downloads.SetLaunchOnUpdateComplete', wrap('Downloads', 'SetLaunchOnUpdateComplete', (orig) => (appid: number, ...rest: any[]) => {
+    try {
+      if (actions) {
+        const id = Number(appid) || 0;
+        if (id && isEpicApp(id) && actions.launchWhenComplete(id)) return orig(0, ...rest);
+        if (!id || !isEpicApp(id)) actions.launchWhenComplete(0);
+      }
+    } catch (e) {
+      console.warn('[weener] launch when complete', e);
+    }
+    return orig(appid, ...rest);
+  }));
+  // Downloads → "Suspend Download Limit" (SuspendDownloadThrottling(suspend, device)): Steam does its own part;
+  // this PC's Epic downloads stop being paced while it is on.
+  ok('Downloads.SuspendDownloadThrottling', wrap('Downloads', 'SuspendDownloadThrottling', (orig) => (suspend: boolean, ...rest: any[]) => {
+    try {
+      if (!isRemote(rest[0]) && actions) actions.setThrottleSuspended(!!suspend);
+    } catch (e) {
+      console.warn('[weener] suspend download limit', e);
+    }
+    return orig(suspend, ...rest);
   }));
   // Downloads' "Stop Transfer": the rest of the download comes from the Internet.
   ok('Downloads.SuspendLanPeerContent', wrap('Downloads', 'SuspendLanPeerContent', (orig) => (suspend: boolean, ...rest: any[]) => {

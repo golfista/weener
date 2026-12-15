@@ -24,6 +24,20 @@ trap 'rm -f "$tmpindex"' EXIT
 GIT_INDEX_FILE="$tmpindex" git read-tree HEAD
 for p in "${PRIVATE[@]}"; do GIT_INDEX_FILE="$tmpindex" git rm -r -q --cached --ignore-unmatch -- "$p"; done
 tree="$(GIT_INDEX_FILE="$tmpindex" git write-tree)"
+# Guard (review 2026-12-15, T1): what must never be public. CLAUDE.md in the published tree is the short public
+# one (the long local notes sit in the working tree only, flagged skip-worktree), and no local notes,
+# backups or hand-off files may be in it: refuse before anything is pushed.
+claude_size="$(git cat-file -s "$tree:CLAUDE.md" 2>/dev/null || echo 0)"
+if [ "$claude_size" -gt 1000 ]; then
+  echo "refusing to publish: CLAUDE.md in HEAD is $claude_size bytes (the public one is under 1000); the long local notes were committed" >&2
+  exit 1
+fi
+bad="$(GIT_INDEX_FILE="$tmpindex" git ls-files | grep -E '(^|/)(agents|\.handoff|\.serena)/|\.bak$|\.old-|(^|/)\.env' || true)"
+if [ -n "$bad" ]; then
+  echo "refusing to publish: these files must stay local:" >&2
+  echo "$bad" >&2
+  exit 1
+fi
 if [ -n "$parent" ] && [ "$(git rev-parse "$parent^{tree}")" = "$tree" ]; then
   echo "public main already has these files"
   exit 0

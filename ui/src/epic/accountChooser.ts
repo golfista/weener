@@ -81,16 +81,24 @@ export async function openEpicAccountChooser(m: ChooserMode): Promise<boolean> {
   await prepareEpicPictures(epicAccounts().map((a) => a.id));
   const U = (window as any).SteamClient.User;
   if (!restoreRestarts) {
-    const keep = { RestartAsUser: U.RestartAsUser, RestartToLoginScreen: U.RestartToLoginScreen };
+    // the undo is set before anything is replaced, so a replacement that fails half way is undone
+    // too, and a function Steam didn't have isn't "restored" as undefined (review 2026-12-15)
+    const kept = ['RestartAsUser', 'RestartToLoginScreen'].map((n) => ({ n, own: Object.prototype.hasOwnProperty.call(U, n), v: U[n] }));
+    restoreRestarts = () => {
+      for (const k of kept) {
+        try {
+          if (k.own) U[k.n] = k.v;
+          else delete U[k.n];
+        } catch {}
+      }
+      restoreRestarts = null;
+    };
     try {
       U.RestartAsUser = (...a: any[]) => console.warn('[weener] Steam restart held back in the Epic account window', a.length);
       U.RestartToLoginScreen = () => console.warn('[weener] Steam login screen held back in the Epic account window');
-      restoreRestarts = () => {
-        U.RestartAsUser = keep.RestartAsUser;
-        U.RestartToLoginScreen = keep.RestartToLoginScreen;
-        restoreRestarts = null;
-      };
-    } catch {}
+    } catch {
+      restoreRestarts();
+    }
   }
   mode = m;
   try {

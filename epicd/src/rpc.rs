@@ -20,7 +20,9 @@ pub fn handle(state: Arc<State>, payload: String) {
         let id = req["id"].as_u64().unwrap_or(0);
         let method = req["method"].as_str().unwrap_or("").to_string();
         let params = req["params"].clone();
-        let result = dispatch(&state, &method, &params);
+        // A panic in a handler answers with an error instead of leaving the UI's promise waiting forever
+        // (review 2026-12-15 R11); the shared mutexes are taken poison-tolerant, so it can't cascade.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&state, &method, &params))).unwrap_or_else(|_| Err("internal error (see weener's crash report)".to_string()));
         if let Err(e) = &result {
             // The same failure of the same call is logged once a minute (with no account signed
             // in, achievements.get failed three times a second; second-PC tester, 2026-12-09).
@@ -74,7 +76,7 @@ fn log_once_a_minute(method: &str, error: &str) -> bool {
     use std::time::{Duration, Instant};
     static SEEN: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
     let key = format!("{method}\u{1}{error}");
-    let mut g = SEEN.lock().unwrap();
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
     let now = Instant::now();
     if m.get(&key).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60)) {
@@ -169,7 +171,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // active one) and then opens `url`. Contains a one-time exchange code.
         "accounts.webSession" => {
             let cfg = {
-                let a = state.accounts.lock().unwrap();
+                let a = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 let id = match p["id"].as_str() {
                     Some(id) => id.to_string(),
                     None => a.list.iter().find(|x| x.active).or(a.list.first()).map(|x| x.id.clone()).ok_or("no Epic account")?,
@@ -186,8 +188,9 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             };
             // Only Epic's own sites as the page to open after (the link holds a one-time sign-in
             // code; security review, 2026-12-09).
+            // (host cut at \ and @ too: a browser reads "evil.com\.epicgames.com" as evil.com; review 2026-12-15 nit)
             let target = p["url"].as_str().unwrap_or("https://store.epicgames.com/");
-            let host = target.strip_prefix("https://").and_then(|r| r.split(['/', '?', '#']).next()).unwrap_or("").to_ascii_lowercase();
+            let host = target.strip_prefix("https://").and_then(|r| r.split(['/', '?', '#', '\\', '@']).next()).unwrap_or("").to_ascii_lowercase();
             if !["epicgames.com", "fortnite.com"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) {
                 return Err("not an Epic page".into());
             }
@@ -208,7 +211,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "accounts.steamLink" => {
             let steam = p["steamId"].as_str().filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())).ok_or("steamId missing")?;
             let file = state.data_dir.join("settings.json");
-            let _guard = state.library_lock.lock().unwrap();
+            let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut s: Value = read_settings_file(&file)?;
             if !s["steamLinks"].is_object() {
                 s["steamLinks"] = json!({});
@@ -238,7 +241,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let settings: Value = std::fs::read_to_string(state.data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
             let Some(id) = settings["steamLinks"][steam.as_str()].as_str().map(str::to_string) else { return Ok(json!(false)) };
             let usable = {
-                let a = state.accounts.lock().unwrap();
+                let a = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 let exists = a.list.iter().any(|x| x.id == id && !x.active);
                 exists && a.config_dir(&id).join("user.json").exists()
             };
@@ -253,7 +256,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let _pause = crate::freegames::pause_claims();
             let id = p["id"].as_str().ok_or("id missing")?;
             let (before, after) = {
-                let mut accts = state.accounts.lock().unwrap();
+                let mut accts = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 let before = accts.list.iter().find(|a| a.active).map(|a| accts.config_dir(&a.id));
                 let switched = accts.list.iter().find(|a| a.active).map(|a| a.id.as_str()) != Some(id);
                 accts.set_active(id)?;
@@ -278,19 +281,21 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "accounts.remove" => {
             let _pause = crate::freegames::pause_claims();
             let id = p["id"].as_str().ok_or("id missing")?.to_string();
-            let cfg = state.accounts.lock().unwrap().config_dir(&id);
-            if state.accounts.lock().unwrap().list.iter().any(|a| a.id == id && a.active) {
+            let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&id);
+            if state.accounts.lock().unwrap_or_else(|e| e.into_inner()).list.iter().any(|a| a.id == id && a.active) {
                 let _ = login::clear_web_session(&state.cdp);
             }
+            // its queued and running downloads would fail against the deleted folder (review 2026-12-15 nit)
+            jobs::drop_for_account(state, &id);
             let _ = state.legendary.run(&cfg, &["auth", "--delete"]);
             {
-                let mut accts = state.accounts.lock().unwrap();
+                let mut accts = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 accts.remove(&id);
                 accts.save()?;
             }
             // Its installed games stay in the library (Steam's Purchase button until an owner signs in).
             let others: Vec<std::path::PathBuf> = {
-                let a = state.accounts.lock().unwrap();
+                let a = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 a.list.iter().map(|x| a.config_dir(&x.id)).collect()
             };
             let kept = crate::orphans::keep_from(&state.data_dir, &cfg, &others, &read_library(state));
@@ -306,6 +311,9 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "library.list" => Ok(read_library(state)),
         // Epic friends (social.rs): who's online / playing, chat.
         "social.state" => Ok(crate::social::state_json()),
+        // Only what the pill polls every 30 s from social.state (163 KB with 445 friends): where our own account
+        // plays elsewhere (performance review 2026-12-15 #6).
+        "social.me" => Ok(crate::social::me_json()),
         // "Friends who play" on an Epic game's page (played.rs).
         "social.played" => Ok(crate::played::for_product(p["product"].as_str().ok_or("product missing")?)),
         // The Epic window's status menu: 1 online, 3 away, 7 invisible / 0 offline.
@@ -354,6 +362,11 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // One account's store session signed in by weener (exchange code, hidden page); asked for
         // per account (freegames::web_sign_in_now).
         "free.webSignIn" => {
+            // An exchange-code website sign-in is an extra Epic sign-in (CLAUDE.md 1.5): dev installs only,
+            // the UI doesn't call it (review 2026-12-15, 2.11)
+            if !state.weener_dir.join("dev").exists() {
+                return Err("dev installs only".into());
+            }
             crate::freegames::web_sign_in_now(state, p["id"].as_str().ok_or("id missing")?);
             Ok(json!(true))
         }
@@ -363,7 +376,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         "free.readOrders" => {
             let _pause = crate::freegames::pause_claims();
-            let id = state.accounts.lock().unwrap().active().map(|a| a.id.clone()).ok_or("no active account")?;
+            let id = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone()).ok_or("no active account")?;
             let n = crate::quality::read_orders(state, &id)?;
             let st = state.clone();
             std::thread::spawn(move || crate::quality::refresh(&st));
@@ -382,7 +395,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             Ok(json!(true))
         }
         "social.presenceProps" => {
-            *crate::eos::EXTRA_PROPS.lock().unwrap() = Some(p["props"].clone()).filter(|v| v.is_object());
+            *crate::eos::EXTRA_PROPS.lock().unwrap_or_else(|e| e.into_inner()) = Some(p["props"].clone()).filter(|v| v.is_object());
             crate::eos::republish();
             Ok(json!(true))
         }
@@ -450,12 +463,18 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         "launch.choice" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
-            // "retry", a launch choice's index (Steam's chooser), else "continue"
+            // "retry", Steam's Cloud Conflict answers, a launch choice's index (Steam's chooser), else "continue"
             let choice = match p["choice"].as_str() {
                 Some("retry") => "retry",
+                Some("keeplocal") => "keeplocal",
+                Some("keepremote") => "keepremote",
                 Some(s) if !s.is_empty() && s.len() <= 2 && s.chars().all(|c| c.is_ascii_digit()) => s,
                 _ => "continue",
             };
+            // only while the launch waits for an answer: a stale file answered the next launch's first dialog (review 2026-12-15 R3)
+            if !crate::launch::waiting_for_answer(&state.data_dir, app) {
+                return Ok(json!(false));
+            }
             crate::sys::write_atomic(state.data_dir.join("launch").join(format!("{}.choice", crate::launch::file_name(app))), choice).map_err(|e| e.to_string())?;
             Ok(json!(true))
         }
@@ -490,11 +509,39 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let app = p["appName"].as_str().ok_or("appName missing")?;
             let dir = state.data_dir.join("launch");
             let name = crate::launch::file_name(app);
-            if !dir.join(format!("{name}.json")).exists() {
+            // the launch this STOP is for: the fallback below acts only if it is still the same one (review 2026-12-15 B2)
+            let Some((launcher_pid, _)) = crate::launch::launch_state(&state.data_dir, app) else {
                 return Ok(json!({ "running": false }));
-            }
+            };
             crate::sys::write_atomic(dir.join(format!("{name}.stop")), b"").map_err(|e| e.to_string())?;
             log(&format!("{app}: stop requested from Steam"));
+            // The launcher closes the game (and ends it after 20 s). If it can't (it's gone, or the
+            // game left its process group), Fortnite "never stops" (user, 2026-12-15): 30 s after
+            // STOP, whatever still runs from the game's own folder is ended here.
+            let st = state.clone();
+            let app = app.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(30));
+                // The launcher ended the game itself (its .stop file is gone), or the person started the
+                // game again (another launcher process): nothing to end.
+                if !crate::launch::stop_still_pending(&st.data_dir, &app, launcher_pid) {
+                    return;
+                }
+                let lib = read_library(&st);
+                let find = |a: &str| lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(a)).cloned();
+                let Some(mut g) = find(&app) else { return };
+                if let Some(base) = g["launchVia"].as_str().map(str::to_string) {
+                    match find(&base) {
+                        Some(b) => g = b,
+                        None => return,
+                    }
+                }
+                let Some(folder) = g["installed"]["path"].as_str().filter(|p| !p.is_empty()) else { return };
+                let n = crate::sys::end_processes_in(std::path::Path::new(folder));
+                if n > 0 {
+                    log(&format!("{app}: still running 30 s after STOP; ended {n} process(es) from its folder"));
+                }
+            });
             Ok(json!({ "running": true }))
         }
         // An Epic game's news for Steam's activity feed and news reader; see news.rs.
@@ -503,21 +550,12 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // system's link handler (uri.rs: play or install through Steam).
         // Each Epic game's Steam twin (the same game's Steam app, found by the art pipeline):
         // `{ AppName: steamAppId }`, for the Steam page's news on the Epic game (news.ts).
-        "games.steamApps" => {
-            let mut out = serde_json::Map::new();
-            for e in std::fs::read_dir(state.data_dir.join("art")).into_iter().flatten().flatten() {
-                let path = e.path();
-                if path.extension().and_then(|x| x.to_str()) != Some("json") {
-                    continue;
-                }
-                let Some(app) = path.file_stem().and_then(|x| x.to_str()).map(str::to_string) else { continue };
-                let v: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-                if let Some(id) = v["steamAppId"].as_u64() {
-                    out.insert(app, json!(id));
-                }
-            }
-            Ok(Value::Object(out))
-        }
+        "games.steamApps" => Ok(json!(crate::storedata::steam_apps(&state.data_dir))),
+        // Steam store data of every Epic game (tags, categories, reviews, Metacritic, languages, Steam Deck
+        // rating) from the Steam twin / Epic's tags / ProtonDB, for the UI to write into the overviews
+        // (storedata.rs, ui/src/library/storeFields.ts). Answers from the cache; fetches the rest in the
+        // background and says `store.changed` when it has more.
+        "store.fields" => Ok(crate::storedata::fields(state)),
         // Party invites still open (Steam's UI shows them again after a reload).
         "social.invites" => Ok(crate::eos::pending_invites()),
         "links.open" => {
@@ -546,7 +584,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let game = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(&app)).cloned().ok_or("not in the library")?;
             let namespace = game["namespace"].as_str().unwrap_or_default().to_string();
             let metadata: Option<Value> = game["owners"].as_array().into_iter().flatten().filter_map(|o| o.as_str()).find_map(|o| {
-                let dir = state.accounts.lock().unwrap().config_dir(o);
+                let dir = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(o);
                 std::fs::read_to_string(dir.join("metadata").join(format!("{app}.json"))).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|m| m["metadata"].clone())
             });
             Ok(crate::links::for_game(&state.data_dir, &app, &namespace, metadata.as_ref()))
@@ -584,7 +622,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let path = p["path"].as_str().unwrap_or("").trim().to_string();
             let file = state.data_dir.join("settings.json");
             {
-                let _guard = state.library_lock.lock().unwrap();
+                let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mut s: Value = read_settings_file(&file)?;
                 s["eglPath"] = if path.is_empty() { Value::Null } else { json!(path) };
                 write_settings_file(&file, &s)?;
@@ -610,7 +648,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             };
             let file = state.data_dir.join("settings.json");
             {
-                let _guard = state.library_lock.lock().unwrap();
+                let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mut s: Value = read_settings_file(&file)?;
                 s["steamGridDbKey"] = json!(key);
                 write_settings_file(&file, &s)?;
@@ -700,7 +738,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             // No Epic account yet (the guide can be finished without one): nothing can be imported
             // (every game needs an owner), so nothing is touched now; the import waits and the UI runs
             // it after the first sign-in (second-PC tester, 2026-12-13).
-            if state.accounts.lock().unwrap().active().is_none() {
+            if state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().is_none() {
                 let _ = crate::sys::write_atomic(state.data_dir.join("launcher-import-pending.json"), serde_json::to_string_pretty(&json!({ "games": p["games"], "removeStartup": startup })).unwrap_or_default());
                 log(&format!("launcher migrate: no Epic account yet; {} game(s) wait for the first sign-in", games.len()));
                 return Ok(json!({ "started": false, "waiting": true }));
@@ -801,7 +839,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "shortcuts.get" => Ok(crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(json!({}))),
         "shortcuts.remove" => {
             let file = state.data_dir.join("shortcuts.json");
-            let _guard = state.library_lock.lock().unwrap();
+            let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
             let app = p["appName"].as_str().ok_or("appName missing")?;
             // The record of the art weener applied stays, so if the game comes back (same app
@@ -817,7 +855,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         "shortcuts.set" => {
             let file = state.data_dir.join("shortcuts.json");
-            let _guard = state.library_lock.lock().unwrap();
+            let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
             let app = p["appName"].as_str().ok_or("appName missing")?;
             // Merge, so fields epicd keeps in the entry (artApplied) survive the UI's updates.
@@ -834,43 +872,52 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "art.pending" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
             let app_id = p["appId"].as_u64().ok_or("appId missing")?;
-            let grid = grid_dir(state, &p)?;
-            let acct = p["steamAccount"].as_str().unwrap_or_default();
+            let env = ArtEnv::new(state, &p)?;
             let lib = read_library(state);
-            let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).cloned().ok_or("unknown game")?;
-            let art = art::resolve(&game, &state.data_dir.join("art"), sgdb_key(state).as_deref())?;
-            let file = state.data_dir.join("shortcuts.json");
-            let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
-            // Older weener versions applied art once and only noted `art: true`. Those files
-            // are weener's: adopt them (as the current source) so they're kept up to date.
-            if map[app]["art"] == json!(true) && !map[app]["artApplied"].is_object() && !map[app]["artAppliedBy"][acct].is_object() {
-                let _guard = state.library_lock.lock().unwrap();
-                let kinds: serde_json::Map<String, Value> = art["assets"].as_object().into_iter().flatten().filter(|(k, _)| k.as_str() != "icon").map(|(k, a)| (k.clone(), a["fp"].clone())).collect();
-                let mut applied = Value::Null;
-                art::record_applied(&grid, app_id, &Value::Object(kinds), &mut applied, false);
-                map[app]["artAppliedBy"][acct] = applied;
-                let _ = crate::sys::write_keep_bak(&file, map.to_string());
+            let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).ok_or("unknown game")?;
+            let mut map: Value = crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(json!({}));
+            let vdf = env.read_vdf();
+            art_pending_core(&env, game, &mut map, vdf.as_deref(), app, app_id, true)
+        }
+        // art.pending for many games at once (performance review 2026-12-15 #2a): `{ steamAccount, games:
+        // [{ appName, appId }], maxBytes? }` -> `{ AppName: <art.pending's answer> | { error } }`. The
+        // library, shortcuts.json and the account's shortcuts.vdf are parsed once for all of them (the
+        // sync made those three parses 213 times). With `maxBytes`, a game whose pictures would take the
+        // answer past that many bytes of base64 comes back `{ deferred: true }`: ask it by itself (or in
+        // the next batch).
+        "art.pendingAll" => {
+            let games = p["games"].as_array().ok_or("games missing")?;
+            let env = ArtEnv::new(state, &p)?;
+            let lib = read_library(state);
+            let index: HashMap<&str, &Value> = lib["games"].as_array().into_iter().flatten().filter_map(|g| Some((g["appName"].as_str()?, g))).collect();
+            let mut map: Value = crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(json!({}));
+            let vdf = env.read_vdf();
+            let max_bytes = p["maxBytes"].as_u64();
+            let mut bytes = 0u64;
+            let mut out = serde_json::Map::new();
+            for g in games {
+                let (Some(app), Some(app_id)) = (g["appName"].as_str(), g["appId"].as_u64()) else { continue };
+                let r = match index.get(app) {
+                    None => Err("unknown game".to_string()),
+                    Some(game) => art_pending_core(&env, game, &mut map, vdf.as_deref(), app, app_id, true),
+                };
+                out.insert(
+                    app.to_string(),
+                    match r {
+                        Ok(v) => {
+                            let size: u64 = v["assets"].as_object().into_iter().flatten().map(|(_, a)| a["b64"].as_str().map_or(0, |b| b.len() as u64)).sum();
+                            if size > 0 && max_bytes.is_some_and(|m| bytes > 0 && bytes + size > m) {
+                                json!({ "deferred": true })
+                            } else {
+                                bytes += size;
+                                v
+                            }
+                        }
+                        Err(e) => json!({ "error": e }),
+                    },
+                );
             }
-            // Per Steam account: each has its own grid folder (art::applied_for).
-            let mut applied = art::applied_for(&map[app], acct, &grid, app_id);
-            // The shortcut has no list icon at all (Steam's generic one): weener's goes back on,
-            // even if it was applied before (second-PC tester, 2026-12-11: 11 shortcuts, among them
-            // Fortnite, had an empty icon field; a seeded shortcut has none).
-            let vdf = grid.parent().map(|c| c.join("shortcuts.vdf"));
-            let icon = vdf.and_then(|f| std::fs::read(f).ok()).and_then(|b| crate::shortcutsvdf::parse(&b).ok()).and_then(|top| crate::shortcutsvdf::icon_of(&top, app_id as u32));
-            // ...or still points at weener's PNG: it moves to the .ico (desktop shortcuts need one).
-            if icon.as_deref().is_some_and(|i| i.trim().is_empty() || art::is_weener_png_icon(i)) {
-                if let Some(m) = applied.as_object_mut() {
-                    m.remove("icon");
-                }
-            }
-            // Art the person set through Steam (`art.userSet`), and an icon of their own (the
-            // shortcut points at a file that isn't one of weener's)
-            let mut user = map[app]["userArt"][acct].clone();
-            if icon.as_deref().is_some_and(|i| !i.trim().is_empty() && !art::is_weener_icon(i)) {
-                user["icon"] = json!(true);
-            }
-            Ok(art::pending(&art, &applied, &grid, app_id, &user))
+            Ok(Value::Object(out))
         }
         // Per-game settings Steam's Properties pages edit for Epic games
         // (data\gamesettings.json: { AppName: { launchOptions, cloudSync, autoUpdate, … } }).
@@ -879,7 +926,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let app = p["appName"].as_str().ok_or("appName missing")?;
             let key = p["key"].as_str().filter(|k| ["launchOptions", "cloudSync", "autoUpdate", "backgroundDownloads"].contains(k)).ok_or("unknown setting")?;
             let file = state.data_dir.join("gamesettings.json");
-            let _guard = state.library_lock.lock().unwrap();
+            let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut all: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
             if !all[app].is_object() {
                 all[app] = json!({});
@@ -925,30 +972,59 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             crate::cloud::check_async(state.clone(), 120);
             Ok(json!(crate::cloud::checking()))
         }
-        // Steam's Retry on an Epic game's cloud status: a real sync.
+        // Steam's Retry on an Epic game's cloud status: a sync (a conflict moves nothing).
         "cloud.sync" => {
             let app = p["appName"].as_str().ok_or("appName missing")?.to_string();
             crate::cloud::sync_now(state.clone(), app)?;
             Ok(json!(true))
         }
         // weener's own settings (WEENER → Settings): datasettings.json.
+        // Steam's Cloud Conflict dialog outside a launch (SteamClient.Cloud.ResolveAppSyncConflict from the
+        // Conflict status): keep the local saves (they go up) or the cloud save (it comes down).
+        "cloud.resolve" => {
+            let app = cloud_app(state, p["appName"].as_str().ok_or("appName missing")?);
+            crate::cloud::resolve_now(state.clone(), app, p["keepLocal"].as_bool().ok_or("keepLocal missing")?)?;
+            Ok(json!(true))
+        }
+        // The two times Steam's Cloud Conflict dialog shows (SteamClient.Apps.GetConflictingFileTimestamps):
+        // { local, cloud }, Unix seconds, 0 = unknown.
+        "cloud.conflict" => {
+            let app = cloud_app(state, p["appName"].as_str().ok_or("appName missing")?);
+            Ok(crate::cloud::conflict_times(&state.data_dir, &app))
+        }
         "settings.get" => Ok(read_settings_file(&state.data_dir.join("settings.json")).unwrap_or(json!({}))),
         "settings.set" => {
-            let key = p["key"].as_str().filter(|k| ["cloudSync", "steamGridDbKey", "epicAvatar", "homeShelfAdded", "showSteamGameOnEpic", "askAccountOnLaunch", "onboardingDone", "creatorCode", "creatorCodeAuto", "creatorCodeAskedAt", "hideEpicInNonSteam", "hideRestartWhenNotNeeded", "showInSteamOnEpic", "shareStats", "freeGames", "freeGamesClaimer", "freeGamesSteam", "freeGamesOff", "freeGamesHideSlop", "freeGamesHideUnplayed", "socialLogin"].contains(k)).ok_or("unknown setting")?;
+            let key = p["key"].as_str().filter(|k| ["cloudSync", "steamGridDbKey", "sgdbOwnKey", "epicPill", "epicPillAfterSteam", "pills", "epicShowBalance", "accountNicknames", "epicAvatar", "homeShelfAdded", "showSteamGameOnEpic", "askAccountOnLaunch", "onboardingDone", "creatorCode", "creatorCodeAuto", "creatorCodeAskedAt", "hideEpicInNonSteam", "hideRestartWhenNotNeeded", "showInSteamOnEpic", "shareStats", "freeGames", "freeGamesClaimer", "freeGamesSteam", "freeGamesOff", "freeGamesHideSlop", "freeGamesHideUnplayed", "socialLogin"].contains(k)).ok_or("unknown setting")?;
             // Which Epic connection weener uses (eos.rs): none or "eos" (the default EOS connection with
             // "In Steam"), "ol" (Epic launcher's own, opt-in), "launcher" (the 2026-12-09 test path).
             if key == "socialLogin" && !(p["value"].is_null() || p["value"].as_str().is_some_and(|v| ["ol", "eos", "launcher"].contains(&v))) {
                 return Err("socialLogin: null, \"ol\", \"eos\" or \"launcher\"".into());
             }
+            // the account pills' order and which show: [{ id: "epic" | "steam" | "roblox", show }]
+            if key == "pills" && !p["value"].as_array().is_some_and(|a| a.len() <= 8 && a.iter().all(|v| v["id"].as_str().is_some_and(|i| ["epic", "steam", "roblox"].contains(&i)) && v["show"].is_boolean())) {
+                return Err("pills: a list of { id, show }".into());
+            }
+            // nicknames for your own Epic accounts: { account id: name } (a name ≤ 32 characters, no
+            // control characters; an empty one removes it)
+            if key == "accountNicknames"
+                && !p["value"].as_object().is_some_and(|o| o.len() <= 32 && o.iter().all(|(k, v)| k.len() <= 64 && v.as_str().is_some_and(|n| n.chars().count() <= 32 && !n.chars().any(char::is_control))))
+            {
+                return Err("accountNicknames: { account id: name of 32 characters at most }".into());
+            }
             if key == "freeGamesOff" && !p["value"].as_array().is_some_and(|a| a.iter().all(|v| v.is_string())) {
                 return Err("freeGamesOff: a list of account ids".into());
             }
             let file = state.data_dir.join("settings.json");
-            let _guard = state.library_lock.lock().unwrap();
+            let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut s: Value = read_settings_file(&file)?;
             s[key] = p["value"].clone();
             write_settings_file(&file, &s)?;
             state.emit("settings.changed", json!({ "key": key, "value": p["value"] }));
+            if key == "accountNicknames" {
+                drop(_guard);
+                state.emit("accounts.changed", accounts_json(state));
+                return Ok(json!(true));
+            }
             if key == "freeGamesClaimer" {
                 crate::addon::wake();
             }
@@ -985,7 +1061,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let kind = p["kind"].as_str().filter(|k| ["capsule", "header", "hero", "logo"].contains(k)).ok_or("unknown kind")?;
             let acct = p["steamAccount"].as_str().filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())).ok_or("steamAccount missing")?;
             let file = state.data_dir.join("shortcuts.json");
-            let _guard = state.library_lock.lock().unwrap();
+            let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
             if !map[app].is_object() {
                 return Ok(json!(false));
@@ -1009,7 +1085,9 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let app_id = p["appId"].as_u64().ok_or("appId missing")?;
             let grid = grid_dir(state, &p)?;
             let file = state.data_dir.join("shortcuts.json");
-            let _guard = state.library_lock.lock().unwrap();
+            // the wait for Steam's files is outside the library lock (review 2026-12-15 R1: it held it 5 s per kind)
+            art::wait_for_written(&grid, app_id, &p["kinds"]);
+            let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
             if !map[app].is_object() {
                 map[app] = json!({ "appId": app_id });
@@ -1018,7 +1096,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             // it is for accounts that haven't had art applied since.
             let acct = p["steamAccount"].as_str().unwrap_or_default();
             let mut applied = art::applied_for(&map[app], acct, &grid, app_id);
-            art::record_applied(&grid, app_id, &p["kinds"], &mut applied, true);
+            art::record_applied_keeping(&grid, app_id, &p["kinds"], &mut applied, false, Some(&art_backup(state, acct)));
             for k in p["cleared"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
                 if let Some(m) = applied.as_object_mut() {
                     m.remove(k);
@@ -1073,7 +1151,8 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let base_app = p["appName"].as_str().ok_or("appName missing")?;
             let dlc_app = p["dlc"].as_str().ok_or("dlc missing")?;
             let enable = p["enable"].as_bool().unwrap_or(true);
-            let app_id = p["appId"].as_u64().unwrap_or(0);
+            // never 0: jobs are paused, resumed and removed by Steam app id (review 2026-12-15 R10)
+            let app_id = p["appId"].as_u64().filter(|a| *a != 0).unwrap_or_else(|| app_id_of(state, base_app));
             let lib = read_library(state);
             let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(base_app))).cloned().ok_or("not in the library")?;
             let account = game["installed"]["accountId"].as_str().map(str::to_string).ok_or("Install the game first")?;
@@ -1083,7 +1162,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 let entry = crate::sdl::cached(&state.data_dir, base_app).ok_or("This game's components aren't known yet")?;
                 // Start from the set a waiting or running component change will leave, else from
                 // what's installed (two ticks in a row both count).
-                let pending = state.jobs.lock().unwrap().jobs.iter().rev().find(|j| j.app_name == base_app && j.kind == "update" && j.install_tags.is_some() && j.state != "done" && j.state != "error").and_then(|j| j.install_tags.clone());
+                let pending = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().rev().find(|j| j.app_name == base_app && j.kind == "update" && j.install_tags.is_some() && j.state != "done" && j.state != "error").and_then(|j| j.install_tags.clone());
                 let mut chosen: std::collections::BTreeSet<String> = match pending {
                     Some(t) => crate::sdl::installed(&entry, &t),
                     None => game["dlcs"].as_array().into_iter().flatten().filter(|d| d["installed"].as_bool() == Some(true)).filter_map(|d| d["component"].as_str().map(str::to_string)).collect(),
@@ -1102,7 +1181,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 if p["start"].as_bool() == Some(false) {
                     job.state = "scheduled".into();
                 }
-                let id = state.jobs.lock().unwrap().add(job);
+                let id = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).add(job);
                 log(&format!("components of {base_app}: {} {}", if enable { "add" } else { "remove" }, dlc["title"].as_str().unwrap_or(comp)));
                 state.emit("downloads.state", jobs::snapshot(state));
                 return Ok(json!({ "jobId": id }));
@@ -1112,10 +1191,15 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             }
             let title = dlc["title"].as_str().unwrap_or(dlc_app).to_string();
             let mut job = jobs::new_job(dlc_app, &title, app_id, &account, if enable { "install" } else { "uninstall" }, None);
+            // removing a DLC deletes its files (it sits in the game's folder, so legendary removes only its own);
+            // without this the job passed --keep-files and only forgot it (review 2026-12-15 B6)
+            if !enable {
+                job.addon = true;
+            }
             if p["start"].as_bool() == Some(false) {
                 job.state = "scheduled".into();
             }
-            let id = state.jobs.lock().unwrap().add(job);
+            let id = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).add(job);
             log(&format!("DLC {title} for {base_app}: {}", if enable { "install" } else { "remove" }));
             state.emit("downloads.state", jobs::snapshot(state));
             Ok(json!({ "jobId": id }))
@@ -1136,6 +1220,9 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 game = find(base);
                 app_id = app_id_of(state, base);
                 app = game["appName"].as_str().unwrap_or(app);
+            }
+            if app_id == 0 {
+                app_id = app_id_of(state, app);
             }
             let app = app.to_string();
             let app = app.as_str();
@@ -1160,7 +1247,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 jobs::drop_for_uninstall(state, app);
                 // what an unfinished download recorded is for files about to be deleted
                 if !account.is_empty() {
-                    let cfg = state.accounts.lock().unwrap().config_dir(&account);
+                    let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);
                     let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, app));
                 }
             }
@@ -1177,12 +1264,23 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 job.move_from = None;
                 job.addon = true;
             }
-            let id = state.jobs.lock().unwrap().add(job);
+            let id = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).add(job);
             state.emit("downloads.state", jobs::snapshot(state));
             Ok(json!({ "jobId": id }))
         }
         "downloads.pause" => (jobs::pause(state, p["appId"].as_u64().unwrap_or(0)), Ok(json!(true))).1,
-        "downloads.resume" => (jobs::resume(state, p["appId"].as_u64().unwrap_or(0)), Ok(json!(true))).1,
+        // `user`: Steam's own Resume / Download now (not weener's timers): it also lifts a hold for a running game
+        "downloads.resume" => {
+            jobs::resume(state, p["appId"].as_u64().unwrap_or(0));
+            if p["user"].as_bool() == Some(true) {
+                jobs::release_hold(state);
+            }
+            Ok(json!(true))
+        }
+        // Steam's Downloads settings and the running games (jobs::policy), Resume All while held, Launch when Complete
+        "downloads.policy" => (jobs::policy(state, &p), Ok(json!(true))).1,
+        "downloads.release" => (jobs::release_hold(state), Ok(json!(true))).1,
+        "downloads.launchWhenComplete" => Ok(json!(jobs::launch_when_complete(state, p["appId"].as_u64().unwrap_or(0)))),
         "downloads.remove" => (jobs::remove(state, p["appId"].as_u64().unwrap_or(0)), Ok(json!(true))).1,
         "downloads.move" => (jobs::move_by(state, p["appId"].as_u64().unwrap_or(0), p["delta"].as_i64().unwrap_or(0)), Ok(json!(true))).1,
 
@@ -1307,7 +1405,11 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
 }
 
 fn accounts_json(state: &State) -> Value {
-    let accts = state.accounts.lock().unwrap();
+    // nicknames for your own accounts (user, 2026-12-15: "make it so i can nickname accounts so they
+    // dont reveal the actual username"): every view of weener's shows the nickname as the name;
+    // `realName` keeps Epic's for the settings page
+    let nicknames = crate::accounts::nicknames(&state.data_dir);
+    let accts = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
     // needsSignIn: the account's login is gone (legendary deletes it when Epic refuses it).
     let list: Vec<Value> = accts
         .by_last_used()
@@ -1315,6 +1417,11 @@ fn accounts_json(state: &State) -> Value {
         .map(|a| {
             let mut v = serde_json::to_value(a).unwrap_or(json!({}));
             v["needsSignIn"] = json!(!accts.config_dir(&a.id).join("user.json").exists());
+            if let Some(nick) = crate::accounts::nickname_of(&nicknames, &a.id) {
+                v["realName"] = v["displayName"].clone();
+                v["displayName"] = json!(nick);
+                v["nickname"] = json!(nick);
+            }
             v
         })
         .collect();
@@ -1429,7 +1536,7 @@ mod login_users_tests {
 }
 
 fn active_dir(state: &State) -> Option<std::path::PathBuf> {
-    let a = state.accounts.lock().unwrap();
+    let a = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
     a.list.iter().find(|x| x.active).map(|x| a.config_dir(&x.id))
 }
 
@@ -1466,7 +1573,7 @@ fn restore_active_web_session(state: &State, why: &str) {
 /// `browser_add`: an account added through Steam's browser while another stays active.
 fn finish_login(state: &Arc<State>, browser_add: bool, auth: impl FnOnce(&std::path::Path) -> Result<(bool, String), String>) {
     state.emit("accounts.login", json!({ "state": "signing-in" }));
-    let pending = state.accounts.lock().unwrap().pending_dir();
+    let pending = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).pending_dir();
     let result = auth(&pending).and_then(|(ok, stderr)| {
         if !ok {
             return Err(legendary::last_error(&stderr));
@@ -1475,8 +1582,8 @@ fn finish_login(state: &Arc<State>, browser_add: bool, auth: impl FnOnce(&std::p
     });
     match result {
         Ok((id, name)) => {
-            let final_dir = state.accounts.lock().unwrap().config_dir(&id);
-            let already = state.accounts.lock().unwrap().list.iter().any(|a| a.id == id);
+            let final_dir = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&id);
+            let already = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).list.iter().any(|a| a.id == id);
             // An account signed in again keeps everything legendary knows (installed games,
             // metadata); only its login (user.json) is replaced. Also when its login is gone
             // (legendary deletes user.json when Epic refuses it): the folder still holds the
@@ -1492,21 +1599,22 @@ fn finish_login(state: &Arc<State>, browser_add: bool, auth: impl FnOnce(&std::p
                 return;
             }
             let became_active = {
-                let mut accts = state.accounts.lock().unwrap();
+                let mut accts = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 accts.upsert(&id, &name);
                 let _ = accts.save();
                 accts.list.iter().any(|a| a.id == id && a.active)
             };
-            log(&format!("signed in Epic account {name} ({id})"));
+            // (the id only: a name in the log would show what a nickname hides; review 2026-12-15 B10)
+            log(&format!("signed in Epic account {id}"));
             // Adding an account keeps the current one active (user, 2026-12-07); the sign-in
             // left Steam's browser signed in to Epic's website as the new account, so that
             // website session goes (the browser follows the active account).
             if browser_add && !became_active {
-                let kept = login::save_web_session(&state.cdp, &state.accounts.lock().unwrap().config_dir(&id));
+                let kept = login::save_web_session(&state.cdp, &state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&id));
                 log(&format!("added account's website session kept: {}", kept.unwrap_or(false)));
                 restore_active_web_session(state, "account added");
             }
-            state.emit("accounts.login", json!({ "state": "done", "displayName": name, "already": already }));
+            state.emit("accounts.login", json!({ "state": "done", "displayName": crate::accounts::shown_name(&crate::accounts::nicknames(&state.data_dir), &id, &name), "already": already }));
             state.emit("accounts.changed", accounts_json(state));
             refresh_library_async(state.clone());
             crate::sac::apply_after_sign_in(state.clone());
@@ -1536,7 +1644,7 @@ fn fetch_achievements(state: &State, app: &str) -> Result<Value, String> {
     let lib = read_library(state);
     let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).cloned().unwrap_or(json!({}));
     let account = game["installed"]["accountId"].as_str().map(str::to_string).or_else(|| owning_account(state, app)).ok_or("Sign in to an Epic account that owns this game first")?;
-    let cfg = state.accounts.lock().unwrap().config_dir(&account);
+    let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);
     let out = state.legendary.run(&cfg, &["achievements", app, "--json"])?;
     let mut v: Value = if out.ok { serde_json::from_str(out.stdout.trim()).unwrap_or(json!({ "total_achievements": 0 })) } else { json!({ "total_achievements": 0 }) };
     if !v.is_object() {
@@ -1635,7 +1743,7 @@ fn fetch_install_info_as(state: &State, app: &str, account: Option<&str>) -> Res
         Some(a) => a.to_string(),
         None => owning_account(state, app).ok_or("Sign in to an Epic account that owns this game first")?,
     };
-    let cfg = state.accounts.lock().unwrap().config_dir(&account);
+    let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);
     let info = state.legendary.json(&cfg, &["info", app, "--json"])?;
     let m = &info["manifest"];
     let size = |keys: &[&str]| keys.iter().find_map(|k| m[*k].as_u64()).unwrap_or(0);
@@ -1650,6 +1758,76 @@ fn fetch_install_info_as(state: &State, app: &str, account: Option<&str>) -> Res
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = crate::sys::write_atomic(&file, out.to_string());
+    Ok(out)
+}
+
+/// What `art.pending` needs besides the game: the Steam account's grid folder and the SteamGridDB key.
+struct ArtEnv<'a> {
+    data_dir: &'a std::path::Path,
+    /// The library lock (State's), taken to write shortcuts.json.
+    lock: &'a std::sync::Mutex<()>,
+    grid: std::path::PathBuf,
+    acct: String,
+    key: Option<String>,
+}
+
+impl<'a> ArtEnv<'a> {
+    fn new(state: &'a State, p: &Value) -> Result<Self, String> {
+        Ok(ArtEnv { data_dir: &state.data_dir, lock: &state.library_lock, grid: grid_dir(state, p)?, acct: p["steamAccount"].as_str().unwrap_or_default().to_string(), key: sgdb_key(state) })
+    }
+
+    /// The account's shortcuts.vdf, parsed (None when unreadable).
+    fn read_vdf(&self) -> Option<Vec<(String, crate::shortcutsvdf::Node)>> {
+        let f = self.grid.parent()?.join("shortcuts.vdf");
+        std::fs::read(f).ok().and_then(|b| crate::shortcutsvdf::parse(&b).ok())
+    }
+}
+
+/// One game's `art.pending` answer. `map` is shortcuts.json and `vdf` the account's shortcuts.vdf, read by
+/// the caller (once for a batch); `map` is replaced by what an "adopt" (below) writes. `lite` decides from
+/// the cache's metadata sidecar without parsing its base64 (the answer is the same; the tests compare).
+fn art_pending_core(env: &ArtEnv, game: &Value, map: &mut Value, vdf: Option<&[(String, crate::shortcutsvdf::Node)]>, app: &str, app_id: u64, lite: bool) -> Result<Value, String> {
+    let (grid, acct) = (&env.grid, env.acct.as_str());
+    let cache_dir = env.data_dir.join("art");
+    let (art, is_lite) = if lite { art::resolve_lite(game, &cache_dir, env.key.as_deref())? } else { (art::resolve(game, &cache_dir, env.key.as_deref())?, false) };
+    let file = env.data_dir.join("shortcuts.json");
+    // Older weener versions applied art once and only noted `art: true`. Those files
+    // are weener's: adopt them (as the current source) so they're kept up to date.
+    if map[app]["art"] == json!(true) && !map[app]["artApplied"].is_object() && !map[app]["artAppliedBy"][acct].is_object() {
+        let _guard = env.lock.lock().unwrap_or_else(|e| e.into_inner());
+        // read again under the lock: a write by another handler since the first read is kept
+        // (review 2026-12-15 nit)
+        *map = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
+        let kinds: serde_json::Map<String, Value> = art["assets"].as_object().into_iter().flatten().filter(|(k, _)| k.as_str() != "icon").map(|(k, a)| (k.clone(), a["fp"].clone())).collect();
+        let mut applied = Value::Null;
+        art::record_applied_keeping(grid, app_id, &Value::Object(kinds), &mut applied, false, Some(&art_backup_in(env.data_dir, acct)));
+        map[app]["artAppliedBy"][acct] = applied;
+        let _ = crate::sys::write_keep_bak(&file, map.to_string());
+    }
+    // Per Steam account: each has its own grid folder (art::applied_for).
+    let mut applied = art::applied_for(&map[app], acct, grid, app_id);
+    // The shortcut has no list icon at all (Steam's generic one): weener's goes back on,
+    // even if it was applied before (second-PC tester, 2026-12-11: 11 shortcuts, among them
+    // Fortnite, had an empty icon field; a seeded shortcut has none).
+    let icon = vdf.and_then(|top| crate::shortcutsvdf::icon_of(top, app_id as u32));
+    // ...or still points at weener's PNG: it moves to the .ico (desktop shortcuts need one).
+    if icon.as_deref().is_some_and(|i| i.trim().is_empty() || art::is_weener_png_icon(i)) {
+        if let Some(m) = applied.as_object_mut() {
+            m.remove("icon");
+        }
+    }
+    // Art the person set through Steam (`art.userSet`), and an icon of their own (the
+    // shortcut points at a file that isn't one of weener's)
+    let mut user = map[app]["userArt"][acct].clone();
+    if icon.as_deref().is_some_and(|i| !i.trim().is_empty() && !art::is_weener_icon(i)) {
+        user["icon"] = json!(true);
+    }
+    let out = art::pending(&art, &applied, grid, app_id, &user);
+    // Something to apply: its pictures are needed after all (the record from the sidecar has none).
+    if is_lite && out["assets"].as_object().is_some_and(|a| !a.is_empty()) {
+        let full = art::resolve(game, &cache_dir, env.key.as_deref())?;
+        return Ok(art::pending(&full, &applied, grid, app_id, &user));
+    }
     Ok(out)
 }
 
@@ -1674,8 +1852,14 @@ fn epic_playtime(cfg: &std::path::Path) -> Result<Vec<(String, u64)>, String> {
 }
 
 /// The user's SteamGridDB API key (WEENER → Settings), if set.
+/// The person's own SteamGridDB key, only while "Use my own SteamGridDB key" is on: art otherwise
+/// always comes through weener's relay (user, 2026-12-15: "keep the thing in the settings to bypass
+/// the relay but always go through the relay").
 fn sgdb_key(state: &State) -> Option<String> {
     let s: Value = std::fs::read_to_string(state.data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok())?;
+    if s["sgdbOwnKey"] != true {
+        return None;
+    }
     s["steamGridDbKey"].as_str().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string)
 }
 
@@ -1693,7 +1877,7 @@ pub fn start_refresh_timer(state: Arc<State>) {
         // Every 10 minutes: new purchases and claims (also ones made outside Steam) and updates
         // show without waiting long; Epic's game list is one request per account.
         std::thread::sleep(Duration::from_secs(600));
-        refresh_library_async(state.clone());
+        refresh_library_quiet_async(state.clone());
     });
 }
 
@@ -1711,7 +1895,9 @@ fn launches(state: &State) -> Value {
         }
         let v: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
         match v {
-            Some(v) if v["pid"].as_u64().is_some_and(|pid| crate::sys::process_alive(pid as u32)) => out.push(v),
+            // the launcher itself, not a process that got its id later (Windows reuses ids: an old launch
+            // file then counted as running and Steam's STOP went to nobody)
+            Some(v) if v["pid"].as_u64().is_some_and(|pid| crate::sys::process_alive(pid as u32) && crate::sys::process_image(pid as u32).is_none_or(|img| img.to_ascii_lowercase().ends_with("epicd.exe") || img.to_ascii_lowercase().ends_with("/epicd"))) => out.push(v),
             _ => {
                 let _ = std::fs::remove_file(&path);
                 let _ = std::fs::remove_file(path.with_extension("stop"));
@@ -1739,7 +1925,7 @@ pub fn start_launch_watch(state: Arc<State>) {
             if let Ok(app) = std::fs::read_to_string(&verify) {
                 let _ = std::fs::remove_file(&verify);
                 let app = app.trim().to_string();
-                let busy = state.jobs.lock().unwrap().jobs.iter().any(|j| j.app_name == app && (j.state == "running" || j.state == "queued"));
+                let busy = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().any(|j| j.app_name == app && (j.state == "running" || j.state == "queued"));
                 if !busy {
                     let _ = dispatch(&state, "games.repair", &json!({ "appName": app, "appId": app_id_of(&state, &app) }));
                 }
@@ -1778,12 +1964,12 @@ pub fn start_launch_watch(state: Arc<State>) {
 /// Updates the library's install state from legendary's local install lists (no Epic calls),
 /// then tells the UI: a finished download shows Play at once.
 pub fn mark_installs_now(state: &State) {
-    let _guard = state.library_lock.lock().unwrap();
+    let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut lib = read_library(state);
-    let accounts = state.accounts.lock().unwrap().list.clone();
+    let accounts = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).list.clone();
     let mut changed = false;
     for acct in &accounts {
-        let cfg = state.accounts.lock().unwrap().config_dir(&acct.id);
+        let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&acct.id);
         let installed: Value = std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
         for (app, i) in installed.as_object().into_iter().flatten() {
             for g in lib["games"].as_array_mut().into_iter().flatten() {
@@ -1805,19 +1991,25 @@ pub fn mark_installs_now(state: &State) {
     let mut listed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut read_ok: std::collections::HashSet<String> = std::collections::HashSet::new();
     for acct in &accounts {
-        let cfg = state.accounts.lock().unwrap().config_dir(&acct.id);
+        let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&acct.id);
         // (Only an account whose list was read: one being written right now changes nothing.)
         let Some(installed) = std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
         read_ok.insert(acct.id.clone());
         listed.extend(installed.as_object().into_iter().flatten().map(|(k, _)| k.clone()));
     }
     for g in lib["games"].as_array_mut().into_iter().flatten() {
+        // A mode is installed exactly when its base game is (copied below), not because legendary lists
+        // its DLC: it was wiped after every job (review 2026-12-15 B5).
+        if g["launchVia"].is_string() {
+            continue;
+        }
         let ours = g["installed"]["accountId"].as_str().is_some_and(|a| read_ok.contains(a));
         if ours && g["appName"].as_str().is_some_and(|a| !listed.contains(a)) {
             g["installed"] = Value::Null;
             changed = true;
         }
     }
+    changed |= sync_modes_installed(&mut lib);
     if changed && crate::sys::write_atomic(state.library_file(), lib.to_string()).is_ok() {
         state.emit("library.changed", lib);
     }
@@ -1831,18 +2023,52 @@ static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 static REFRESH_AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn refresh_library_async(state: Arc<State>) {
+    refresh_library_spawn(state, false);
+}
+
+/// The 10-minute timer's refresh: nothing is announced (no `library.refreshing`) and, when the library
+/// turns out the same, nothing is emitted, so Steam's UI does no work for a tick that changed nothing
+/// (performance review 2026-12-15 #1: two refreshes 10 minutes apart were byte-identical except
+/// `updatedAt`, and each emit cost the Steam UI ~0.5 s of main thread plus 213 `art.pending` calls).
+/// Skipped when a refresh already runs: that one is as fresh.
+pub fn refresh_library_quiet_async(state: Arc<State>) {
+    refresh_library_spawn(state, true);
+}
+
+fn refresh_library_spawn(state: Arc<State>, quiet: bool) {
     use std::sync::atomic::Ordering::SeqCst;
     if REFRESHING.swap(true, SeqCst) {
-        REFRESH_AGAIN.store(true, SeqCst);
+        if !quiet {
+            REFRESH_AGAIN.store(true, SeqCst);
+        }
         return;
     }
     std::thread::spawn(move || {
-        refresh_library_once(state.clone());
+        refresh_library_once(state.clone(), quiet);
         REFRESHING.store(false, SeqCst);
         if REFRESH_AGAIN.swap(false, SeqCst) {
             refresh_library_async(state);
         }
     });
+}
+
+/// What a finished refresh tells the UI: `library.changed` (with the library) for a real change, and for an
+/// unchanged one only when the refresh announced itself; then the light `library.refreshed`.
+fn refresh_events(quiet: bool, changed: bool, lib: &Value) -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    if changed || !quiet {
+        out.push(("library.changed", lib.clone()));
+    }
+    out.push(("library.refreshed", json!({ "changed": changed, "updatedAt": lib["updatedAt"] })));
+    out
+}
+
+/// True when two library documents are the same apart from `updatedAt` (the refresh stamps every
+/// run, so it differs on each refresh whatever changed).
+pub(crate) fn library_same(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else { return a == b };
+    let rest = |m: &serde_json::Map<String, Value>| m.keys().filter(|k| k.as_str() != "updatedAt").count();
+    rest(a) == rest(b) && a.iter().filter(|(k, _)| k.as_str() != "updatedAt").all(|(k, v)| b.get(k) == Some(v))
 }
 
 /// A game's modes that Epic sells as their own catalog items but that run the base game (Fortnite
@@ -1949,7 +2175,7 @@ fn import_launcher_args(state: &State, lib: &Value) {
     }
     let in_library = |app: &str| lib["games"].as_array().into_iter().flatten().any(|g| g["appName"].as_str() == Some(app));
     let file = state.data_dir.join("gamesettings.json");
-    let _guard = state.library_lock.lock().unwrap();
+    let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut all: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
     let mut changed = false;
     for (app, args) in found {
@@ -1969,12 +2195,20 @@ fn import_launcher_args(state: &State, lib: &Value) {
     }
 }
 
-fn refresh_library_once(state: Arc<State>) {
+fn refresh_library_once(state: Arc<State>, quiet: bool) {
     {
-        state.emit("library.refreshing", json!(true));
-        match refresh_library(&state) {
-            Ok(lib) => {
-                state.emit("library.changed", lib.clone());
+        if !quiet {
+            state.emit("library.refreshing", json!(true));
+        }
+        match refresh_library_diff(&state) {
+            Ok((lib, changed)) => {
+                // Only a real change is emitted. A refresh that announced itself (`library.refreshing`: the
+                // settings page greys its button until the next `library.changed`) still ends with one when
+                // nothing changed, or that button would stay greyed; the quiet timer refresh does not.
+                // `library.refreshed` is the light end-of-refresh event for UI that wants to drop that.
+                for (event, payload) in refresh_events(quiet, changed, &lib) {
+                    state.emit(event, payload);
+                }
                 // Epic games in Steam's library folders: their manifests, and games found there that
                 // aren't installed here yet (a drive or SD card from another PC) taken over in place.
                 crate::libscan::write_manifests(&state, &lib);
@@ -1989,7 +2223,7 @@ fn refresh_library_once(state: Arc<State>) {
                 crate::wallet::refresh_async(state.clone(), Duration::from_secs(30));
                 warm_install_info(state.clone(), &lib);
                 let accts: Vec<(String, std::path::PathBuf)> = {
-                    let a = state.accounts.lock().unwrap();
+                    let a = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
                     a.list.iter().map(|x| (x.id.clone(), a.config_dir(&x.id))).collect()
                 };
                 let settings: Value = std::fs::read_to_string(state.data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
@@ -2006,7 +2240,7 @@ fn refresh_library_once(state: Arc<State>) {
                     .flatten()
                     .filter(|g| g["installed"]["source"].as_str() == Some("launcher") && g["owners"].as_array().is_some_and(|o| !o.is_empty()))
                     .filter_map(|g| g["appName"].as_str().map(str::to_string))
-                    .filter(|app| AUTO_IMPORTED.lock().unwrap().insert(app.clone())) // once per run: no retry loop
+                    .filter(|app| AUTO_IMPORTED.lock().unwrap_or_else(|e| e.into_inner()).insert(app.clone())) // once per run: no retry loop
                     .collect();
                 if !pending.is_empty() {
                     log(&format!("importing {} game(s) from the Epic Games Launcher", pending.len()));
@@ -2015,7 +2249,7 @@ fn refresh_library_once(state: Arc<State>) {
                 }
                 // Installed games of a removed account that a signed-in account owns: registered
                 // with it in place (nothing downloaded).
-                let orphans: Vec<(String, String, Vec<String>)> = crate::orphans::pending(&lib).into_iter().filter(|(app, _, _)| AUTO_IMPORTED.lock().unwrap().insert(format!("orphan:{app}"))).collect();
+                let orphans: Vec<(String, String, Vec<String>)> = crate::orphans::pending(&lib).into_iter().filter(|(app, _, _)| AUTO_IMPORTED.lock().unwrap_or_else(|e| e.into_inner()).insert(format!("orphan:{app}"))).collect();
                 if !orphans.is_empty() {
                     return import_orphans(&state, &orphans);
                 }
@@ -2060,6 +2294,11 @@ fn update_disk_sizes(state: &State) -> bool {
     // Measured first, without holding the library (folder sizes take a while)...
     let mut sizes: HashMap<String, u64> = HashMap::new();
     for g in read_library(state)["games"].as_array().into_iter().flatten() {
+        // modes and add-ons with their own entry share their base game's folder: measuring it gave each the
+        // whole game's size (review 2026-12-15 R5); they keep legendary's own size
+        if g["launchVia"].is_string() || g["standaloneOf"].is_string() {
+            continue;
+        }
         let Some(path) = g["installed"]["path"].as_str().map(str::to_string) else { continue };
         let key = format!("{}|{}", path, g["installed"]["version"].as_str().unwrap_or_default());
         let size = match cache[&key].as_u64() {
@@ -2075,10 +2314,13 @@ fn update_disk_sizes(state: &State) -> bool {
     let _ = crate::sys::write_atomic(&cache_file, cache.to_string());
     // ...then applied to the library as it is now, under its lock: a refresh that ran meanwhile
     // (e.g. after an uninstall) is never overwritten with the older copy.
-    let _guard = state.library_lock.lock().unwrap();
+    let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut lib = read_library(state);
     let mut changed = false;
     for g in lib["games"].as_array_mut().into_iter().flatten() {
+        if g["launchVia"].is_string() || g["standaloneOf"].is_string() {
+            continue;
+        }
         let Some(path) = g["installed"]["path"].as_str().map(str::to_string) else { continue };
         let key = format!("{}|{}", path, g["installed"]["version"].as_str().unwrap_or_default());
         if let Some(&size) = sizes.get(&key) {
@@ -2097,6 +2339,11 @@ fn update_disk_sizes(state: &State) -> bool {
 
 /// Merges every account's owned games and installs into `data\library.json`.
 pub(crate) fn refresh_library(state: &State) -> Result<Value, String> {
+    refresh_library_inner(state).map(|(lib, _)| lib)
+}
+
+/// `refresh_library` and whether anything but `updatedAt` differs from the library it replaced.
+pub(crate) fn refresh_library_diff(state: &State) -> Result<(Value, bool), String> {
     refresh_library_inner(state)
 }
 
@@ -2120,27 +2367,44 @@ fn apply_active_playtime(lib: &mut Value, active: Option<&str>) {
 
 /// After a switch: the library's hours follow the new active account (no Epic calls).
 fn library_follow_active(state: &State) {
-    let _guard = state.library_lock.lock().unwrap();
+    let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut lib = read_library(state);
     if !lib["games"].is_array() {
         return;
     }
-    let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
+    let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
     apply_active_playtime(&mut lib, active.as_deref());
     if crate::sys::write_atomic(state.library_file(), lib.to_string()).is_ok() {
         state.emit("library.changed", lib);
     }
 }
 
-fn refresh_library_inner(state: &State) -> Result<Value, String> {
-    let _guard = state.library_lock.lock().unwrap();
-    let accounts = state.accounts.lock().unwrap().list.clone();
+fn refresh_library_inner(state: &State) -> Result<(Value, bool), String> {
+    let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let accounts = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).list.clone();
     let mut games: BTreeMap<String, Value> = BTreeMap::new();
+    // An account Epic signed out (no user.json) or whose list failed is skipped, and keeps its last known
+    // games; the refresh fails only if no account answered (review 2026-12-15 B3: one signed-out account
+    // stopped the refresh for every healthy one).
+    let previous = read_library(state);
+    let mut skipped: Vec<String> = Vec::new();
     for acct in &accounts {
-        let cfg = state.accounts.lock().unwrap().config_dir(&acct.id);
+        let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&acct.id);
+        if !cfg.join("user.json").exists() {
+            log(&format!("library: account {} has no sign-in, keeping its last games", acct.id));
+            skipped.push(acct.id.clone());
+            continue;
+        }
         // Pre-orders have no build yet, so plain `list` leaves them out; with
         // --include-non-installable they come too (user, 2026-12-08: pre-purchases in the library).
-        let owned = state.legendary.json(&cfg, &["list", "--include-non-installable", "--json"])?;
+        let owned = match state.legendary.json(&cfg, &["list", "--include-non-installable", "--json"]) {
+            Ok(o) => o,
+            Err(e) => {
+                log(&format!("library: list failed for account {}: {e}", acct.id));
+                skipped.push(acct.id.clone());
+                continue;
+            }
+        };
         for g in owned.as_array().into_iter().flatten() {
             let Some(app) = g["app_name"].as_str() else { continue };
             if is_engine_asset(g) {
@@ -2200,7 +2464,7 @@ fn refresh_library_inner(state: &State) -> Result<Value, String> {
             }
             Err(e) => log(&format!("Epic playtime for {} unavailable: {e}", acct.id)),
         }
-        let installed = state.legendary.json(&cfg, &["list-installed", "--json"]).unwrap_or(json!([]));
+        let installed = state.legendary.list_installed(&cfg).unwrap_or(json!([]));
         // Installed DLC: marked on its base game's DLC entry.
         for i in installed.as_array().into_iter().flatten().filter(|i| i["is_dlc"].as_bool() == Some(true)) {
             let Some(dlc) = i["app_name"].as_str() else { continue };
@@ -2252,7 +2516,7 @@ fn refresh_library_inner(state: &State) -> Result<Value, String> {
             if let Some(entry) = games.get_mut(app) {
                 // A game registered with two accounts (a launch as the other owner registers it
                 // there too): the active account's registration wins, whichever is read last.
-                let active_id = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
+                let active_id = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
                 if acct.id.as_str() != active_id.as_deref().unwrap_or_default() && entry["installed"]["accountId"].as_str().is_some() && entry["installed"]["accountId"].as_str() == active_id.as_deref() {
                     continue;
                 }
@@ -2286,6 +2550,12 @@ fn refresh_library_inner(state: &State) -> Result<Value, String> {
                 }
             }
         }
+    }
+    if !skipped.is_empty() {
+        if skipped.len() == accounts.len() {
+            return Err("no Epic account answered (signed out, or Epic can't be reached)".into());
+        }
+        carry_over_games(&mut games, &previous, &skipped);
     }
     // Games installed by the Epic Games Launcher show up even before they're imported (or
     // before any account is signed in): they're on disk, so they belong in the library.
@@ -2339,12 +2609,34 @@ fn refresh_library_inner(state: &State) -> Result<Value, String> {
         }
     }
     let mut lib = json!({ "games": games.into_values().collect::<Vec<_>>(), "updatedAt": crate::accounts::now() });
-    let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
+    let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
     apply_active_playtime(&mut lib, active.as_deref());
+    // The sizes measured on disk before (update_disk_sizes runs after every refresh and replaces legendary's
+    // manifest sizes with them): put back here, or the library would differ from the last one by every
+    // installed game's size at every refresh, and "nothing changed" never be true (performance review 2026-12-15 #1).
+    let measured: Value = std::fs::read_to_string(state.data_dir.join("disksizes.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+    apply_measured_sizes(&mut lib, &measured);
     let text = serde_json::to_string(&lib).map_err(|e| e.to_string())?;
     crate::sys::write_atomic(state.library_file(), text).map_err(|e| e.to_string())?;
-    log(&format!("library refreshed: {} games", lib["games"].as_array().map_or(0, |g| g.len())));
-    Ok(lib)
+    let changed = !library_same(&previous, &lib);
+    log(&format!("library refreshed: {} games{}", lib["games"].as_array().map_or(0, |g| g.len()), if changed { "" } else { " (unchanged)" }));
+    Ok((lib, changed))
+}
+
+/// Each installed game's size from `disksizes.json` (`path|version` -> bytes on disk), the way
+/// `update_disk_sizes` applies it: only a measured size above 0, and not for a mode or an add-on with its
+/// own entry (they share the base game's folder).
+fn apply_measured_sizes(lib: &mut Value, measured: &Value) {
+    for g in lib["games"].as_array_mut().into_iter().flatten() {
+        if g["launchVia"].is_string() || g["standaloneOf"].is_string() {
+            continue;
+        }
+        let Some(path) = g["installed"]["path"].as_str() else { continue };
+        let key = format!("{}|{}", path, g["installed"]["version"].as_str().unwrap_or_default());
+        if let Some(size) = measured[&key].as_u64().filter(|s| *s > 0) {
+            g["installed"]["size"] = json!(size);
+        }
+    }
 }
 
 /// The first paragraph of Epic's description, at most ~300 characters.
@@ -2359,6 +2651,16 @@ fn short_description(s: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// The game whose saves a Steam entry uses: a mode (Fortnite Festival...) plays its base game.
+fn cloud_app(state: &State, app: &str) -> String {
+    let lib: Value = std::fs::read_to_string(state.library_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    lib["games"]
+        .as_array()
+        .and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app)))
+        .and_then(|g| g["launchVia"].as_str())
+        .unwrap_or(app)
+        .to_string()
+}
 /// "2014-09-11T00:00:00.000Z" -> Unix seconds (UTC date and time).
 pub fn iso_to_unix(s: &str) -> Option<i64> {
     let (date, time) = s.split_once('T').unwrap_or((s, "00:00:00"));
@@ -2502,7 +2804,7 @@ fn resume_launcher_import(state: Arc<State>) {
 fn import_from_launcher(state: &Arc<State>, apps: &[String]) {
     let lib = read_library(state);
     let launcher = egl::scan();
-    let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
+    let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
     for app in apps {
         state.emit("launcher.import", json!({ "appName": app, "state": "importing" }));
         let Some(g) = launcher.iter().find(|g| g["appName"].as_str() == Some(app)) else {
@@ -2515,10 +2817,10 @@ fn import_from_launcher(state: &Arc<State>, apps: &[String]) {
             state.emit("launcher.import", json!({ "appName": app, "state": "error", "message": "Sign in to an Epic account that owns this game first" }));
             continue;
         };
-        let cfg = state.accounts.lock().unwrap().config_dir(&account);
+        let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);
         let dir = g["installLocation"].as_str().unwrap_or_default().to_string();
         let result = {
-            let _guard = state.library_lock.lock().unwrap();
+            let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
             state.legendary.run(&cfg, &["import", app, &dir, "--with-dlcs"])
         };
         match result {
@@ -2532,12 +2834,12 @@ fn import_from_launcher(state: &Arc<State>, apps: &[String]) {
 
 /// Kept installs (orphans.rs) registered with an owning account, the active one first.
 fn import_orphans(state: &Arc<State>, list: &[(String, String, Vec<String>)]) {
-    let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
+    let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
     for (app, dir, owners) in list {
         let account = active.clone().filter(|a| owners.contains(a)).unwrap_or_else(|| owners[0].clone());
-        let cfg = state.accounts.lock().unwrap().config_dir(&account);
+        let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);
         let result = {
-            let _guard = state.library_lock.lock().unwrap();
+            let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
             state.legendary.run(&cfg, &["import", app, dir, "--with-dlcs"])
         };
         match result {
@@ -2556,7 +2858,7 @@ fn import_orphans(state: &Arc<State>, list: &[(String, String, Vec<String>)]) {
 fn owning_account(state: &State, app: &str) -> Option<String> {
     let lib = read_library(state);
     let owners: Vec<String> = lib["games"].as_array().into_iter().flatten().find(|x| x["appName"].as_str() == Some(app)).and_then(|x| x["owners"].as_array()).map(|o| o.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
+    let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
     active.filter(|a| owners.contains(a)).or_else(|| owners.first().cloned())
 }
 
@@ -2685,6 +2987,522 @@ fn start_outside_steam(exe: &std::path::Path, args: &[&str]) -> Result<(), Strin
     let quote = |s: &str| format!("\"{}\"", s.replace('"', ""));
     let line = std::iter::once(quote(&exe.to_string_lossy())).chain(args.iter().map(|a| a.to_string())).collect::<Vec<_>>().join(" ");
     let script = format!("$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{}' }}; exit [int]$r.ReturnValue", line.replace('\'', "''"));
-    let out = crate::sys::hide_window(&mut std::process::Command::new("powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().map_err(|e| format!("couldn't start it: {e}"))?;
+    let out = crate::sys::hide_window(&mut crate::sys::windows_command("powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().map_err(|e| format!("couldn't start it: {e}"))?;
     if out.status.success() { Ok(()) } else { Err(format!("couldn't start it (Windows answered {:?})", out.status.code())) }
+}
+
+/// Puts back the games of accounts that didn't answer this refresh, from the current library file
+/// (entries whose `owners` include the account): a game another account lists keeps its fresh data and
+/// gains the owner, any other keeps its last known entry. Modes are rebuilt by `add_launch_modes`.
+fn carry_over_games(games: &mut BTreeMap<String, Value>, previous: &Value, skipped: &[String]) {
+    for g in previous["games"].as_array().into_iter().flatten() {
+        let Some(app) = g["appName"].as_str() else { continue };
+        if g["launchVia"].is_string() {
+            continue;
+        }
+        let kept: Vec<&String> = skipped.iter().filter(|id| g["owners"].as_array().is_some_and(|o| o.iter().any(|x| x.as_str() == Some(id.as_str())))).collect();
+        if kept.is_empty() {
+            continue;
+        }
+        match games.get_mut(app) {
+            Some(entry) => {
+                if let Some(owners) = entry["owners"].as_array_mut() {
+                    for id in kept {
+                        if !owners.iter().any(|x| x.as_str() == Some(id.as_str())) {
+                            owners.push(json!(id));
+                        }
+                    }
+                }
+                // Installed by the account that didn't answer (two owners, the other one signed out): its
+                // install state and installed DLC / components stay, or the game shows Install until the
+                // account is back.
+                if g["installed"]["accountId"].as_str().is_some_and(|a| skipped.iter().any(|s| s == a)) {
+                    if entry["installed"].is_null() {
+                        entry["installed"] = g["installed"].clone();
+                    }
+                    for d in g["dlcs"].as_array().into_iter().flatten().filter(|d| d["installed"] == json!(true) || d["component"].is_string()) {
+                        if !entry["dlcs"].is_array() {
+                            entry["dlcs"] = json!([]);
+                        }
+                        let list = entry["dlcs"].as_array_mut().unwrap();
+                        match list.iter_mut().find(|x| x["appName"] == d["appName"]) {
+                            Some(x) => {
+                                if d["installed"] == json!(true) && x["installed"] != json!(true) {
+                                    x["installed"] = json!(true);
+                                    x["size"] = d["size"].clone();
+                                }
+                            }
+                            None => list.push(d.clone()),
+                        }
+                    }
+                }
+            }
+            None => {
+                let mut entry = g.clone();
+                entry["owners"] = json!(kept);
+                games.insert(app.to_string(), entry);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod carry_tests {
+    use super::*;
+
+    #[test]
+    fn a_signed_out_accounts_games_stay() {
+        let previous = json!({ "games": [
+            { "appName": "Only", "owners": ["B"], "title": "Old" },
+            { "appName": "Both", "owners": ["A", "B"], "title": "Old both" },
+            { "appName": "Mine", "owners": ["A"] },
+            { "appName": "Mode", "launchVia": "Only", "owners": ["B"] },
+        ]});
+        let mut games = BTreeMap::new();
+        games.insert("Both".to_string(), json!({ "appName": "Both", "owners": ["A"], "title": "Fresh" }));
+        carry_over_games(&mut games, &previous, &["B".to_string()]);
+        assert_eq!(games["Only"]["title"], "Old");
+        assert_eq!(games["Only"]["owners"], json!(["B"]));
+        // the healthy account's fresh data wins, the skipped owner is added
+        assert_eq!(games["Both"]["title"], "Fresh");
+        assert_eq!(games["Both"]["owners"], json!(["A", "B"]));
+        // not the skipped account's: not carried; modes are rebuilt elsewhere
+        assert!(!games.contains_key("Mine") && !games.contains_key("Mode"));
+    }
+
+    #[test]
+    fn the_install_of_a_signed_out_account_stays() {
+        let previous = json!({ "games": [
+            { "appName": "Fortnite", "owners": ["A", "B"], "installed": { "accountId": "B", "path": "D:\\Games\\Fortnite" },
+              "dlcs": [{ "appName": "dlc1", "installed": true, "size": 5 }, { "appName": "sdl:x", "component": "x", "installed": true }] },
+        ]});
+        let mut games = BTreeMap::new();
+        games.insert("Fortnite".to_string(), json!({ "appName": "Fortnite", "owners": ["A"], "installed": null, "dlcs": [{ "appName": "dlc1" }] }));
+        carry_over_games(&mut games, &previous, &["B".to_string()]);
+        assert_eq!(games["Fortnite"]["installed"]["accountId"], "B");
+        assert_eq!(games["Fortnite"]["dlcs"][0]["installed"], true);
+        assert_eq!(games["Fortnite"]["dlcs"][0]["size"], 5);
+        assert_eq!(games["Fortnite"]["dlcs"][1]["appName"], "sdl:x");
+        // the healthy account's own install of the game is not replaced
+        let mut games = BTreeMap::new();
+        games.insert("Fortnite".to_string(), json!({ "appName": "Fortnite", "owners": ["A"], "installed": { "accountId": "A", "path": "E:\\F" } }));
+        carry_over_games(&mut games, &previous, &["B".to_string()]);
+        assert_eq!(games["Fortnite"]["installed"]["accountId"], "A");
+    }
+}
+
+/// Each mode (`launchVia`) gets its base game's install state, size 0 (its files are the base game's).
+/// Returns whether anything changed.
+fn sync_modes_installed(lib: &mut Value) -> bool {
+    let bases: HashMap<String, Value> = lib["games"].as_array().into_iter().flatten().filter(|g| !g["launchVia"].is_string()).filter_map(|g| Some((g["appName"].as_str()?.to_string(), g["installed"].clone()))).collect();
+    let mut changed = false;
+    for g in lib["games"].as_array_mut().into_iter().flatten() {
+        let Some(base) = g["launchVia"].as_str().and_then(|b| bases.get(b)) else { continue };
+        let mut want = base.clone();
+        if want.is_object() {
+            want["size"] = json!(0);
+        }
+        if g["installed"] != want {
+            g["installed"] = want;
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn modes_follow_their_base_games_install() {
+        let mut lib = json!({ "games": [
+            { "appName": "Fortnite", "installed": { "accountId": "A", "path": "D:\\Games\\Fortnite", "size": 95 } },
+            { "appName": "Festival", "launchVia": "Fortnite", "installed": null },
+        ]});
+        assert!(sync_modes_installed(&mut lib));
+        assert_eq!(lib["games"][1]["installed"], json!({ "accountId": "A", "path": "D:\\Games\\Fortnite", "size": 0 }));
+        assert!(!sync_modes_installed(&mut lib));
+        lib["games"][0]["installed"] = Value::Null;
+        assert!(sync_modes_installed(&mut lib));
+        assert!(lib["games"][1]["installed"].is_null());
+    }
+}
+
+/// Where art weener replaces is kept first: `data\art-replaced\<Steam account>` (inside weener's own
+/// folder; the account is digits, as `grid_dir` checks).
+fn art_backup(state: &State, steam_account: &str) -> std::path::PathBuf {
+    art_backup_in(&state.data_dir, steam_account)
+}
+
+fn art_backup_in(data_dir: &std::path::Path, steam_account: &str) -> std::path::PathBuf {
+    let acct: String = steam_account.chars().filter(|c| c.is_ascii_digit()).collect();
+    data_dir.join("art-replaced").join(if acct.is_empty() { "unknown".to_string() } else { acct })
+}
+
+/// `art.pending` (one game, the cache's sidecar, one parse of the shared files for a batch) must give
+/// exactly what the per-game logic gave (performance review 2026-12-15 #2).
+#[cfg(test)]
+mod art_pending_tests {
+    use super::*;
+    use crate::shortcutsvdf::Node;
+
+    const ACCT: &str = "123";
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        data: std::path::PathBuf,
+        grid: std::path::PathBuf,
+        lock: std::sync::Mutex<()>,
+        lib: Value,
+        shortcuts: String,
+        vdf: Vec<u8>,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Fixture {
+            let root = std::env::temp_dir().join(format!("weener-artpend-{tag}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            let data = root.join("data");
+            let grid = root.join("userdata").join(ACCT).join("config").join("grid");
+            std::fs::create_dir_all(data.join("art")).unwrap();
+            std::fs::create_dir_all(&grid).unwrap();
+            art::offline_art_server();
+            Fixture { root, data, grid, lock: std::sync::Mutex::new(()), lib: json!({ "games": [] }), shortcuts: "{}".into(), vdf: Vec::new() }
+        }
+
+        fn env(&self) -> ArtEnv<'_> {
+            ArtEnv { data_dir: &self.data, lock: &self.lock, grid: self.grid.clone(), acct: ACCT.into(), key: None }
+        }
+
+        /// A game whose art is cached (fresh), `bytes` long per picture; returns its game entry and cache record.
+        fn add_game(&mut self, app: &str, app_id: u64, kinds: &[&str], bytes: usize) -> Value {
+            let game = json!({ "appName": app, "title": app, "installed": null, "imageVersions": { "a": 1 } });
+            let mut assets = serde_json::Map::new();
+            for (i, kind) in kinds.iter().enumerate() {
+                let raw: Vec<u8> = (0..bytes).map(|n| ((n * 31 + i * 7 + app_id as usize) % 251) as u8).collect();
+                assets.insert(kind.to_string(), json!({ "fp": art::fingerprint(&raw), "b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw), "ext": "jpg", "crop": null }));
+            }
+            let rec = json!({ "source": "steamgriddb", "assets": assets, "inputs": art::inputs(&game, false), "resolvedAt": crate::accounts::now() });
+            std::fs::write(self.data.join("art").join(format!("{app}.json")), rec.to_string()).unwrap();
+            self.lib["games"].as_array_mut().unwrap().push(game.clone());
+            game
+        }
+
+        /// A picture Steam wrote for the game (`<id>p.jpg` ...), old enough for the memo; returns its fingerprint.
+        fn grid_file(&self, app_id: u64, kind: &str, content: &[u8]) -> String {
+            let suffix = match kind { "capsule" => "p", "hero" => "_hero", "logo" => "_logo", _ => "" };
+            let p = self.grid.join(format!("{app_id}{suffix}.jpg"));
+            std::fs::write(&p, content).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+            art::fingerprint(content)
+        }
+
+        /// Marks every kind of a cached game as applied: its grid files exist and the record matches.
+        fn applied(&mut self, app: &str, app_id: u64) {
+            let rec: Value = serde_json::from_str(&std::fs::read_to_string(self.data.join("art").join(format!("{app}.json"))).unwrap()).unwrap();
+            let mut by = json!({});
+            for (kind, a) in rec["assets"].as_object().unwrap() {
+                if kind == "icon" {
+                    by[kind.as_str()] = json!({ "fp": a["fp"] });
+                    continue;
+                }
+                let content: Vec<u8> = format!("steam wrote {app} {kind}").into_bytes();
+                let file = self.grid_file(app_id, kind, &content);
+                by[kind.as_str()] = json!({ "fp": a["fp"], "file": file, "files": [file], "at": crate::accounts::now() - 7200 });
+            }
+            let mut map: Value = serde_json::from_str(&self.shortcuts).unwrap();
+            map[app] = json!({ "appId": app_id, "artAppliedBy": { ACCT: by } });
+            self.shortcuts = map.to_string();
+        }
+
+        fn set_vdf(&mut self, ids: &[(u64, &str)]) {
+            let entries: Vec<(String, Node)> = ids.iter().enumerate().map(|(i, (id, icon))| (i.to_string(), Node::Map(vec![("appid".into(), Node::Int(*id as u32)), ("AppName".into(), Node::Str(b"x".to_vec())), ("icon".into(), Node::Str(icon.as_bytes().to_vec()))]))).collect();
+            self.vdf = crate::shortcutsvdf::write(&[("shortcuts".to_string(), Node::Map(entries))]);
+        }
+
+        /// Everything `art.pending` answers for each game, the way one call does it (the three shared files
+        /// read per game, the whole cache parsed) or the batch way (read once, the sidecar).
+        fn run(&self, games: &[(String, u64)], batch: bool) -> Vec<Result<Value, String>> {
+            self.run_with(games, batch, batch)
+        }
+
+        /// `shared`: the three files are read once for all games (the batch) or for each game (one call each);
+        /// `lite`: decided from the sidecars, or by parsing each cache whole (the old way).
+        fn run_with(&self, games: &[(String, u64)], shared_files: bool, lite: bool) -> Vec<Result<Value, String>> {
+            // an "adopt" writes shortcuts.json: every run starts from the same file
+            std::fs::write(self.data.join("shortcuts.json"), &self.shortcuts).unwrap();
+            let env = self.env();
+            let read_map = || crate::sys::read_json_or_bak(&self.data.join("shortcuts.json")).unwrap_or(json!({}));
+            let read_vdf = || crate::shortcutsvdf::parse(&self.vdf).ok();
+            let mut shared = (read_map(), read_vdf());
+            games
+                .iter()
+                .map(|(app, id)| {
+                    if !shared_files {
+                        shared = (read_map(), read_vdf());
+                    }
+                    let game = self.lib["games"].as_array().unwrap().iter().find(|g| g["appName"].as_str() == Some(app)).ok_or("unknown game")?;
+                    art_pending_core(&env, game, &mut shared.0, shared.1.as_deref(), app, *id, lite)
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const ALL: [&str; 5] = ["capsule", "header", "hero", "logo", "icon"];
+
+    #[test]
+    fn the_batch_answers_what_each_call_answers() {
+        let mut f = Fixture::new("same");
+        let mut games: Vec<(String, u64)> = Vec::new();
+        // nothing to do: applied and unchanged
+        f.add_game("Done", 1001, &ALL, 300);
+        f.applied("Done", 1001);
+        // new: nothing applied, no files
+        f.add_game("Fresh", 1002, &ALL, 300);
+        // the source's capsule changed since weener applied it
+        f.add_game("Changed", 1003, &ALL, 300);
+        f.applied("Changed", 1003);
+        let mut rec: Value = serde_json::from_str(&std::fs::read_to_string(f.data.join("art").join("Changed.json")).unwrap()).unwrap();
+        rec["assets"]["capsule"]["fp"] = json!("0000000000000000");
+        std::fs::write(f.data.join("art").join("Changed.json"), rec.to_string()).unwrap();
+        // the person set the capsule themselves, and replaced the header's file
+        f.add_game("Theirs", 1004, &ALL, 300);
+        f.applied("Theirs", 1004);
+        f.grid_file(1004, "header", b"the person's own picture");
+        let mut map: Value = serde_json::from_str(&f.shortcuts).unwrap();
+        map["Theirs"]["userArt"] = json!({ ACCT: { "capsule": true } });
+        f.shortcuts = map.to_string();
+        // a kind weener applied that its art no longer has: cleared
+        f.add_game("Dropped", 1005, &["capsule", "header", "hero", "icon"], 300);
+        f.applied("Dropped", 1005);
+        let content = b"steam wrote Dropped logo".to_vec();
+        let file = f.grid_file(1005, "logo", &content);
+        let mut map: Value = serde_json::from_str(&f.shortcuts).unwrap();
+        map["Dropped"]["artAppliedBy"][ACCT]["logo"] = json!({ "fp": "x", "file": file, "files": [file], "at": crate::accounts::now() - 7200 });
+        f.shortcuts = map.to_string();
+        // art noted by an old weener (`art: true`, no record): adopted
+        f.add_game("Old", 1006, &ALL, 300);
+        for k in ["capsule", "header", "hero", "logo"] {
+            f.grid_file(1006, k, format!("old {k}").as_bytes());
+        }
+        let mut map: Value = serde_json::from_str(&f.shortcuts).unwrap();
+        map["Old"] = json!({ "appId": 1006, "art": true });
+        f.shortcuts = map.to_string();
+        // the shortcut's icon: still weener's PNG, and one of the person's own
+        f.add_game("Png", 1007, &ALL, 300);
+        f.applied("Png", 1007);
+        f.add_game("OwnIcon", 1008, &ALL, 300);
+        f.applied("OwnIcon", 1008);
+        f.set_vdf(&[(1007, r"C:\Steam\weener\data\icons\Png.png"), (1008, r"D:\my icons\own.ico")]);
+        for (app, id) in [("Done", 1001), ("Fresh", 1002), ("Changed", 1003), ("Theirs", 1004), ("Dropped", 1005), ("Old", 1006), ("Png", 1007), ("OwnIcon", 1008), ("Nobody", 1009)] {
+            games.push((app.to_string(), id));
+        }
+
+        let each = f.run(&games, false);
+        // the batch's first run has no sidecars (migrated on read), the second uses them
+        for c in std::fs::read_dir(f.data.join("art")).unwrap().flatten() {
+            assert_ne!(c.path().extension().and_then(|e| e.to_str()), Some("meta"), "no sidecar yet");
+        }
+        art::clear_fp_memo();
+        let first = f.run(&games, true);
+        assert_eq!(each, first);
+        let second = f.run(&games, true);
+        assert_eq!(each, second);
+        // sanity: the cases did what they are named for
+        let get = |r: &Vec<Result<Value, String>>, app: &str| r[games.iter().position(|g| g.0 == app).unwrap()].clone();
+        assert!(get(&each, "Done").unwrap()["assets"].as_object().unwrap().is_empty());
+        assert_eq!(get(&each, "Fresh").unwrap()["assets"].as_object().unwrap().len(), 5);
+        assert!(get(&each, "Fresh").unwrap()["assets"]["capsule"]["b64"].as_str().is_some_and(|b| !b.is_empty()));
+        let changed = get(&each, "Changed").unwrap();
+        assert_eq!(changed["assets"].as_object().unwrap().keys().collect::<Vec<_>>(), ["capsule"]);
+        assert!(changed["assets"]["capsule"]["b64"].is_string());
+        let theirs = get(&each, "Theirs").unwrap();
+        assert!(!theirs["assets"].as_object().unwrap().contains_key("capsule") && !theirs["assets"].as_object().unwrap().contains_key("header"));
+        assert_eq!(get(&each, "Dropped").unwrap()["clear"], json!(["logo"]));
+        assert_eq!(get(&each, "Nobody"), Err("unknown game".into()));
+        // sidecars exist now, hold no base64, and the cache file itself still has it
+        let meta = std::fs::read_to_string(f.data.join("art").join("Fresh.meta")).unwrap();
+        assert!(!meta.contains("\"b64\"") && meta.contains("\"fp\""), "{}", &meta[..meta.len().min(400)]);
+        assert!(std::fs::read_to_string(f.data.join("art").join("Fresh.json")).unwrap().contains("b64"));
+    }
+
+    #[test]
+    fn a_changed_cache_is_not_decided_from_an_old_sidecar() {
+        let mut f = Fixture::new("stale");
+        f.add_game("G", 2001, &ALL, 200);
+        f.applied("G", 2001);
+        let games = vec![("G".to_string(), 2001)];
+        assert!(f.run(&games, true)[0].as_ref().unwrap()["assets"].as_object().unwrap().is_empty());
+        // the source's header changed in the cache (another process resolved it): same length, new time
+        std::thread::sleep(Duration::from_millis(30));
+        let path = f.data.join("art").join("G.json");
+        let mut rec: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        rec["assets"]["header"]["fp"] = json!("ffffffffffffffff");
+        std::fs::write(&path, rec.to_string()).unwrap();
+        let after = f.run(&games, true);
+        assert_eq!(after, f.run(&games, false));
+        assert_eq!(after[0].as_ref().unwrap()["assets"].as_object().unwrap().keys().collect::<Vec<_>>(), ["header"]);
+        // an unreadable sidecar is just rebuilt
+        std::fs::write(path.with_extension("meta"), b"{ not json").unwrap();
+        assert_eq!(f.run(&games, true), after);
+        // a cache that is gone but for its sidecar isn't decided from it
+        std::fs::remove_file(&path).unwrap();
+        assert!(art::cached_meta(&path).is_none());
+    }
+
+    #[test]
+    fn unchanged_files_are_not_read_twice() {
+        let f = Fixture::new("memo");
+        let p = f.grid.join("1p.jpg");
+        std::fs::write(&p, b"abcdef").unwrap();
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        let g1 = art::grid_files_for_test(&f.grid, 1, "capsule");
+        assert_eq!(g1[0].1, art::fingerprint(b"abcdef"));
+        // the same size and time with other bytes is what the memo cannot see: nothing else would be, so the
+        // memo is kept only for files with an age (the rewrite below is new, so it is read)
+        std::fs::write(&p, b"ghijkl").unwrap();
+        let g2 = art::grid_files_for_test(&f.grid, 1, "capsule");
+        assert_eq!(g2[0].1, art::fingerprint(b"ghijkl"));
+        std::fs::write(&p, b"mnopqrs").unwrap();
+        assert_eq!(art::grid_files_for_test(&f.grid, 1, "capsule")[0].1, art::fingerprint(b"mnopqrs"));
+    }
+
+    /// Timing for the report: 213 games with caches of Steam's real size (about 1.6 MB of base64 each) and
+    /// the real shared files, one call per game against one batch. `cargo test --release -p epicd
+    /// art_pending_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn art_pending_timing() {
+        let mut f = Fixture::new("timing");
+        let mut games = Vec::new();
+        let mut shortcuts = serde_json::Map::new();
+        let mut vdf_ids: Vec<(u64, String)> = Vec::new();
+        for i in 0..213u64 {
+            let app = format!("Game{i:03}");
+            let id = 3_000_000_000 + i;
+            f.add_game(&app, id, &ALL, 1_200_000 / 5);
+            f.applied(&app, id);
+            // the library entry carries what Epic gives (about 1 KB)
+            f.lib["games"][i as usize]["description"] = json!("x".repeat(800));
+            let m: Value = serde_json::from_str(&f.shortcuts).unwrap();
+            shortcuts.insert(app.clone(), m[&app].clone());
+            // what the UI keeps in shortcuts.json per game (about 650 bytes)
+            shortcuts.get_mut(&app).unwrap().as_object_mut().unwrap().insert("pad".into(), json!("y".repeat(500)));
+            vdf_ids.push((id, format!("C:\\Steam\\weener\\data\\icons\\{app}.ico")));
+            games.push((app, id));
+        }
+        f.shortcuts = Value::Object(shortcuts).to_string();
+        let ids: Vec<(u64, &str)> = vdf_ids.iter().map(|(i, s)| (*i, s.as_str())).collect();
+        f.set_vdf(&ids);
+        let time = |label: &str, f: &dyn Fn() -> Vec<Result<Value, String>>| {
+            let t = std::time::Instant::now();
+            let r = f();
+            eprintln!("{label}: {:?}", t.elapsed());
+            r
+        };
+        // (every row warm in the OS file cache; the CDP round trip of each call is not in any of them)
+        art::clear_fp_memo();
+        let each = time("A. 213 calls, 3 shared files read per call, whole cache parsed per call, no fingerprint memo (the old logic, new code)", &|| {
+            art::clear_fp_memo();
+            f.run_with(&games, false, false)
+        });
+        let first = time("B. batch, first run (sidecars built: every cache parsed once)", &|| {
+            art::clear_fp_memo();
+            f.run_with(&games, true, true)
+        });
+        let single = time("C. 213 single art.pending calls as shipped (sidecars, memo, 3 files per call)", &|| f.run_with(&games, false, true));
+        let again = time("D. art.pendingAll, later syncs (sidecars, memo, files read once)", &|| f.run_with(&games, true, true));
+        assert_eq!(each, first);
+        assert_eq!(each, single);
+        assert_eq!(each, again);
+    }
+}
+
+#[cfg(test)]
+mod refresh_emit_tests {
+    use super::*;
+
+    fn lib(updated: u64) -> Value {
+        json!({ "updatedAt": updated, "games": [
+            { "appName": "Fortnite", "title": "Fortnite", "owners": ["a", "b"], "installed": { "accountId": "a", "version": "1.0", "size": 5 }, "epicPlaytime": 100, "latestVersion": "1.0" },
+            { "appName": "Rocket", "title": "Rocket League", "owners": ["a"], "installed": null },
+        ] })
+    }
+
+    #[test]
+    fn two_refreshes_with_nothing_new_emit_nothing() {
+        // the 10-minute refreshes of 2026-12-15's measurement: identical but for updatedAt
+        let (first, second) = (lib(1000), lib(1600));
+        assert!(library_same(&first, &second));
+        // the timer's refresh (quiet): no library.changed, only the light end-of-refresh event
+        let events = refresh_events(true, !library_same(&first, &second), &second);
+        assert_eq!(events.iter().map(|e| e.0).collect::<Vec<_>>(), ["library.refreshed"]);
+        assert_eq!(events[0].1, json!({ "changed": false, "updatedAt": 1600 }));
+        // a refresh that announced itself ends with library.changed so the settings page's button comes back
+        let loud = refresh_events(false, false, &second);
+        assert_eq!(loud.iter().map(|e| e.0).collect::<Vec<_>>(), ["library.changed", "library.refreshed"]);
+    }
+
+    /// What a refresh really builds: legendary's manifest sizes and modes copied from their base game with size 0,
+    /// against the library the last refresh left after `update_disk_sizes` put the measured sizes in.
+    #[test]
+    fn disk_sizes_do_not_make_every_refresh_a_change() {
+        let game = |size: u64| json!({ "appName": "Fortnite", "title": "Fortnite", "owners": ["a"], "installed": { "accountId": "a", "path": "D:\\Games\\Fortnite", "version": "1.0", "size": size } });
+        let mode = |size: u64| json!({ "appName": "Festival", "title": "Festival", "launchVia": "Fortnite", "installed": { "accountId": "a", "path": "D:\\Games\\Fortnite", "version": "1.0", "size": size } });
+        let other = json!({ "appName": "Rocket", "title": "Rocket", "owners": ["a"], "installed": null });
+        let measured = json!({ "D:\\Games\\Fortnite|1.0": 123_456_789u64 });
+        // last refresh + update_disk_sizes: measured size on the game, 0 on the mode
+        let previous = json!({ "updatedAt": 1, "games": [game(123_456_789), mode(0), other.clone()] });
+        // this refresh: legendary's size (95 GB manifest), the mode's copy with size 0
+        let mut fresh = json!({ "updatedAt": 600, "games": [game(95_000_000_000), mode(0), other] });
+        assert!(!library_same(&previous, &fresh), "without the measured sizes it is a change every time");
+        apply_measured_sizes(&mut fresh, &measured);
+        assert!(library_same(&previous, &fresh));
+        // an update (a new version, nothing measured for it yet) is a change
+        fresh["games"][0]["installed"]["version"] = json!("1.1");
+        apply_measured_sizes(&mut fresh, &measured);
+        assert!(!library_same(&previous, &fresh));
+        // a measured 0 is not applied (update_disk_sizes skips it too)
+        let mut zero = json!({ "games": [game(7)] });
+        apply_measured_sizes(&mut zero, &json!({ "D:\\Games\\Fortnite|1.0": 0 }));
+        assert_eq!(zero["games"][0]["installed"]["size"], 7);
+    }
+
+    #[test]
+    fn real_changes_are_emitted() {
+        let base = lib(1000);
+        let mut changes: Vec<Value> = Vec::new();
+        let mut v = lib(2000);
+        v["games"][1]["installed"] = json!({ "accountId": "a", "version": "2.0", "size": 9 }); // an install
+        changes.push(v);
+        let mut v = lib(2000);
+        v["games"][0]["epicPlaytime"] = json!(160); // playtime
+        changes.push(v);
+        let mut v = lib(2000);
+        v["games"][0]["owners"].as_array_mut().unwrap().push(json!("c")); // owners
+        changes.push(v);
+        let mut v = lib(2000);
+        v["games"][0]["latestVersion"] = json!("1.1"); // an update came out
+        changes.push(v);
+        let mut v = lib(2000);
+        v["games"].as_array_mut().unwrap().pop(); // a game left
+        changes.push(v);
+        let mut v = lib(2000);
+        v["accounts"] = json!(["a"]); // anything else at the top
+        changes.push(v);
+        for c in changes {
+            assert!(!library_same(&base, &c), "{c}");
+            let events = refresh_events(true, true, &c);
+            assert_eq!(events.iter().map(|e| e.0).collect::<Vec<_>>(), ["library.changed", "library.refreshed"]);
+            assert_eq!(events[0].1, c);
+        }
+        // a first run with no library file yet
+        assert!(!library_same(&json!({ "games": [], "updatedAt": 0 }), &lib(5)));
+    }
 }

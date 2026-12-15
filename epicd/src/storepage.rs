@@ -344,8 +344,11 @@ fn find_new_games(state: &Arc<State>, page_url: &str, page_title: &str) -> Vec<S
         if i > 0 {
             std::thread::sleep(Duration::from_secs(4));
         }
-        let Ok(lib) = crate::rpc::refresh_library(state) else { continue };
-        state.emit("library.changed", lib.clone());
+        let Ok((lib, changed)) = crate::rpc::refresh_library_diff(state) else { continue };
+        if changed {
+            // (performance review 2026-12-15: a refresh that found nothing new emits nothing)
+            state.emit("library.changed", lib.clone());
+        }
         new = names(&lib).into_iter().filter(|(a, installed)| !installed && !before.contains(a)).map(|(a, _)| a).collect();
         if !new.is_empty() {
             break;
@@ -389,7 +392,8 @@ pub fn start(state: Arc<State>) {
         // Per page address: the bar's contents (worked out once).
         let mut infos: HashMap<String, Option<Value>> = HashMap::new();
         // Per page address: the other store's price (null: the game isn't there).
-        let mut prices: HashMap<String, Value> = HashMap::new();
+        // (a "not there" answer is kept ten minutes, not for the whole run: it can be a failed lookup; review 2026-12-15)
+        let mut prices: HashMap<String, (std::time::Instant, Value)> = HashMap::new();
         let mut tick: u64 = 0;
         loop {
             std::thread::sleep(Duration::from_millis(500));
@@ -403,7 +407,7 @@ pub fn start(state: Arc<State>) {
                 let kind = t["type"].as_str().unwrap_or_default();
                 // A Steam store page: the Epic Games Store's price for the same game (once per address).
                 if is_steam_app(url) && kind == "page" && tick % 3 == 0 {
-                    let entry = prices.get(url).cloned();
+                    let entry = prices.get(url).filter(|(at, v)| !v.is_null() || at.elapsed() < Duration::from_secs(600)).map(|(_, v)| v.clone());
                     if entry.as_ref().is_some_and(|v| v.is_null()) {
                         continue; // not on the Epic store
                     }
@@ -419,7 +423,7 @@ pub fn start(state: Arc<State>) {
                                 v["name"] = json!(name);
                             }
                             if !name.is_empty() {
-                                prices.insert(url.to_string(), v.clone());
+                                prices.insert(url.to_string(), (std::time::Instant::now(), v.clone()));
                             }
                             v
                         }
@@ -456,7 +460,14 @@ pub fn start(state: Arc<State>) {
                     // An Epic product page: the Steam price and reviews of the same game.
                     if kind == "page" && slug_of(url).is_some() {
                         let title = t["title"].as_str().unwrap_or_default().split(" | ").next().unwrap_or_default().trim().to_string();
-                        let info = prices.entry(url.to_string()).or_insert_with(|| crate::prices::steam_for(&title)).clone();
+                        let info = match prices.get(url).filter(|(at, v)| !v.is_null() || at.elapsed() < Duration::from_secs(600)) {
+                            Some((_, v)) => v.clone(),
+                            None => {
+                                let v = crate::prices::steam_for(&title);
+                                prices.insert(url.to_string(), (std::time::Instant::now(), v.clone()));
+                                v
+                            }
+                        };
                         if !info.is_null() {
                             eval(&state, session, &format!("{STEAM_ON_EPIC}({info})"));
                         }

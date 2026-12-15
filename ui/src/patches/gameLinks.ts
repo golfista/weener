@@ -16,6 +16,7 @@ import { currentPath, openInSteamBrowser } from '../steam/router';
 import { propertiesScope } from './properties';
 import { epicDlcById } from '../epic/dlc';
 import { onSteamTwins, steamTwinOf } from '../epic/news';
+import { steamTooltip } from '../steam/restart';
 import { PLATFORM_LOGO_PATHS } from '../epic/logo';
 
 /** The Steam store page of an Epic game's Steam version (its "twin"), in Steam's own store. */
@@ -35,7 +36,8 @@ const answers = new Map<string, Promise<EpicLinks | null>>();
 function linksFor(appName: string): Promise<EpicLinks | null> {
   let p = answers.get(appName);
   if (!p) {
-    p = call('games.links', { appName }, 30000).catch(() => null);
+    // a failed answer isn't kept: the next visit asks again (review 2026-12-15)
+    p = call('games.links', { appName }, 30000).catch(() => (answers.delete(appName), null));
     answers.set(appName, p);
   }
   return p;
@@ -71,7 +73,7 @@ function EpicLinkRow(props: { type: any; steamProps: any; appName: string; appId
     if (known.has(props.appName)) return;
     let live = true;
     linksFor(props.appName).then((l) => {
-      known.set(props.appName, l);
+      if (l) known.set(props.appName, l);
       if (live) bump((n: number) => n + 1);
     });
     return () => {
@@ -112,9 +114,9 @@ export function openEpicDlcStore(appId: number) {
 export const dlcStorePatch: JsxPatch = {
   id: 'epic-dlc-store',
   apply(type, props, key, create) {
-    if (!props) return;
+    if (!props || !props.secondaryAction || !props.primaryAction) return;
     const sectionLabel = loc('#AppDetails_SectionTitle_DLC', 'DLC');
-    if (props.secondaryAction && props.primaryAction && props.label === sectionLabel) {
+    if (props.label === sectionLabel) {
       const m = /^\/library\/app\/(\d+)/.exec(currentPath());
       const appId = m ? Number(m[1]) : 0;
       if (!appId || !isEpicApp(appId)) return;
@@ -168,42 +170,56 @@ export const dlcLinkPatch: JsxPatch = {
 };
 
 /**
- * Steam's Developer line on an Epic game's page (`{ association: 'developer', data, label }`): a
- * small Steam logo after the name, "View on Steam", when the game is also on Steam (user,
- * 2026-12-15: "a view on steam button next to the developer name, it can be a steam icon"). The
- * component has no app id: the open game page's is used.
+ * Steam's Developer and Publisher lines on an Epic game's page (`{ association, data, label }`): a
+ * small Steam logo after the names, "View on Steam", opening that company on Steam's store, as
+ * Steam's own game pages link them (user, 2026-12-15: "a view on steam button next to the developer
+ * name, it can be a steam icon", "also for the publisher", "center the icon and style the button like
+ * a steam hover"): Steam's own tooltip, and Steam's icon-button hover. Only for games that are also on
+ * Steam. The component has no app id: the open game page's is used.
  */
+const ASSOCIATION_KEY: Record<string, string> = { developer: 'rgDevelopers', publisher: 'rgPublishers' };
 export const steamTwinDeveloperPatch: JsxPatch = {
   id: 'epic-steam-twin-developer',
   apply(type, props, key, create) {
-    if (!props || props.association !== 'developer' || !('data' in props) || ours.has(props)) return;
+    if (!props || !ASSOCIATION_KEY[props.association] || !('data' in props) || ours.has(props)) return;
     const m = /^\/library\/app\/(\d+)/.exec(currentPath());
     const appId = m ? Number(m[1]) : 0;
-    if (!appId || !isEpicApp(appId)) return;
-    const twin = steamTwinOf(appId);
-    if (!twin) return;
+    if (!appId || !isEpicApp(appId) || !steamTwinOf(appId)) return;
+    const names: string[] = ((props.data && props.data[ASSOCIATION_KEY[props.association]]) || []).map((x: any) => x && x.strName).filter((n: any) => typeof n === 'string' && n);
+    if (!names.length) return;
+    const url = `https://store.steampowered.com/search/?${props.association}=${encodeURIComponent(names[0])}`;
     const copy = { ...props };
     ours.add(copy);
-    const icon = create(
+    const button = create(
       'button',
       {
         type: 'button',
-        title: 'View on Steam',
         'aria-label': 'View on Steam',
         className: 'weener-view-on-steam',
         onClick: (e: any) => {
           e.preventDefault();
           e.stopPropagation();
-          openInSteamBrowser(steamStoreUrl(twin));
+          openInSteamBrowser(url);
         },
-        style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginLeft: 6, padding: 2, width: 20, height: 20, border: 0, borderRadius: 2, background: 'transparent', color: 'inherit', opacity: 0.6, cursor: 'pointer', flex: '0 0 auto' },
-        onMouseEnter: (e: any) => (e.currentTarget.style.opacity = '1'),
-        onMouseLeave: (e: any) => (e.currentTarget.style.opacity = '0.6'),
-        children: create('svg', { viewBox: '0 0 24 24', width: 14, height: 14, 'aria-hidden': true, children: create('path', { d: PLATFORM_LOGO_PATHS.steam, fill: 'currentColor' }) }),
+        onMouseEnter: (e: any) => {
+          e.currentTarget.style.background = 'rgba(103, 112, 123, 0.5)';
+          e.currentTarget.style.color = '#ffffff';
+        },
+        onMouseLeave: (e: any) => {
+          e.currentTarget.style.background = 'transparent';
+          e.currentTarget.style.color = '#8b929a';
+        },
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '-4px 0 -4px 6px', padding: 0, width: 22, height: 22, border: 0, borderRadius: 2, background: 'transparent', color: '#8b929a', cursor: 'pointer', flex: '0 0 auto', transition: 'background 0.15s, color 0.15s' },
+        children: create('svg', { viewBox: '0 0 24 24', width: 14, height: 14, 'aria-hidden': true, style: { display: 'block' }, children: create('path', { d: PLATFORM_LOGO_PATHS.steam, fill: 'currentColor' }) }),
       },
-      'steam',
+      'b',
     );
-    return create('div', { style: { display: 'flex', alignItems: 'center' }, children: [create(type, copy, 'row'), icon] }, key);
+    const Tip = steamTooltip();
+    const icon = Tip ? create(Tip, { toolTipContent: 'View on Steam', direction: 'top', children: button }, 'steam') : create('span', { title: 'View on Steam', style: { display: 'flex' }, children: button }, 'steam');
+    // the row and the icon side by side, the icon centred on the text: Steam's row has an 8 px gap
+    // under it, which moves to the pair (centred with it, the icon sat 4 px low)
+    const css = create('style', { children: '.weener-association-row > :first-child { margin-bottom: 0 !important; }' }, 'css');
+    return create('div', { className: 'weener-association-row', style: { display: 'flex', alignItems: 'center', marginBottom: 8 }, children: [create(type, copy, 'row'), icon, css] }, key);
   },
 };
 const ours = new WeakSet<object>();

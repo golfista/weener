@@ -28,7 +28,8 @@ pub fn pending(cfg: &Path, app: &str) -> Option<Prereq> {
         return None;
     }
     let install = PathBuf::from(game["install_path"].as_str()?);
-    let rel = info["path"].as_str().filter(|p| !p.is_empty())?;
+    // inside the game's folder only: no `..`, no absolute path or drive (the file runs elevated)
+    let rel = info["path"].as_str().filter(|p| !p.is_empty() && !p.contains(':') && !p.starts_with(['/', '\\']) && !p.split(['/', '\\']).any(|c| c == ".."))?;
     // The Epic Games Launcher installed this copy: it ran the prerequisites already.
     if launcher_installed(app, &install) {
         mark_installed(cfg, app);

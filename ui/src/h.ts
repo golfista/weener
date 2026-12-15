@@ -19,3 +19,7 @@ export function useEffect(fn: () => void | (() => void), deps?: any[]) {
 export function useContext<T>(c: any): T {
   return steamReact().useContext(c);
 }
+
+export function useRef<T>(initial: T): { current: T } {
+  return steamReact().useRef(initial);
+}

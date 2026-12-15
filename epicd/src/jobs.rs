@@ -59,6 +59,10 @@ pub struct Job {
     /// game files on local network from device"), while they are (lan.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lan_peer: Option<String>,
+    /// Bytes this job copied from another PC on the local network: counted in its total like Steam's
+    /// own local transfers (the whole game, not only what legendary downloads after).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub lan_bytes: u64,
     /// An update: the installed build it started from (Steam's "Update Failed" applies only while
     /// that build is still installed).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +92,10 @@ pub struct Job {
     /// the backoff).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub net_progress: u64,
+    /// Steam's "Launch when Complete" (Downloads, `SetLaunchOnUpdateComplete`): the UI starts the game
+    /// through Steam when this job is done, then clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launch_when_complete: bool,
     #[serde(skip)]
     pid: Option<u32>,
 }
@@ -115,9 +123,68 @@ pub fn net_retry_after(n: u32) -> u64 {
 pub struct Queue {
     pub jobs: Vec<Job>,
     next_id: u64,
+    /// Steam's "Allow downloads during gameplay" (global setting and the running games' own choice) says
+    /// no while a game runs: nothing that downloads starts, and what was running went back to `queued`
+    /// (not `paused`: the person's own pauses are never touched, so letting go can't undo them).
+    hold: bool,
+    /// The person pressed Resume / Download now while held: downloads run anyway until the set of
+    /// running games changes.
+    released: bool,
+    /// The running games the hold was worked out for.
+    hold_key: String,
+}
+
+/// A job that downloads (what Steam's "allow downloads during gameplay" is about); moves, uninstalls
+/// and the like are disk work.
+fn is_download(j: &Job) -> bool {
+    matches!(j.kind.as_str(), "install" | "update" | "repair")
 }
 
 impl Queue {
+    /// True while downloads are held back for a running game.
+    pub fn gate(&self) -> bool {
+        self.hold && !self.released
+    }
+
+    /// A game started or stopped (or a setting changed): `blocked` = a running game doesn't allow
+    /// downloads, `key` names the running set. Returns the processes of the downloads that were
+    /// running, which go back to `queued` and have to be stopped by the caller.
+    pub fn set_gameplay(&mut self, blocked: bool, key: &str) -> Vec<u32> {
+        if key != self.hold_key {
+            self.hold_key = key.to_string();
+            self.released = false;
+        }
+        self.hold = blocked;
+        let mut pids = Vec::new();
+        if self.gate() {
+            for j in self.jobs.iter_mut().filter(|j| is_download(j) && j.state == "running") {
+                j.state = "queued".into();
+                j.net_bps = 0;
+                j.disk_bps = 0;
+                pids.extend(j.pid.take());
+            }
+        }
+        pids
+    }
+
+    /// The person asked for the downloads anyway. True when that lifted a hold.
+    pub fn release_hold(&mut self) -> bool {
+        let was = self.gate();
+        if self.hold {
+            self.released = true;
+        }
+        was
+    }
+
+    /// The next job the worker may start: the first queued one, skipping downloads while held.
+    pub fn next_to_start(&self) -> Option<u64> {
+        if self.jobs.iter().any(|j| j.state == "running") {
+            return None;
+        }
+        let gate = self.gate();
+        self.jobs.iter().find(|j| j.state == "queued" && !(gate && is_download(j))).map(|j| j.id)
+    }
+
     pub fn add(&mut self, mut job: Job) -> u64 {
         self.next_id += 1;
         job.id = self.next_id;
@@ -181,6 +248,7 @@ pub fn new_job(app_name: &str, title: &str, app_id: u64, account: &str, kind: &s
         started_at: 0,
         finished_at: 0,
         lan_peer: None,
+        lan_bytes: 0,
         from_version: None,
         phase: String::new(),
         pid: None,
@@ -191,21 +259,32 @@ pub fn new_job(app_name: &str, title: &str, app_id: u64, account: &str, kind: &s
         net_retries: 0,
         retry_at: 0,
         net_progress: 0,
+        launch_when_complete: false,
     }
 }
 
 /// True while a download, update or repair is running (background lookups wait for it).
 pub fn busy(state: &State) -> bool {
-    state.jobs.lock().unwrap().jobs.iter().any(|j| j.state == "running")
+    state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().any(|j| j.state == "running")
 }
 
 pub fn snapshot(state: &State) -> Value {
-    json!({ "jobs": state.jobs.lock().unwrap().jobs })
+    let q = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    // `hold`: queued downloads are waiting for a running game to close (Steam's Downloads shows them paused)
+    json!({ "jobs": q.jobs, "hold": q.gate() })
 }
 
+/// Tells Steam's Downloads page and saves the finished list (Completed).
 pub(crate) fn publish(state: &State) {
     state.emit("downloads.state", snapshot(state));
     save_history(state);
+}
+
+/// A progress tick (about twice a second during a download): tells the page, and leaves the finished
+/// list alone, which only a job finishing, failing or changing state can change: `publish` does that
+/// (performance review 2026-12-15 #3: each tick cloned and serialised the finished jobs for nothing).
+pub(crate) fn publish_progress(state: &State) {
+    state.emit("downloads.state", snapshot(state));
 }
 
 /// Finished and failed downloads stay in Steam's Downloads page (Completed) until the person
@@ -215,15 +294,21 @@ fn history_file(state: &State) -> std::path::PathBuf {
     state.data_dir.join("downloads.json")
 }
 fn save_history(state: &State) {
-    let done: Vec<Job> = state.jobs.lock().unwrap().jobs.iter().filter(|j| j.state == "done" || j.state == "error").cloned().collect();
+    let done: Vec<Job> = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().filter(|j| j.state == "done" || j.state == "error").cloned().collect();
     let keep = &done[done.len().saturating_sub(HISTORY_MAX)..];
     if let Ok(t) = serde_json::to_string(keep) {
-        let _ = crate::sys::write_atomic(history_file(state), t);
+        // Written only when the finished list changed: this runs at every progress tick (about twice a
+        // second for a whole download), each time with a sync to disk (review 2026-12-15 nit).
+        static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != t && crate::sys::write_atomic(history_file(state), &t).is_ok() {
+            *last = t;
+        }
     }
 }
 fn load_history(state: &State) {
     let Some(list) = std::fs::read_to_string(history_file(state)).ok().and_then(|t| serde_json::from_str::<Vec<Job>>(&t).ok()) else { return };
-    let mut q = state.jobs.lock().unwrap();
+    let mut q = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
     for mut j in list {
         if q.jobs.iter().any(|x| x.app_name == j.app_name) {
             continue;
@@ -245,10 +330,7 @@ pub fn start_worker(state: Arc<State>) {
             retry_when_room(&state);
             retry_when_due(&state);
         }
-        let next = {
-            let q = state.jobs.lock().unwrap();
-            if q.jobs.iter().any(|j| j.state == "running") { None } else { q.jobs.iter().find(|j| j.state == "queued").map(|j| j.id) }
-        };
+        let next = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).next_to_start();
         match next {
             Some(id) => run_job(&state, id),
             None => std::thread::sleep(Duration::from_millis(500)),
@@ -257,7 +339,7 @@ pub fn start_worker(state: Arc<State>) {
 }
 
 pub(crate) fn with_job<R>(state: &State, id: u64, f: impl FnOnce(&mut Job) -> R) -> Option<R> {
-    state.jobs.lock().unwrap().jobs.iter_mut().find(|j| j.id == id).map(f)
+    state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter_mut().find(|j| j.id == id).map(f)
 }
 
 fn run_job(state: &Arc<State>, id: u64) {
@@ -276,7 +358,7 @@ fn run_job(state: &Arc<State>, id: u64) {
     publish(state);
     log(&format!("job {} {} {} started", job.id, job.kind, job.app_name));
 
-    let cfg = state.accounts.lock().unwrap().config_dir(&job.account);
+    let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&job.account);
     let installed = crate::rpc::read_library(state)["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(job.app_name.as_str()))).map(|g| g["installed"].clone()).unwrap_or(Value::Null);
     if job.kind == "update" {
         let from = installed["version"].as_str().map(str::to_string);
@@ -404,8 +486,9 @@ fn run_job(state: &Arc<State>, id: u64) {
             args.extend(["move".into(), job.app_name.clone(), base.clone()]);
             if drive(&src) != drive(&dest) {
                 // legendary moves only within a drive: copy here (with progress), then tell it.
+                // copy_dir removes a half copy itself, and never a folder that was there before the
+                // job (review 2026-12-15 B1: a failed move deleted the folder it collided with).
                 if let Err(e) = copy_dir(state, id, &src, &dest, job.total_bytes.max(1)) {
-                    let _ = std::fs::remove_dir_all(&dest);
                     with_job(state, id, |j| (j.state = "error".into(), j.error = Some(format!("couldn't copy the game: {e}"))));
                     publish(state);
                     return;
@@ -435,7 +518,7 @@ fn run_job(state: &Arc<State>, id: u64) {
         }
     }
     let _stop_pre = StopPre(pre.clone());
-    let mut run = match run_legendary(state, id, &args, &cfg, (0, 0)) {
+    let mut run = match run_legendary(state, id, &args, &cfg, with_job(state, id, |j| (j.lan_bytes, j.lan_bytes)).unwrap_or((0, 0))) {
         Ok(r) => r,
         Err(e) => {
             with_job(state, id, |j| (j.state = "error".into(), j.error = Some(e)));
@@ -453,7 +536,7 @@ fn run_job(state: &Arc<State>, id: u64) {
         // An add-on with its own library entry (Unreal Editor for Fortnite) is its own app: its own
         // update, on its own row (user, 2026-12-09: "uefn should be separate").
         for (app, app_id, title) in standalone {
-            state.jobs.lock().unwrap().add(new_job(&app, &title, app_id, &job.account, "update", None));
+            state.jobs.lock().unwrap_or_else(|e| e.into_inner()).add(new_job(&app, &title, app_id, &job.account, "update", None));
             log(&format!("job {id}: {app} queued for its own update"));
         }
         for addon in dlcs {
@@ -504,7 +587,8 @@ fn run_job(state: &Arc<State>, id: u64) {
         publish(state);
         return;
     }
-    let paused = with_job(state, id, |j| j.state == "paused").unwrap_or(false);
+    // paused by the person, or put back in the queue because a running game holds downloads back
+    let paused = with_job(state, id, |j| j.state == "paused" || j.state == "queued").unwrap_or(false);
     if paused {
         log(&format!("job {id} paused"));
     } else {
@@ -633,7 +717,7 @@ fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::
     let child = crate::sys::hide_window(&mut Command::new(&state.legendary.exe))
         .args(args)
         .env("LEGENDARY_CONFIG_PATH", cfg)
-        .envs(crate::legendary::test_proxy(cfg))
+        .envs(download_env(state, id, cfg))
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
         .env("PYTHONUNBUFFERED", "1")
@@ -657,7 +741,7 @@ fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::
             for raw in BufReader::new(out).split(10u8).map_while(Result::ok) {
                 let line = String::from_utf8_lossy(&raw).trim().to_string();
                 if line.starts_with("! Failure:") {
-                    failures.lock().unwrap().push(line.trim_start_matches("! Failure:").trim().to_string());
+                    failures.lock().unwrap_or_else(|e| e.into_inner()).push(line.trim_start_matches("! Failure:").trim().to_string());
                 }
             }
         })
@@ -716,7 +800,7 @@ fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::
                 }
             });
             if last_publish.elapsed() >= Duration::from_millis(500) {
-                publish(state);
+                publish_progress(state);
                 last_publish = std::time::Instant::now();
             }
         }
@@ -726,7 +810,7 @@ fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::
         let _ = t.join();
     }
     drop(reserve);
-    let failures = std::mem::take(&mut *failures.lock().unwrap());
+    let failures = std::mem::take(&mut *failures.lock().unwrap_or_else(|e| e.into_inner()));
     if !failures.is_empty() {
         log(&format!("job {id}: legendary refused: {}", failures.join(" | ")));
         last_err = failures.join("; ");
@@ -759,7 +843,7 @@ fn out_of_space(state: &State, id: u64, need: u64, msg: String) {
 fn retry_when_due(state: &State) {
     let now = crate::accounts::now();
     let mut changed = false;
-    for j in state.jobs.lock().unwrap().jobs.iter_mut() {
+    for j in state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter_mut() {
         if j.state == "paused" && j.error_code == ERR_NO_CONNECTION && j.retry_at <= now {
             log(&format!("network: trying {} again (attempt {})", j.app_name, j.net_retries + 1));
             j.state = "queued".into();
@@ -776,7 +860,7 @@ fn retry_when_due(state: &State) {
 
 /// Jobs waiting for disk space start again once their drive has the room.
 fn retry_when_room(state: &State) {
-    let waiting: Vec<(u64, u64, String, String)> = state.jobs.lock().unwrap().jobs.iter().filter(|j| j.state == "paused" && j.error_code == crate::space::ERR_DISK_FULL).filter_map(|j| Some((j.id, j.space_needed, j.space_dir.clone()?, j.app_name.clone()))).collect();
+    let waiting: Vec<(u64, u64, String, String)> = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().filter(|j| j.state == "paused" && j.error_code == crate::space::ERR_DISK_FULL).filter_map(|j| Some((j.id, j.space_needed, j.space_dir.clone()?, j.app_name.clone()))).collect();
     let mut changed = false;
     for (id, need, dir, app) in waiting {
         let free = crate::space::free(state, std::path::Path::new(&dir));
@@ -798,11 +882,34 @@ fn retry_when_room(state: &State) {
 
 /// Copies a game folder to another drive, updating the job's progress (bytes written).
 fn copy_dir(state: &Arc<State>, id: u64, src: &std::path::Path, dest: &std::path::Path, total: u64) -> std::io::Result<()> {
+    let mut last = std::time::Instant::now();
+    let done = copy_tree(src, dest, &mut |done| {
+        if last.elapsed() >= Duration::from_millis(500) {
+            with_job(state, id, |j| (j.written_bytes = done, j.downloaded_bytes = done, j.percent = (done as f64 * 100.0 / total as f64).min(99.0)));
+            publish_progress(state);
+            last = std::time::Instant::now();
+        }
+    })?;
+    with_job(state, id, |j| (j.written_bytes = done, j.downloaded_bytes = done));
+    Ok(())
+}
+
+/// The copy itself. A destination that already exists is refused and left alone; a copy that fails
+/// halfway removes only what this call created (review 2026-12-15 B1: the caller used to delete the
+/// folder that was already there). Returns the bytes copied.
+fn copy_tree(src: &std::path::Path, dest: &std::path::Path, progress: &mut dyn FnMut(u64)) -> std::io::Result<u64> {
     if dest.exists() {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", dest.display())));
     }
+    let r = copy_tree_into(src, dest, progress);
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    r
+}
+
+fn copy_tree_into(src: &std::path::Path, dest: &std::path::Path, progress: &mut dyn FnMut(u64)) -> std::io::Result<u64> {
     let mut done: u64 = 0;
-    let mut last = std::time::Instant::now();
     let mut stack = vec![(src.to_path_buf(), dest.to_path_buf())];
     while let Some((from, to)) = stack.pop() {
         std::fs::create_dir_all(&to)?;
@@ -813,22 +920,17 @@ fn copy_dir(state: &Arc<State>, id: u64, src: &std::path::Path, dest: &std::path
                 stack.push((f, t));
             } else {
                 done += std::fs::copy(&f, &t)?;
-                if last.elapsed() >= Duration::from_millis(500) {
-                    with_job(state, id, |j| (j.written_bytes = done, j.downloaded_bytes = done, j.percent = (done as f64 * 100.0 / total as f64).min(99.0)));
-                    publish(state);
-                    last = std::time::Instant::now();
-                }
+                progress(done);
             }
         }
     }
-    with_job(state, id, |j| (j.written_bytes = done, j.downloaded_bytes = done));
-    Ok(())
+    Ok(done)
 }
 
 /// Deletes a game's folder, updating the job's percent by bytes removed. Refuses a drive root or
 /// a folder right under one (a game always sits deeper, e.g. R:gamesFortnite).
 fn delete_dir(state: &Arc<State>, id: u64, dir: &std::path::Path, total: u64) -> std::io::Result<()> {
-    if dir.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count() < 2 {
+    if !crate::sys::is_game_folder(dir) {
         return Err(std::io::Error::other(format!("{} is not a game folder", dir.display())));
     }
     let mut done: u64 = 0;
@@ -857,7 +959,7 @@ fn delete_dir(state: &Arc<State>, id: u64, dir: &std::path::Path, total: u64) ->
             done += size;
             if last.elapsed() >= Duration::from_millis(300) {
                 with_job(state, id, |j| j.percent = (done as f64 * 100.0 / total as f64).min(99.0));
-                publish(state);
+                publish_progress(state);
                 last = std::time::Instant::now();
             }
         }
@@ -932,8 +1034,12 @@ fn hms(s: &str) -> u64 {
 
 /// Stops a running job (pause) without removing it.
 pub fn pause(state: &State, app_id: u64) {
+    // app id 0 is "no Steam shortcut yet" on several jobs: never acts on the first of them (review 2026-12-15 R10)
+    if app_id == 0 {
+        return;
+    }
     let pid = {
-        let mut q = state.jobs.lock().unwrap();
+        let mut q = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(j) = q.jobs.iter_mut().find(|j| j.app_id == app_id && (j.state == "running" || j.state == "queued")) else { return };
         let pid = if j.state == "running" { j.pid.take() } else { None };
         j.state = "paused".into();
@@ -948,8 +1054,11 @@ pub fn pause(state: &State, app_id: u64) {
 }
 
 pub fn resume(state: &State, app_id: u64) {
+    if app_id == 0 {
+        return;
+    }
     // (also a DLC change waiting for Steam's update hours: Steam's UPDATE starts it)
-    if let Some(j) = state.jobs.lock().unwrap().jobs.iter_mut().find(|j| j.app_id == app_id && (j.state == "paused" || j.state == "error" || j.state == "scheduled")) {
+    if let Some(j) = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter_mut().find(|j| j.app_id == app_id && (j.state == "paused" || j.state == "error" || j.state == "scheduled")) {
         j.state = "queued".into();
         j.error = None;
         j.error_code = 0;
@@ -958,9 +1067,81 @@ pub fn resume(state: &State, app_id: u64) {
     publish(state);
 }
 
+/// The environment of a legendary process of a job: downloads go through weener's pacing proxy (Steam's
+/// speed limit, dlproxy.rs) unless the dev test proxy (legendary::test_proxy) is set.
+fn download_env(state: &State, id: u64, cfg: &std::path::Path) -> Vec<(&'static str, String)> {
+    let test = crate::legendary::test_proxy(cfg);
+    if !test.is_empty() {
+        return test;
+    }
+    if with_job(state, id, |j| is_download(j)).unwrap_or(false) { crate::dlproxy::env() } else { Vec::new() }
+}
+
+/// What Steam's Settings → Downloads say, from the UI (every few seconds, and at once when something
+/// changes): `rateKbps` = "Limit download speed" in kbit/s (0 = off) and `suspended` = Downloads'
+/// "Suspend Download Limit" (dlproxy.rs paces the downloads to it, live); `blocked` = a running game
+/// doesn't allow downloads (its own Background Downloads choice, else "Allow downloads during
+/// gameplay") and `key` = which games run: the running download goes back to the queue and nothing
+/// starts until the game closes (or the person presses Resume).
+pub fn policy(state: &State, p: &Value) {
+    let kbps = p["rateKbps"].as_u64().unwrap_or(0).min(100_000_000);
+    let bps = if p["suspended"].as_bool() == Some(true) { 0 } else { kbps * 125 };
+    if crate::dlproxy::limiter().set_rate(bps) {
+        log(&if bps == 0 { "download limit: off".to_string() } else { format!("download limit: {} KB/s", bps / 1000) });
+    }
+    let blocked = p["blocked"].as_bool() == Some(true);
+    let key = p["key"].as_str().unwrap_or("");
+    let (before, after, pids) = {
+        let mut q = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let before = q.gate();
+        let pids = q.set_gameplay(blocked, key);
+        (before, q.gate(), pids)
+    };
+    for pid in pids {
+        kill_tree(pid);
+    }
+    if before != after {
+        log(&if after { "downloads held back while a game runs".to_string() } else { "downloads may run again".to_string() });
+        publish(state);
+    }
+}
+
+/// Steam's Resume / "Download now" while downloads are held for a running game: they run anyway.
+pub fn release_hold(state: &State) {
+    let lifted = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).release_hold();
+    if lifted {
+        log("downloads held back for a running game were released by the person");
+        publish(state);
+    }
+}
+
+/// Steam's "Launch when Complete" (`Downloads.SetLaunchOnUpdateComplete(appid | 0)`): one game at a
+/// time, 0 clears. True when a job of this game took it.
+pub fn launch_when_complete(state: &State, app_id: u64) -> bool {
+    let taken = {
+        let mut q = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let target = (app_id != 0).then(|| q.jobs.iter().position(|j| j.app_id == app_id && matches!(j.kind.as_str(), "install" | "update") && j.state != "done" && j.state != "error")).flatten();
+        if app_id != 0 && target.is_none() {
+            return false;
+        }
+        for j in q.jobs.iter_mut() {
+            j.launch_when_complete = false;
+        }
+        if let Some(i) = target {
+            q.jobs[i].launch_when_complete = true;
+        }
+        target.is_some()
+    };
+    publish(state);
+    app_id == 0 || taken
+}
+
 pub fn remove(state: &State, app_id: u64) {
+    if app_id == 0 {
+        return;
+    }
     let pid = {
-        let mut q = state.jobs.lock().unwrap();
+        let mut q = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let pid = q.jobs.iter_mut().find(|j| j.app_id == app_id && j.state == "running").and_then(|j| {
             j.state = "paused".into(); // so the runner doesn't record it as failed
             j.pid.take()
@@ -979,7 +1160,7 @@ pub fn remove(state: &State, app_id: u64) {
 /// of finishing before the uninstall, and nothing starts it again afterwards.
 pub fn drop_for_uninstall(state: &State, app_name: &str) {
     let pids: Vec<u32> = {
-        let mut q = state.jobs.lock().unwrap();
+        let mut q = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let mut pids = Vec::new();
         for j in q.jobs.iter_mut().filter(|j| j.app_name == app_name && j.kind != "uninstall" && j.state != "done" && j.state != "error") {
             if j.state == "running" {
@@ -995,10 +1176,36 @@ pub fn drop_for_uninstall(state: &State, app_name: &str) {
     }
 }
 
+/// An account being removed: its jobs that haven't finished stop and go (their folder is deleted).
+pub fn drop_for_account(state: &State, account: &str) {
+    if account.is_empty() {
+        return;
+    }
+    let pids: Vec<u32> = {
+        let mut q = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pids = Vec::new();
+        for j in q.jobs.iter_mut().filter(|j| j.account == account && j.state != "done" && j.state != "error") {
+            if j.state == "running" {
+                pids.extend(j.pid.take());
+            }
+            j.state = "paused".into(); // so its runner doesn't record it as failed
+        }
+        q.jobs.retain(|j| !(j.account == account && j.state == "paused"));
+        pids
+    };
+    for pid in pids {
+        kill_tree(pid);
+    }
+    publish(state);
+}
+
 /// Moves a queued job by `delta` places (negative = towards the front).
 pub fn move_by(state: &State, app_id: u64, delta: i64) {
+    if app_id == 0 {
+        return;
+    }
     {
-        let mut q = state.jobs.lock().unwrap();
+        let mut q = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = q.jobs.iter().position(|j| j.app_id == app_id) {
             let to = (i as i64 + delta).clamp(0, q.jobs.len() as i64 - 1) as usize;
             let j = q.jobs.remove(i);
@@ -1020,4 +1227,117 @@ fn needs_verification(cfg: &std::path::Path, app: &str) -> bool {
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .is_some_and(|v| v[app]["needs_verification"].as_bool() == Some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(app: &str, kind: &str, state: &str) -> Job {
+        let mut j = new_job(app, app, 1, "acct", kind, None);
+        j.state = state.into();
+        j
+    }
+    fn states(q: &Queue) -> Vec<(String, String)> {
+        q.jobs.iter().map(|j| (j.app_name.clone(), j.state.clone())).collect()
+    }
+
+    /// The hold puts the running download back in the queue and starts nothing; the person's own
+    /// pause is never touched, so letting the hold go can't undo it (user, 2026-12-15).
+    #[test]
+    fn a_hold_never_touches_a_pause_the_person_made() {
+        let mut q = Queue::default();
+        q.add(job("A", "update", "running"));
+        q.add(job("B", "install", "paused")); // the person's own pause
+        q.add(job("C", "update", "queued"));
+        q.add(job("D", "uninstall", "queued")); // disk work, not a download
+        let pids = q.set_gameplay(true, "100");
+        assert!(pids.is_empty()); // no process in this test
+        assert_eq!(states(&q), [("A", "queued"), ("B", "paused"), ("C", "queued"), ("D", "queued")].map(|(a, b)| (a.to_string(), b.to_string())));
+        assert!(q.gate());
+        // nothing that downloads starts; the uninstall may
+        assert_eq!(q.next_to_start().map(|id| q.jobs.iter().find(|j| j.id == id).unwrap().app_name.clone()), Some("D".to_string()));
+        // the game closed: the queue goes on, the pause stays
+        q.set_gameplay(false, "");
+        assert!(!q.gate());
+        assert_eq!(q.jobs.iter().find(|j| j.app_name == "B").unwrap().state, "paused");
+        assert_eq!(q.next_to_start().map(|id| q.jobs.iter().find(|j| j.id == id).unwrap().app_name.clone()), Some("A".to_string()));
+    }
+
+    #[test]
+    fn a_running_download_is_stopped_by_a_hold_and_nothing_else_is() {
+        let mut q = Queue::default();
+        let id = q.add(job("A", "install", "running"));
+        q.jobs.iter_mut().find(|j| j.id == id).unwrap().pid = Some(4242);
+        let m = q.add(job("M", "move", "running"));
+        let _ = m; // only one job runs at a time in real life; both are checked here
+        let pids = q.set_gameplay(true, "7");
+        assert_eq!(pids, vec![4242]);
+        assert_eq!(q.jobs.iter().find(|j| j.app_name == "A").unwrap().state, "queued");
+        assert_eq!(q.jobs.iter().find(|j| j.app_name == "M").unwrap().state, "running");
+        // asking again for the same game changes nothing
+        assert!(q.set_gameplay(true, "7").is_empty());
+    }
+
+    /// Resume while held lets downloads run until the running games change.
+    #[test]
+    fn resume_releases_a_hold_until_the_running_games_change() {
+        let mut q = Queue::default();
+        q.add(job("A", "update", "queued"));
+        q.set_gameplay(true, "1");
+        assert!(q.gate() && q.next_to_start().is_none());
+        assert!(q.release_hold());
+        assert!(!q.gate() && q.next_to_start().is_some());
+        // the UI keeps saying "blocked" for the same game every few seconds: still released
+        q.set_gameplay(true, "1");
+        assert!(!q.gate());
+        // another game starts: held again
+        q.set_gameplay(true, "1,2");
+        assert!(q.gate());
+        // nothing is held when no game blocks: pressing Resume then does nothing
+        q.set_gameplay(false, "");
+        assert!(!q.release_hold());
+    }
+
+    #[test]
+    fn jobs_from_before_the_flag_still_load() {
+        let old = r#"[{"id":1,"appName":"A","kind":"update","state":"done","percent":100.0}]"#;
+        let list: Vec<Job> = serde_json::from_str(old).unwrap();
+        assert!(!list[0].launch_when_complete);
+        // and a job without the flag doesn't write it
+        assert!(!serde_json::to_string(&list[0]).unwrap().contains("launchWhenComplete"));
+        let mut j = list[0].clone();
+        j.launch_when_complete = true;
+        assert!(serde_json::to_string(&j).unwrap().contains("\"launchWhenComplete\":true"));
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("weener-jobs-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Review 2026-12-15 B1: a move onto a folder that is already there leaves that folder alone.
+    #[test]
+    fn copy_never_deletes_a_destination_that_was_there() {
+        let root = temp("b1");
+        let (src, dest) = (root.join("src"), root.join("dest"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub").join("a.bin"), b"abc").unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), b"mine").unwrap();
+        let e = super::copy_tree(&src, &dest, &mut |_| {}).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"mine");
+        // a fresh destination is copied
+        let fresh = root.join("fresh");
+        assert_eq!(super::copy_tree(&src, &fresh, &mut |_| {}).unwrap(), 3);
+        assert!(fresh.join("sub").join("a.bin").exists());
+        // a copy that fails halfway removes what it made (here: the source is missing)
+        let gone = root.join("gone");
+        assert!(super::copy_tree(&root.join("no-such-source"), &gone, &mut |_| {}).is_err());
+        assert!(!gone.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

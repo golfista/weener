@@ -10,7 +10,7 @@
 //   Library         all Epic games, refresh
 // Steam's own dialog classes (DialogButton, Primary, DialogInput…) for every control.
 
-import { h, useEffect, useState } from '../h';
+import { h, useEffect, useRef, useState } from '../h';
 import { openModal } from '../patches/epicAccount';
 import { VERSION_LABEL } from '../version';
 import { call, on } from '../ipc';
@@ -20,7 +20,9 @@ import { Spinner } from '../epic/spinner';
 import { openEpicAccountChooser } from '../epic/accountChooser';
 import { EpicAvatar } from '../epic/avatars';
 import { setAskAccountOnLaunch } from '../epic/installs';
-import { DEFAULT_CREATOR_CODE, KOFI_URL, SUPPORT_URL, openGuide } from './Onboarding';
+import { DEFAULT_CREATOR_CODE, KOFI_URL, SUPPORT_URL, Tick, openGuide } from './Onboarding';
+import { type Pill, savePills, usePillList } from '../epic/pillPrefs';
+import { EPIC_LOGO_PATH, PLATFORM_LOGO_PATHS } from '../epic/logo';
 import { openInSteamBrowser } from '../steam/router';
 import { loadWeenerUpdate, restartSteam } from '../steam/restart';
 import { SETTINGS_BUTTON_FALLBACK, checkSettingsButtonClass, loadSettingsParts, onSettingsButtonClass, settingsButtonClass, settingsParts, settingsPartsComplete } from '../steam/settingsParts';
@@ -30,6 +32,9 @@ interface Account {
   displayName: string;
   needsSignIn?: boolean;
   active: boolean;
+  /** Epic's own name when a nickname is set (displayName is then the nickname). */
+  realName?: string;
+  nickname?: string;
 }
 interface Library {
   games: any[];
@@ -38,6 +43,11 @@ interface Library {
 interface Settings {
   cloudSync?: boolean;
   steamGridDbKey?: string;
+  sgdbOwnKey?: boolean;
+  epicPill?: boolean;
+  epicPillAfterSteam?: boolean;
+  epicShowBalance?: boolean;
+  accountNicknames?: Record<string, string>;
   epicAvatar?: boolean;
   showSteamGameOnEpic?: boolean;
   showInSteamOnEpic?: boolean;
@@ -98,11 +108,193 @@ function FallbackToggle(props: { checked: boolean; onChange: (v: boolean) => voi
  * group and up/down inside a column group. Without one, Big Picture picks the nearest control on
  * screen, so Down could land on a button to the right (user, 2026-12-09).
  */
-function Group(props: { row?: boolean; style?: any; children?: any }) {
+function Group(props: { key?: any; row?: boolean; style?: any; children?: any }) {
   const P = settingsParts().Focusable;
   const style = props.row ? { display: 'flex', alignItems: 'center', gap: 8, ...props.style } : props.style;
   if (P) return h(P, { 'flow-children': props.row ? 'row' : 'column', style, children: props.children });
   return <div style={style}>{props.children}</div>;
+}
+
+const PILL_INFO: Record<Pill['id'], { name: string; note: string; logo: string }> = {
+  epic: { name: 'Epic Games', note: 'Your Epic account, its menu and balance', logo: EPIC_LOGO_PATH },
+  steam: { name: 'Steam', note: "Steam's own account pill, always shown", logo: PLATFORM_LOGO_PATHS.steam },
+  roblox: { name: 'Roblox', note: 'Your Roblox account', logo: '' },
+};
+
+/** An account's picture that shows a pencil on hover: click to change its nickname (user, 2026-12-15:
+ *  "make the pencil appear when hovering over the pfp of the account"). */
+function EditableAvatar(props: { account: Account; onEdit: () => void }) {
+  const [hover, setHover] = useState(false);
+  return (
+    // a button, so the controller reaches it too (the pencil shows on focus as on hover)
+    <button
+      type="button"
+      className="Focusable"
+      aria-label="Edit nickname"
+      title="Edit nickname"
+      onClick={(e: any) => (e.stopPropagation(), props.onEdit())}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      onFocus={() => setHover(true)}
+      onBlur={() => setHover(false)}
+      style={{ position: 'relative', display: 'flex', cursor: 'pointer', borderRadius: 2, overflow: 'hidden', flex: '0 0 auto', padding: 0, margin: 0, border: 0, background: 'none' }}
+    >
+      <EpicAvatar account={props.account} size={40} />
+      <span
+        aria-hidden="true"
+        style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.55)', color: '#ffffff', opacity: hover ? 1 : 0, transition: 'opacity 0.15s' }}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24">
+          <path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zm17.71-10.21a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z" />
+        </svg>
+      </span>
+    </button>
+  );
+}
+
+/** Six dots: the handle a row is dragged by. */
+function Grip() {
+  return (
+    <svg width="10" height="16" viewBox="0 0 10 16" aria-hidden="true" style={{ display: 'block', flex: '0 0 auto' }}>
+      {[2, 8].map((x) => [3, 8, 13].map((y) => <circle key={`${x}-${y}`} cx={x} cy={y} r="1.5" fill="currentColor" />))}
+    </svg>
+  );
+}
+
+/**
+ * The account pills as tiles, left to right in the order they sit in the title bar and Big Picture's
+ * header (user, 2026-12-15: a vertical list read "inverted"): drag a tile by its grip (dragging tracked
+ * here, pointer by pointer: Steam's windows don't pass the browser's own drag and drop), or use its
+ * arrows with a controller; tick to show or hide it. Steam's own pill always shows.
+ */
+function PillOrder() {
+  const list = usePillList();
+  const [drag, setDrag] = useState<{ i: number; dx: number; to: number } | null>(null);
+  // a drag in progress removes its document listeners when it ends, is cancelled or the page closes
+  const endDrag = useRef<(() => void) | null>(null);
+  useEffect(() => () => endDrag.current && endDrag.current(), []);
+  const move = (from: number, to: number) => {
+    if (from === to || to < 0 || to >= list.length) return;
+    const next = list.slice();
+    const [x] = next.splice(from, 1);
+    next.splice(to, 0, x);
+    void savePills(next);
+  };
+  // the tiles' centres while dragging: the drop place is the gap nearest the pointer
+  const target = (container: Element | null, x: number, from: number) => {
+    const tiles = container ? [...container.querySelectorAll('[data-pill-tile]')] : [];
+    let to = 0;
+    tiles.forEach((t, i) => {
+      const r = t.getBoundingClientRect();
+      if (x > r.left + r.width / 2 && i !== from) to = i < from ? i + 1 : i;
+    });
+    return Math.max(0, Math.min(list.length - 1, x < (tiles[0] ? tiles[0].getBoundingClientRect().left : 0) ? 0 : to));
+  };
+  const start = (e: any, i: number) => {
+    if (e.button !== 0) return;
+    const tile = e.currentTarget.closest('[data-pill-tile]');
+    const container = tile && tile.parentElement;
+    const x0 = e.clientX;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+    if (endDrag.current) endDrag.current();
+    setDrag({ i, dx: 0, to: i });
+    const doc = e.currentTarget.ownerDocument;
+    const onMove = (ev: any) => setDrag({ i, dx: ev.clientX - x0, to: target(container, ev.clientX, i) });
+    const stop = () => {
+      doc.removeEventListener('pointermove', onMove);
+      doc.removeEventListener('pointerup', onUp);
+      doc.removeEventListener('pointercancel', onCancel);
+      endDrag.current = null;
+    };
+    const onUp = (ev: any) => {
+      stop();
+      const to = target(container, ev.clientX, i);
+      setDrag(null);
+      move(i, to);
+    };
+    // cancelled (the window lost the pointer): nothing moves
+    const onCancel = () => (stop(), setDrag(null));
+    endDrag.current = stop;
+    doc.addEventListener('pointermove', onMove);
+    doc.addEventListener('pointerup', onUp);
+    doc.addEventListener('pointercancel', onCancel);
+    try {
+      e.currentTarget.addEventListener('lostpointercapture', (ev: any) => ev.pointerId === e.pointerId && endDrag.current === stop && onCancel(), { once: true });
+    } catch {}
+    e.preventDefault();
+  };
+  const arrow = (left: boolean, i: number) => (
+    <button
+      key={left ? 'l' : 'r'}
+      type="button"
+      className="DialogButton _DialogLayout Secondary Focusable"
+      aria-label={left ? 'Move left' : 'Move right'}
+      title={left ? 'Move left' : 'Move right'}
+      disabled={left ? i === 0 : i === list.length - 1}
+      onClick={() => move(i, left ? i - 1 : i + 1)}
+      style={{ minWidth: 0, width: 28, height: 28, padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+    >
+      <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true" style={{ transform: left ? 'rotate(-90deg)' : 'rotate(90deg)' }}>
+        <path d="M6 3 L11 9 L1 9 Z" fill="currentColor" />
+      </svg>
+    </button>
+  );
+  return (
+    <Field below label="Order and visibility" description="Drag to change the order. Untick to hide.">
+      <Group row style={{ display: 'flex', gap: 10, width: '100%', alignItems: 'stretch' }}>
+        {list.map((pill, i) => {
+          const info = PILL_INFO[pill.id];
+          const dragging = drag && drag.i === i;
+          // where the dragged tile would land: a blue bar on that side of this tile
+          const marker = drag && !dragging && drag.to === i ? (drag.to > drag.i ? 'right' : 'left') : null;
+          return (
+            <div
+              key={pill.id}
+              data-pill-tile=""
+              style={{
+                position: 'relative',
+                flex: '1 1 0',
+                minWidth: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+                padding: '12px 12px 10px',
+                borderRadius: 4,
+                background: dragging ? 'rgba(26,159,255,0.14)' : 'rgba(255,255,255,0.05)',
+                outline: dragging ? '1px solid rgba(26,159,255,0.6)' : 'none',
+                opacity: pill.show ? 1 : 0.55,
+                transform: dragging ? `translateX(${drag!.dx}px)` : 'none',
+                zIndex: dragging ? 2 : 'auto',
+                boxShadow: marker === 'left' ? 'inset 3px 0 0 #1a9fff' : marker === 'right' ? 'inset -3px 0 0 #1a9fff' : dragging ? '0 6px 18px rgba(0,0,0,0.45)' : 'none',
+                transition: dragging ? 'none' : 'background 0.15s, opacity 0.15s, box-shadow 0.15s',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span onPointerDown={(e: any) => start(e, i)} style={{ color: '#67707b', cursor: dragging ? 'grabbing' : 'grab', display: 'flex', padding: '4px 2px', touchAction: 'none' }} title="Drag to reorder">
+                  <Grip />
+                </span>
+                <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" style={{ flex: '0 0 auto', color: '#dcdedf' }}>
+                  {info.logo ? <path d={info.logo} fill="currentColor" /> : null}
+                </svg>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 15, color: '#dcdedf', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{info.name}</div>
+                  <div style={{ fontSize: 12, color: '#8b929a' }}>{i === 0 ? 'Left' : i === list.length - 1 ? 'Right' : 'Middle'}</div>
+                </div>
+              </div>
+              <Group row style={{ gap: 6, alignItems: 'center' }}>
+                {arrow(true, i)}
+                {arrow(false, i)}
+                <div style={{ flex: '1 1 auto' }} />
+                <Tick checked={pill.show} disabled={pill.id === 'steam'} label="Show" onChange={(v) => void savePills(list.map((x) => (x.id === pill.id ? { ...x, show: v } : x)))} />
+              </Group>
+            </div>
+          );
+        })}
+      </Group>
+    </Field>
+  );
 }
 
 /**
@@ -203,6 +395,8 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
   const [library, setLibrary] = useState<Library | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [s, setS] = useState<Settings>({});
+  // the account whose nickname is being edited, and the text so far
+  const [editName, setEditName] = useState<{ id: string; value: string } | null>(null);
   const { steamIds, steamNames } = useSteamLogins();
   const [key, setKey] = useState('');
   const [saved, setSaved] = useState('');
@@ -253,6 +447,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
       onLoginStatus(() => bump((n: number) => n + 1)),
       on('library.refreshing', () => setRefreshing(true)),
       on('library.changed', (lib: any) => (setLibrary(lib), setRefreshing(false))),
+      on('library.refreshed', () => setRefreshing(false)),
       on('library.error', () => setRefreshing(false)),
     ];
     return () => offs.forEach((off: any) => typeof off === 'function' && off());
@@ -260,7 +455,11 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
 
   const set = (k: keyof Settings, v: any) => {
     setS((prev) => ({ ...prev, [k]: v }));
-    return call('settings.set', { key: k, value: v });
+    return call('settings.set', { key: k, value: v }).catch(() => {
+      // not saved: show what epicd has
+      call('settings.get').then((cur: any) => cur && setS(cur)).catch(() => {});
+      return undefined as any;
+    });
   };
 
   // Only the last step (weener filing the account) holds the buttons; a sign-in that's waiting can
@@ -305,9 +504,21 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
           const lib = accountLibrary(games, a.id);
           const status = a.needsSignIn ? 'Epic signed this account out. Sign in again to play, install and update its games.' : a.active ? 'Active · used for installs and play' : 'Signed in';
           const counts = library ? `${lib.owned} ${lib.owned === 1 ? 'game' : 'games'} · ${lib.installed} installed` : 'Library loading…';
+          // a nickname of your own, shown instead of the Epic name everywhere weener shows your account
+          // (user, 2026-12-15: "add like a pencil here next to the name or in the pfp that opens the
+          // edit tool of the profile which will allow changing the username")
+          const editingThis = editName && editName.id === a.id;
+          const saveName = () => {
+            const next = { ...(s.accountNicknames || {}) };
+            const v = (editName ? editName.value : '').trim();
+            if (v) next[a.id] = Array.from(v).slice(0, 32).join('');
+            else delete next[a.id];
+            void set('accountNicknames', next);
+            setEditName(null);
+          };
           const label = (
             <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              <EpicAvatar account={a} size={40} />
+              <EditableAvatar account={a} onEdit={() => setEditName({ id: a.id, value: a.nickname || '' })} />
               <span style={{ color: a.active ? '#57cbde' : undefined }}>{a.displayName}</span>
             </div>
           );
@@ -316,6 +527,18 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
           const links = s.steamLinks || {};
           const linkedTo = Object.keys(links).filter((sid) => links[sid] === a.id);
           const linkLine = linkedTo.length ? ` · Linked to ${linkedTo.map((sid) => steamNames[sid] || 'a Steam account').join(', ')}` : '';
+          if (editingThis)
+            return (
+              <Field key={a.id} below label={label} description={`${status} · ${counts}${linkLine}`}>
+                <div style={{ flex: '1 1 auto', minWidth: 0 }}>
+                  <TextInput value={editName!.value} placeholder="Nickname" onChange={(v) => setEditName({ id: a.id, value: Array.from(v).slice(0, 32).join('') })} />
+                </div>
+                <Btn primary onClick={saveName}>
+                  Save
+                </Btn>
+                <Btn onClick={() => setEditName(null)}>Cancel</Btn>
+              </Field>
+            );
           return (
             <Field key={a.id} label={label} description={`${status} · ${counts}${linkLine}`}>
               {a.needsSignIn || !a.active ? <Btn onClick={main}>{a.needsSignIn ? 'Sign in again' : 'Switch'}</Btn> : null}
@@ -336,7 +559,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
           {accounts.length > 0 ? 'Add Epic account' : 'Sign in with Epic Games'}
         </ButtonRow>
         {launcherLogin && (
-          <ButtonRow label="Use the Epic Games Launcher's account" description="Takes over its sign-in, so the launcher will ask you to sign in again." disabled={!!busy} onClick={() => call('accounts.importLauncher')}>
+          <ButtonRow label="Use the Epic Games Launcher's account" description="You'll need to sign in to the Epic Games Launcher again." disabled={!!busy} onClick={() => call('accounts.importLauncher')}>
             Use its account
           </ButtonRow>
         )}
@@ -345,16 +568,27 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
       <div style={S.section}>
         <h2 style={S.heading}>Settings</h2>
 
+        {/* the account pills in the title bar and Big Picture's header (user, 2026-12-15: "it has to be like
+            a drag and drop, nice looking in the settings, with ticks that look nice") */}
+        <div style={S.group}>Account pills</div>
+        <PillOrder />
+        <ToggleRow
+          label="Show Epic wallet balance"
+          description="Shown next to your Epic account."
+          checked={s.epicShowBalance !== false}
+          onChange={(v) => void set('epicShowBalance', v)}
+        />
+
         <div style={S.group}>Playing</div>
         <ToggleRow
-          label="Choose the Epic account when launching"
-          description="When two or more of your signed-in Epic accounts own a game, Play asks which account to use (Steam's Change account window) and switches to it."
+          label="Ask which Epic account to use when launching"
+          description="When more than one of your Epic accounts owns the game."
           checked={s.askAccountOnLaunch !== false}
           onChange={(v) => void set('askAccountOnLaunch', v).then(() => setAskAccountOnLaunch(v))}
         />
         <ToggleRow
-          label="Sync Epic cloud saves"
-          description="Newer saves come down before a game starts and go up after it closes, like Steam Cloud. Each game can turn this off in Properties → General."
+          label="Enable Epic cloud saves for games that support it"
+          description="You can turn this off for a single game in its Properties."
           checked={s.cloudSync !== false}
           onChange={(v) => void set('cloudSync', v)}
         />
@@ -362,40 +596,46 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
         <div style={S.group}>Friends & status</div>
         <ToggleRow
           label="Show Steam friends that I'm in game"
-          description="While an Epic game runs, Steam shows you playing Spacewar (Valve's test app), like Plutonium does, so Steam friends see you in game and get Steam's notification."
+          description="Your Steam friends see you in game while you play an Epic game (shown as Spacewar)."
           checked={s.steamAsSpacewar !== false}
           onChange={(v) => void set('steamAsSpacewar', v)}
         />
         <ToggleRow
-          label="Show that I'm in Steam"
-          description='Your Epic friends see "Online - In Steam" while Steam is open. Off: just Online or Away.'
+          label='Show "In Steam" in my Epic status'
+          description='Your Epic friends see "Online - In Steam" while Steam is open.'
           checked={s.showInSteamOnEpic !== false}
           onChange={(v) => void set('showInSteamOnEpic', v)}
         />
         <ToggleRow
           label="Show my Steam game on Epic"
-          description='While you play a game in Steam, your Epic friends see "Playing <game> on Steam" instead of "In Steam". Epic games keep their own status.'
+          description="Your Epic friends see the Steam game you're playing."
           checked={s.showSteamGameOnEpic !== false}
           onChange={(v) => void set('showSteamGameOnEpic', v)}
         />
         <ToggleRow
           label="Use my Epic account avatar"
-          description="Off: your picture is the Fortnite outfit you last wore. On: weener reads the avatar picked in your Epic account, which only Fortnite's own app may read, so weener briefly signs in as Fortnite's app and signs that session out right away. Epic doesn't allow other apps to do this; use it at your own risk."
+          description="Shows your Epic avatar instead of your last Fortnite outfit. weener briefly signs in as Fortnite's app to read it, which Epic doesn't allow other apps to do."
           checked={s.epicAvatar !== false}
           onChange={(v) => void set('epicAvatar', v).then(() => call('library.refresh'))}
         />
 
         <div style={S.group}>Artwork</div>
-        <ButtonRow
-          label="SteamGridDB"
-          description={saved || "Needed for the pictures of some Epic games and games from other stores that aren't on Steam: their covers, heroes, logos and icons. Without a key they only get Epic's store art. Art you set yourself is never replaced."}
-          onClick={() => sgdbSetup()}
-        >
-          Get my key
-        </ButtonRow>
-        {sgdbName !== null ? (
+        {/* weener's SteamGridDB relay is used by default; your own key only when you choose it
+            (user, 2026-12-15: "keep the thing in the settings to bypass the relay") */}
+        <ToggleRow
+          label="Use my own SteamGridDB key"
+          description="weener uses its own SteamGridDB key. Turn this on to use yours instead."
+          checked={s.sgdbOwnKey === true}
+          onChange={(v) => void set('sgdbOwnKey', v).then(() => call('art.refreshAll'))}
+        />
+        {s.sgdbOwnKey === true ? (
+          <ButtonRow label="SteamGridDB" description={saved || 'Sign in to SteamGridDB with Steam to get your key.'} onClick={() => sgdbSetup()}>
+            Get my key
+          </ButtonRow>
+        ) : null}
+        {s.sgdbOwnKey === true && sgdbName !== null ? (
           // No SteamGridDB account yet (user, 2026-12-12: "show a text box with the desired username")
-          <Field below label="Pick a SteamGridDB username" description={sgdbNameMsg || "You don't have a SteamGridDB account yet. weener creates it with your Steam sign-in, then sets up your key."}>
+          <Field below label="Pick a SteamGridDB username" description={sgdbNameMsg || "Choose a username for your new SteamGridDB account."}>
             <div style={{ flex: '1 1 auto', minWidth: 0 }}>
               <TextInput value={sgdbName} placeholder="Username" onChange={(v) => (setSgdbName(v), setSgdbNameMsg(''))} />
             </div>
@@ -404,7 +644,8 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
             </Btn>
           </Field>
         ) : null}
-        <Field below label="SteamGridDB API key" description="Or paste your own key (steamgriddb.com → Preferences → API).">
+        {s.sgdbOwnKey === true ? (
+        <Field below label="SteamGridDB API key" description="Or paste a key from steamgriddb.com → Preferences → API.">
           <div style={{ flex: '1 1 auto', minWidth: 0 }}>
             <TextInput password value={key} placeholder="API key" onChange={(v) => (setKey(v), setSaved(''))} />
           </div>
@@ -412,6 +653,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
             Save
           </Btn>
         </Field>
+        ) : null}
 
         <div style={S.group}>Support a creator</div>
         <CreatorSettings />
@@ -419,33 +661,33 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
         <div style={S.group}>Privacy</div>
         <ToggleRow
           label="Share usage stats"
-          description="Counts weener players and the Epic games they play for the public stats page (stats.cantv.us). Your Epic account is kept only as a scrambled fingerprint. Also sends crash reports, with personal details removed."
+          description="Counts weener players and the Epic games they play on stats.cantv.us, and sends crash reports. Your Epic account's name and ID are never stored."
           checked={s.shareStats !== false}
           onChange={(v) => void set('shareStats', v)}
         />
 
         <div style={S.group}>Updates</div>
-        <Field label="Updates" description={'Epic games update on Steam\'s schedule (Steam Settings → Downloads) and show in Steam\'s Downloads page. A game set to "Wait until I launch the game" in its Properties updates when you play it.'} focusable={false} />
+        <Field label="Updates" description={"Epic games follow Steam's download schedule and show in Downloads."} focusable={false} />
       </div>
 
       <div style={S.section}>
         <h2 style={S.heading}>Library</h2>
         <ToggleRow
           label="Hide Epic games from the Non-Steam tab"
-          description="Big Picture's library has an Epic Games tab, so the Non-Steam tab lists your other non-Steam games only. Only while weener runs: without it, Epic games are under Non-Steam as usual."
+          description="They have their own Epic Games tab in Big Picture."
           checked={s.hideEpicInNonSteam !== false}
           onChange={(v) => void set('hideEpicInNonSteam', v)}
         />
         <ToggleRow
-          label="Hide the Restart Steam button when no restart is needed"
-          description="The button left of Steam's announcements turns orange when Steam needs a restart to finish syncing your game libraries. With this on, it only shows then."
+          label="Only show the Restart Steam button when needed"
+          description="It turns orange when Steam needs a restart to finish adding games."
           checked={s.hideRestartWhenNotNeeded !== false}
           onChange={(v) => void set('hideRestartWhenNotNeeded', v)}
         />
         <ButtonRow label={refreshing ? 'Updating your Epic library…' : `${games.length} Epic ${games.length === 1 ? 'game' : 'games'} · ${installed} installed`} disabled={refreshing || accounts.length === 0} onClick={() => call('library.refresh')}>
           Refresh
         </ButtonRow>
-        <ButtonRow label="Setup guide" description="Import the Epic Games Launcher's games, accounts, SteamGridDB, creator code." onClick={() => openGuide(true)}>
+        <ButtonRow label="Setup guide" description="Import games from the Epic Games Launcher, add accounts and more." onClick={() => openGuide(true)}>
           Open
         </ButtonRow>
       </div>
@@ -563,10 +805,10 @@ function Advanced() {
         description={
           everyoneMsg ||
           (everyone && everyone.everyone
-            ? "weener is installed for everyone on this PC: weener and your Epic games are in Windows' Installed apps for every user, like Steam."
+            ? "weener is installed for everyone on this PC."
             : everyone && !everyone.available
-              ? "weener's installer isn't in this install: run weener's setup and pick \u201ceveryone on this pc\u201d."
-              : "weener is installed for you only. For everyone, weener and your Epic games are listed in Windows' Installed apps for every user of this PC, like Steam. Windows asks for administrator rights.")
+              ? "Run weener's installer and choose \u201ceveryone on this PC\u201d."
+              : "Lists weener and your Epic games in Installed apps for every user on this PC. Requires administrator rights.")
         }
         disabled={!everyone || everyone.everyone || !everyone.available}
         onClick={() => {
@@ -782,7 +1024,7 @@ export function Updates(props: { steam?: boolean } = {}) {
         ? `weener is up to date (checked ${when(last.at)}).`
         : 'weener checks when Steam starts, every 6 hours, and when Steam checks for its own updates.';
   return (
-    <ButtonRow label="Updates" description={asked || last ? line : 'weener checks when Steam starts, every 6 hours, and when Steam checks for its own updates. Updates are put in place when Steam starts.'} disabled={!!s.checking} onClick={() => void check()}>
+    <ButtonRow label="Updates" description={asked || last ? line : 'weener checks for updates when Steam starts and every 6 hours. They install the next time Steam starts.'} disabled={!!s.checking} onClick={() => void check()}>
       Check for updates
     </ButtonRow>
   );

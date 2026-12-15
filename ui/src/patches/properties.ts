@@ -20,6 +20,7 @@ import { gameView } from './contextMenu';
 import { epicVecDlc } from '../epic/dlc';
 import { withBoundary } from './boundary';
 import { ensureEpicOverview, epicPlaytimeMinutes } from '../library/sync';
+import { epicDeckResults } from '../library/storeFields';
 import { epicInstallSize, epicUninstalling, uninstalledView } from './installButton';
 import { steamReact } from '../steam/modules';
 import { openInSteamBrowser } from '../steam/router';
@@ -126,6 +127,12 @@ export function epicDetails(details: any): any {
             // The play bar's PLAY TIME: Epic's total (sessions from Steam are reported to Epic).
             const m = epicPlaytimeMinutes(g.appId);
             return m !== undefined ? m : Reflect.get(target, prop, receiver);
+          }
+          case 'vecDeckCompatTestResults': {
+            // The Steam Deck Compatibility block's Details: where the rating comes from (Valve's, for the Steam
+            // version, or ProtonDB's); see library/storeFields.ts.
+            const r = epicDeckResults(g.appId);
+            return r || Reflect.get(target, prop, receiver);
           }
           case 'achievements': {
             // Epic achievements in Steam's shape, once loaded (see epic/achievements.ts).

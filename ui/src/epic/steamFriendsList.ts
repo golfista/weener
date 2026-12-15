@@ -286,6 +286,9 @@ export function epicFriendsStore(me: { id: string; displayName: string } | null)
     ps.m_bInitialized = true; // never asks Steam's servers for this stand-in
     store.m_self = self;
   }
+  // a renamed account (nickname set or cleared) shows its new name
+  if (me && store.m_self && store.m_self.m_persona && me.displayName && store.m_self.m_persona.m_strPlayerName !== me.displayName)
+    store.m_self.m_persona.m_strPlayerName = me.displayName;
   if (me && store.m_self) setSelfPicture(me.id);
   if (!selfPictureHooked) {
     // After a UI reload the Epic window can come up before your picture is ready: it is put in

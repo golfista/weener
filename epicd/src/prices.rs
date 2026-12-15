@@ -4,7 +4,7 @@
 //!   `api.steampowered.com/IStoreBrowseService/GetItems` (review summary, best purchase option).
 //! - Epic: the store's catalog search (`launcher.store.epicgames.com/graphql`, `searchStore`), asked
 //!   the way the Epic Games Launcher asks, like the store-link lookup (links.rs).
-//! Matched on the exact title (letters and digits only). Answers kept 6 hours in memory.
+//! Matched on the exact title (letters and digits only). Answers kept 6 hours in memory; a failed lookup only 2 minutes.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -22,11 +22,11 @@ static COUNTRY: Mutex<String> = Mutex::new(String::new());
 pub fn set_country(c: &str) {
     let c = c.trim().to_uppercase();
     if c.len() == 2 {
-        *COUNTRY.lock().unwrap() = c;
+        *COUNTRY.lock().unwrap_or_else(|e| e.into_inner()) = c;
     }
 }
 fn country() -> String {
-    let c = COUNTRY.lock().unwrap().clone();
+    let c = COUNTRY.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if c.is_empty() { "US".into() } else { c }
 }
 
@@ -40,17 +40,25 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into()
 }
 
-fn cached(key: &str, f: impl FnOnce() -> Value) -> Value {
+/// `f` answers `None` when the store could not be asked (offline, a timeout, an error page): that is not kept,
+/// so one failed call no longer hides the other store's price for six hours (review 2026-12-15, 2.x). `Some(Null)`
+/// is a definite "not there" and is kept.
+fn cached(key: &str, f: impl FnOnce() -> Option<Value>) -> Value {
     {
-        let c = CACHE.lock().unwrap();
+        let c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, v)) = c.as_ref().and_then(|m| m.get(key)) {
             if at.elapsed() < MAX_AGE {
                 return v.clone();
             }
         }
     }
-    let v = f();
-    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.to_string(), (Instant::now(), v.clone()));
+    let Some(v) = f() else {
+        // a failure is remembered for two minutes only (stored as already old), so a dead line isn't asked again at every call
+        let aged = Instant::now().checked_sub(MAX_AGE - Duration::from_secs(120)).unwrap_or_else(Instant::now);
+        CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key.to_string(), (aged, Value::Null));
+        return Value::Null;
+    };
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key.to_string(), (Instant::now(), v.clone()));
     v
 }
 
@@ -62,7 +70,7 @@ fn get_json(url: &str) -> Option<Value> {
     serde_json::from_str(&r.body_mut().read_to_string().ok()?).ok()
 }
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
@@ -79,15 +87,15 @@ pub fn steam_for(title: &str) -> Value {
     }
     let cc = country();
     cached(&format!("steam:{cc}:{want}"), || {
-        let Some(s) = get_json(&format!("https://store.steampowered.com/api/storesearch/?term={}&cc={cc}&l=english", enc(title))) else { return Value::Null };
-        let Some(item) = s["items"].as_array().into_iter().flatten().find(|i| i["name"].as_str().is_some_and(|n| norm(n) == want)) else { return Value::Null };
-        let Some(appid) = item["id"].as_u64() else { return Value::Null };
+        let Some(s) = get_json(&format!("https://store.steampowered.com/api/storesearch/?term={}&cc={cc}&l=english", enc(title))) else { return None };
+        let Some(item) = s["items"].as_array().into_iter().flatten().find(|i| i["name"].as_str().is_some_and(|n| norm(n) == want)) else { return Some(Value::Null) };
+        let Some(appid) = item["id"].as_u64() else { return Some(Value::Null) };
         let input = json!({ "ids": [{ "appid": appid }], "context": { "language": "english", "country_code": cc }, "data_request": { "include_reviews": true } });
-        let info = get_json(&format!("https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json={}", enc(&input.to_string())));
-        let it = info.as_ref().map(|v| v["response"]["store_items"][0].clone()).unwrap_or(Value::Null);
+        let info = get_json(&format!("https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json={}", enc(&input.to_string())))?;
+        let it = info["response"]["store_items"][0].clone();
         let r = &it["reviews"]["summary_filtered"];
         let p = &it["best_purchase_option"];
-        json!({
+        Some(json!({
             "appid": appid,
             "url": format!("https://store.steampowered.com/app/{appid}/"),
             "price": p["formatted_final_price"],
@@ -97,7 +105,7 @@ pub fn steam_for(title: &str) -> Value {
             "reviewLabel": r["review_score_label"],
             "percent": r["percent_positive"],
             "count": r["review_count"],
-        })
+        }))
     })
 }
 
@@ -128,18 +136,19 @@ pub fn epic_for(title: &str) -> Value {
     cached(&format!("epic:{cc}:{want}"), || {
         let query = "query($kw:String!,$c:String!){Catalog{searchStore(keywords:$kw,country:$c,count:10,category:\"games/edition/base\"){elements{title productSlug urlSlug catalogNs{mappings(pageType:\"productHome\"){pageSlug}} price(country:$c){totalPrice{discountPrice originalPrice discount fmtPrice(locale:\"en-US\"){originalPrice discountPrice}}}}}}}";
         let res = agent().post(CATALOG).header("User-Agent", LAUNCHER_UA).header("Content-Type", "application/json").send(json!({ "query": query, "variables": { "kw": title, "c": cc } }).to_string());
-        let Ok(mut res) = res else { return Value::Null };
-        let Some(v) = res.body_mut().read_to_string().ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return Value::Null };
-        let Some(e) = v["data"]["Catalog"]["searchStore"]["elements"].as_array().into_iter().flatten().find(|e| e["title"].as_str().is_some_and(|t| norm(t) == want)) else { return Value::Null };
+        let Ok(mut res) = res else { return None };
+        let Some(v) = res.body_mut().read_to_string().ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return None };
+        let Some(els) = v["data"]["Catalog"]["searchStore"]["elements"].as_array() else { return None };
+        let Some(e) = els.iter().find(|e| e["title"].as_str().is_some_and(|t| norm(t) == want)) else { return Some(Value::Null) };
         let slug = e["catalogNs"]["mappings"][0]["pageSlug"].as_str().or(e["productSlug"].as_str()).or(e["urlSlug"].as_str()).unwrap_or_default();
         let t = &e["price"]["totalPrice"];
         let (orig, now) = (t["originalPrice"].as_u64().unwrap_or(0), t["discountPrice"].as_u64().unwrap_or(0));
-        json!({
+        Some(json!({
             "url": if slug.is_empty() { Value::Null } else { json!(format!("https://store.epicgames.com/p/{slug}")) },
             "price": if now == 0 && orig > 0 { json!("Free") } else { t["fmtPrice"]["discountPrice"].clone() },
             "original": t["fmtPrice"]["originalPrice"],
             "discount": if orig > 0 && now < orig { json!(((orig - now) * 100 / orig) as u64) } else { json!(0) },
-        })
+        }))
     })
 }
 
@@ -161,7 +170,7 @@ pub fn steam_categories(appids: &[u64]) -> Value {
     let mut out = serde_json::Map::new();
     let mut missing: Vec<u64> = Vec::new();
     {
-        let mut c = CATEGORIES.lock().unwrap();
+        let mut c = CATEGORIES.lock().unwrap_or_else(|e| e.into_inner());
         let c = c.get_or_insert_with(HashMap::new);
         for id in appids {
             match c.get(id) {
@@ -176,7 +185,7 @@ pub fn steam_categories(appids: &[u64]) -> Value {
         let ids: Vec<Value> = chunk.iter().map(|id| json!({ "appid": id })).collect();
         let input = json!({ "ids": ids, "context": { "language": "english", "country_code": "US" }, "data_request": { "include_basic_info": true } });
         let Some(info) = get_json(&format!("https://api.steampowered.com/IStoreBrowseService/GetItems/v1?input_json={}", enc(&input.to_string()))) else { continue };
-        let mut c = CATEGORIES.lock().unwrap();
+        let mut c = CATEGORIES.lock().unwrap_or_else(|e| e.into_inner());
         let c = c.get_or_insert_with(HashMap::new);
         for it in info["response"]["store_items"].as_array().into_iter().flatten() {
             let Some(id) = it["appid"].as_u64() else { continue };

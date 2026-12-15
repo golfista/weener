@@ -30,12 +30,13 @@ import { anyEpicGameRunning, onLaunchChanged } from '../epic/launching';
 import { epicGame } from '../epic/state';
 import { epicOwners } from '../epic/ownership';
 import { setLaunchAccountChooser } from '../epic/installs';
-import { steamAvatarClasses, walletBalanceClass } from '../steam/classes';
+import { LABEL_NAME_USE, LABEL_ROW_USE, WALLET_BALANCE_USE, learnSteamClass, steamAvatarClasses } from '../steam/classes';
 import { inBigPicture, openEpicAccountChooser } from '../epic/accountChooser';
 import { epicLogo } from '../epic/logo';
 import { findSteamParts, openGuide } from '../pages/Onboarding';
 import { settingsParts } from '../steam/settingsParts';
 import { askAccountOnLaunchEnabled, setAskAccountOnLaunch } from '../epic/installs';
+import { epicBalanceShown, usePillPrefs } from '../epic/pillPrefs';
 import { openWeenerSettings } from './settingsPage';
 
 export const EPIC_ACCOUNT_URL = 'https://accounts.epicgames.com/account/personal';
@@ -47,8 +48,11 @@ export const EPIC_REDEEM_URL = 'https://www.epicgames.com/redeem';
 export const epicProfileUrl = (id: string) => `https://store.epicgames.com/u/${id}`;
 
 // Steam's classes for the account menu's "label: <blue name>" items (from its account menu).
-const LABEL_ROW = 'D2uFEpx2-Y4-';
-const LABEL_NAME = 'B-2aWlfRh60-';
+// Found in Steam's code by pattern (both builds); the beta's values until then (review 2026-12-15).
+let LABEL_ROW = 'D2uFEpx2-Y4-';
+let LABEL_NAME = 'B-2aWlfRh60-';
+learnSteamClass('label-row', LABEL_ROW_USE, LABEL_ROW, (c) => (LABEL_ROW = c));
+learnSteamClass('label-name', LABEL_NAME_USE, LABEL_NAME, (c) => (LABEL_NAME = c));
 
 export interface Account {
   id: string;
@@ -263,7 +267,6 @@ function steamSwitcherCss(): boolean {
   if (swCss !== null) return swCss;
   const w: any = mainWindow();
   if (!w) return false;
-  swCss = false;
   for (const sheet of w.document.styleSheets) {
     let rules: any;
     try {
@@ -273,7 +276,8 @@ function steamSwitcherCss(): boolean {
     }
     for (const r of rules) if (String(r.cssText).includes('.' + SW.root)) return (swCss = true);
   }
-  return swCss;
+  // not loaded yet: weener's tiles this time, looked for again next time (review 2026-12-15)
+  return false;
 }
 // Steam's plus icon from its "Add Account" tile.
 const plusSvg = () => h('svg', { viewBox: '0 0 38 38', fill: 'none', xmlns: 'http://www.w3.org/2000/svg' }, h('rect', { x: '16.1289', y: '0.00195312', width: '6.29152', height: '37.1457', fill: 'currentColor' }), h('rect', { x: '37.8477', y: '15.4292', width: '6.29152', height: '37.1457', transform: 'rotate(90 37.8477 15.4292)', fill: 'currentColor' }));
@@ -598,9 +602,21 @@ function loadBalance() {
   call('wallet.get').then(setBalance).catch(() => {});
 }
 on('wallet.changed', setBalance);
-on('accounts.changed', () => setBalance(null));
+// a new active account has its own balance: clear it and ask again. Other account changes (a nickname, a failed
+// refresh) leave it: epicd sends wallet.changed only when the value changes (review 2026-12-15).
+let balanceAccount: string | null | undefined;
+on('accounts.changed', (r: any) => {
+  const list: any[] = (r && r.accounts) || [];
+  const active = (list.find((a) => a && a.active) || list[0] || {}).id || null;
+  if (balanceAccount !== undefined && active === balanceAccount) return;
+  const first = balanceAccount === undefined;
+  balanceAccount = active;
+  if (first) return;
+  setBalance(null);
+  loadBalance();
+});
 setTimeout(() => {
-  walletBalanceClass().then((c) => ((balanceClass = c), balanceListeners.forEach((cb) => cb())));
+  learnSteamClass('wallet-balance', WALLET_BALANCE_USE, balanceClass, (c) => ((balanceClass = c), balanceListeners.forEach((cb) => cb())));
   loadBalance();
 }, 0);
 
@@ -624,7 +640,7 @@ function walletItem(create: any) {
   const L = (window as any).LocalizationManager;
   const text: string = (L && L.m_mapTokens instanceof Map && L.m_mapTokens.get('Menu_ViewMyWallet')) || 'View My Wallet %1$s';
   const [before, after = ''] = text.split('%1$s');
-  return create('div', { className: LABEL_ROW, children: [before, create('div', { className: balanceClass, children: balance ? balance.total : '' }, 'b'), after] });
+  return create('div', { className: LABEL_ROW, children: [before, create('div', { className: balanceClass, children: balance && epicBalanceShown() ? balance.total : '' }, 'b'), after] });
 }
 
 // ---- The pill ------------------------------------------------------------------------------
@@ -645,6 +661,8 @@ function labelItem(label: string, name: string) {
 function makeEpicPill(create: any, type: any, steamProps: any) {
   return function EpicAccountPill() {
     const list = useAccounts();
+    // redrawn when "Show Epic wallet balance" changes (turned back on, the balance stayed hidden)
+    usePillPrefs();
     // Redraw when the Epic presence changes (connected, a game started or ended).
     const [, bump] = useState(0);
     useEffect(() => onEpicPresenceChanged(() => bump((n: number) => n + 1)), []);
@@ -703,15 +721,23 @@ function makeEpicPill(create: any, type: any, steamProps: any) {
           : create('div', { children: active ? active.displayName : 'Add accounts...' }, 'n'),
         chevron || null,
         // Steam shows its balance in the pill only when there is one.
-        balance && balance.totalMinor > 0 ? create('div', { className: balanceClass, children: balance.total }, 'bal') : null,
+        balance && balance.totalMinor > 0 && epicBalanceShown() ? create('div', { className: balanceClass, children: balance.total }, 'bal') : null,
       ],
     });
     // Steam's menu component keeps the items it was first given: the key rebuilds it when the
     // active account or its sign-in state changes (else it shows the previous account).
     return create(steamModules()!.jsxRuntime.Fragment, {
-      children: [create(type, { __weener: true, title: 'weener Epic Account Menu', popupClass: steamProps.popupClass, parentalFeature: 0, menuItems: items, onShow: loadBalance, children: pill }, `menu-${active ? active.id : 'none'}-${offline ? 'off' : warn ? 'warn' : 'ok'}-${epicOnlineCount()}-${balance ? balance.total : ''}`), create(ModalHost, {}, 'modal'), create(EpicFriendsHost, {}, 'friends'), create(EpicDialogHost, {}, 'dialogs')],
+      children: [create(type, { __weener: true, title: 'weener Epic Account Menu', popupClass: steamProps.popupClass, parentalFeature: 0, menuItems: items, onShow: loadBalance, children: pill }, `menu-${active ? active.id : 'none'}-${offline ? 'off' : warn ? 'warn' : 'ok'}-${epicOnlineCount()}-${balance ? balance.total : ''}-${epicBalanceShown() ? 'b' : 'nb'}`), create(ModalHost, {}, 'modal'), create(EpicFriendsHost, {}, 'friends'), create(EpicDialogHost, {}, 'dialogs')],
     });
   };
+}
+
+/** Side by side, like Steam's own pills in the title bar, in the order weener's settings give; a
+ * hidden Epic pill stays mounted (it hosts the Epic friends window and weener's dialogs), unseen. */
+function PillRow(p: { epic: any; original: any; create: any }) {
+  const { showEpic, epicAfterSteam } = usePillPrefs();
+  const epic = showEpic ? p.epic : p.create('div', { style: { display: 'none' }, children: p.epic }, 'epic-hidden');
+  return p.create('div', { style: { display: 'flex', alignItems: 'center' }, children: epicAfterSteam ? [p.original, epic] : [epic, p.original] });
 }
 
 const pills = new WeakMap<Function, Function>();
@@ -727,8 +753,7 @@ export const epicAccountPatch: JsxPatch = {
     }
     const original = create(type, props, 'steam-account');
     const epic = withBoundary(create, 'epic-account-menu', create(Pill, {}), () => null, 'epic-account');
-    // Side by side, like Steam's own pills in the title bar.
-    return create('div', { style: { display: 'flex', alignItems: 'center' }, children: [epic, original] }, key);
+    return create(PillRow, { epic, original, create }, key);
   },
 };
 

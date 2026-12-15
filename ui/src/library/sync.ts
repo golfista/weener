@@ -9,11 +9,13 @@
 // stable.
 
 import { call } from '../ipc';
+import { readAccount, writeAccount } from '../steam/accountStorage';
 import { applySearchAliases } from './searchAliases';
 import { onAppOverviewChanges, setPlaytimeProvider } from '../steam/clienthooks';
 import { loadAchievements } from '../epic/achievements';
 import { allEpicGames, epicGame } from '../epic/state';
 import { loadPendingIds } from '../steam/restart';
+import { applyStoreFields, setEpicReleaseDate } from './storeFields';
 
 declare const SteamClient: any;
 declare const appStore: any;
@@ -46,6 +48,15 @@ function shortcutExe(appId: number): Promise<string | null> {
 }
 
 /** A shortcut's program and launch options (Steam's app details). */
+function validLogoPosition(p: any): boolean {
+  if (!p || typeof p !== 'object' || typeof p.pinnedPosition !== 'string' || !/^[A-Za-z]{1,24}$/.test(p.pinnedPosition)) return false;
+  for (const k of ['nWidthPct', 'nHeightPct']) if (k in p && !(typeof p[k] === 'number' && p[k] >= 0 && p[k] <= 100)) return false;
+  return true;
+}
+
+/** Shortcuts found not to be weener's this session (the clean-up pass skips them). */
+const notWeeners = new Set<number>();
+
 function shortcutDetails(appId: number): Promise<{ exe: string; options: string } | null> {
   return new Promise((resolve) => {
     const apps = (window as any).SteamClient && (window as any).SteamClient.Apps;
@@ -193,17 +204,18 @@ export function watchUserArt() {
   };
   apps.ClearCustomArtworkForApp = function (appId: number, type: number, ...rest: any[]) {
     const r = clear.call(this, appId, type, ...rest);
-    Promise.resolve(r).finally(() => note(appId, type, false));
+    Promise.resolve(r).finally(() => note(appId, type, false)).catch(() => {});
     return r;
   };
   apps.__weenerUserArt = true;
 }
 
 /** Applies whatever art epicd says is new for this game. Returns the kinds applied. */
-async function applyArt(appId: number, appName: string): Promise<string[]> {
+async function applyArt(appId: number, appName: string, ready?: any): Promise<string[]> {
   const steamAccountId = steamAccount();
   if (!steamAccountId) return [];
-  const art = await call('art.pending', { appName, appId, steamAccount: steamAccountId }, 120000);
+  // epicd's answer from the batch (art.pendingAll) when there is one, else asked for this game alone
+  const art = ready && typeof ready === 'object' && !ready.deferred && !ready.error ? ready : await call('art.pending', { appName, appId, steamAccount: steamAccountId }, 120000);
   const kinds: Record<string, string> = {};
   for (const [kind, a] of Object.entries<any>(art.assets || {})) {
     if (!a || !a.b64) continue;
@@ -265,7 +277,7 @@ function applyLogoPosition(appId: number, want: any): boolean {
     const store = (window as any).appDetailsStore;
     const overview = (window as any).appStore?.GetAppOverviewByAppID(appId);
     if (!store || !overview || typeof store.GetCustomLogoPosition !== 'function') return false;
-    const mine: Record<string, string> = JSON.parse(localStorage.getItem(LOGO_POS_KEY) || '{}');
+    const mine: Record<string, string> = readAccount<Record<string, string>>(LOGO_POS_KEY, {});
     const cur = store.GetCustomLogoPosition(overview); // null: Steam is still reading it
     if (cur === null) return false;
     const curJson = cur ? JSON.stringify(cur) : '';
@@ -273,16 +285,17 @@ function applyLogoPosition(appId: number, want: any): boolean {
     const wantJson = want && typeof want === 'object' ? JSON.stringify(want) : '';
     if (wantJson === curJson) {
       // already there (weener's earlier run, or the same choice): weener's from now on
-      if (wantJson && !ours) localStorage.setItem(LOGO_POS_KEY, JSON.stringify({ ...mine, [appId]: wantJson }));
+      if (wantJson && !ours) writeAccount(LOGO_POS_KEY, { ...mine, [appId]: wantJson });
       return false;
     }
     if (cur && !ours) return false; // the person's own position
-    if (wantJson) void store.SaveCustomLogoPosition(overview, want);
+    // the server's position goes to Steam only when it is a real one (review 2026-12-15)
+    if (wantJson && validLogoPosition(want)) void Promise.resolve(store.SaveCustomLogoPosition(overview, want)).catch(() => {});
     else if (ours) void store.ClearCustomLogoPosition(overview);
     else return false;
     if (wantJson) mine[appId] = wantJson;
     else delete mine[appId];
-    localStorage.setItem(LOGO_POS_KEY, JSON.stringify(mine));
+    writeAccount(LOGO_POS_KEY, mine);
     return true;
   } catch {
     return false;
@@ -509,7 +522,10 @@ export function ensureEpicOverview(o: any) {
 // Overview objects already given weener's fields (Steam's list rows call this on every draw).
 const prepared = new WeakSet<object>();
 function ensureEpicOverviewUnsafe(o: any) {
-  if (!o || typeof o !== 'object' || prepared.has(o)) return;
+  if (!o || typeof o !== 'object') return;
+  // store data, size on disk, release date (storeFields.ts); looks at the values every time, as Steam can reset them in place
+  applyStoreFields(o);
+  if (prepared.has(o)) return;
   const id = Number(o.appid);
   if (epicMinutes.has(id)) {
     const d = Object.getOwnPropertyDescriptor(o, 'minutes_playtime_forever');
@@ -539,7 +555,9 @@ export async function syncLibrary(): Promise<void> {
   try {
     const [lib, map, paths] = await Promise.all([call('library.list'), call('shortcuts.get'), call('paths')]);
     const games: any[] = lib.games || [];
-    if (!games.length) return;
+    // an empty list from a real refresh (the last account signed out) still cleans up; a missing
+    // library file (updatedAt 0) does nothing (review 2026-12-15)
+    if (!games.length && !(Number(lib.updatedAt) > 0)) return;
     status.progress.total = games.length;
     const exe = `"${paths.epicd}"`;
     const dir = `"${paths.weenerDir}"`;
@@ -606,6 +624,7 @@ export async function syncLibrary(): Promise<void> {
         if (o && !inCollection.has(entry.appId)) toCollect.push(o);
         if (g.epicPlaytime) applyEpicPlaytime(entry.appId, Math.round(g.epicPlaytime / 60));
         if (g.acquired) applyEpicAcquired(entry.appId, Number(g.acquired));
+        if (g.releaseDate) setEpicReleaseDate(entry.appId, Number(g.releaseDate));
         ready.push({ g, appId: entry.appId });
         // Short names for Steam's library search (uefn, rl, fn…; searchAliases.ts).
         applySearchAliases(entry.appId, g.title, o);
@@ -646,9 +665,11 @@ export async function syncLibrary(): Promise<void> {
       const mine = new Set(Object.values(map as Record<string, ShortcutEntry>).map((e) => e && e.appId).concat(ready.map((r) => r.appId)));
       const inLibrary = new Set(games.map((g) => g.appName));
       const all: any[] = (window as any).appStore && (window as any).appStore.allApps ? (window as any).appStore.allApps : [];
-      const candidates = all.filter((o) => o && o.appid > 0x7fffffff && !mine.has(o.appid) && o.app_type === 1073741824);
+      // the person's own shortcuts are asked about once a session (a shortcut's exe doesn't change)
+      const candidates = all.filter((o) => o && o.appid > 0x7fffffff && !mine.has(o.appid) && o.app_type === 1073741824 && !notWeeners.has(o.appid));
       await pool(candidates, 8, async (o: any) => {
         const d = await shortcutDetails(o.appid);
+        if (d && !/epicd\.exe/i.test(d.exe)) notWeeners.add(o.appid);
         const m = d && /epicd\.exe/i.test(d.exe) ? /^\s*launch\s+(\S+)/.exec(d.options) : null;
         if (!m || inLibrary.has(m[1])) return;
         console.warn('[weener] removing the shortcut of a game no signed-in account has', o.appid, o.display_name);
@@ -677,19 +698,29 @@ export async function syncLibrary(): Promise<void> {
     // sync added every game and no restart was asked for until Steam was restarted again).
     if (fresh.length) setTimeout(() => void loadPendingIds(), 2000);
 
-    // Pass 2: artwork and icons, a few games at a time.
-    await pool(ready, 4, async ({ g, appId }) => {
-      try {
-        const applied = await applyArt(appId, g.appName);
-        if (applied.length) console.log(`[weener] ${g.title}: art applied (${applied.join(', ')})`);
-      } catch (e: any) {
-        status.errors.push(`${g.title} art: ${e && e.message ? e.message : e}`);
-      }
-      status.progress.art++;
-    });
+    // Pass 2: artwork and icons. epicd answers 20 games at a time (art.pendingAll reads its files once
+    // for all of them; performance review 2026-12-15), then a few are applied at once.
+    const account = steamAccount();
+    for (let i = 0; i < ready.length; i += 20) {
+      const chunk = ready.slice(i, i + 20);
+      let answers: Record<string, any> = {};
+      if (account)
+        answers = await call('art.pendingAll', { steamAccount: account, games: chunk.map(({ g, appId }) => ({ appName: g.appName, appId })), maxBytes: 16 * 1024 * 1024 }, 120000).catch(() => ({}));
+      await pool(chunk, 4, async ({ g, appId }) => {
+        try {
+          const applied = await applyArt(appId, g.appName, answers && answers[g.appName]);
+          if (applied.length) console.log(`[weener] ${g.title}: art applied (${applied.join(', ')})`);
+        } catch (e: any) {
+          status.errors.push(`${g.title} art: ${e && e.message ? e.message : e}`);
+        }
+        status.progress.art++;
+      });
+    }
     // Achievements for the games the user plays (installed or with Epic play time), so their
-    // pages show them at once; others load when their page is opened.
-    const played = ready.filter(({ g }) => g.installed || g.epicPlaytime);
+    // pages show them at once; others load when their page is opened. Not games no signed-in account
+    // owns (installed by the Epic launcher for another account): Epic has no achievements to give
+    // for them, only "Sign in to an Epic account that owns this game first" (PC2, 2026-12-15).
+    const played = ready.filter(({ g }) => (g.installed || g.epicPlaytime) && (!Array.isArray(g.owners) || g.owners.length > 0));
     await pool(played, 2, async ({ g }) => loadAchievements(g.appName));
     status.last = { at: Date.now(), games: games.length, added: fresh.length };
   } finally {

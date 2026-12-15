@@ -25,8 +25,8 @@ static RUNNING: Mutex<bool> = Mutex::new(false);
 
 /// The last balance read for the active account (null before the first answer).
 pub fn get(state: &State) -> Value {
-    let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
-    let c = CACHE.lock().unwrap();
+    let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
+    let c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     match (c.as_ref(), active) {
         (Some(c), Some(a)) if c.account == a => c.value.clone(),
         _ => Value::Null,
@@ -37,14 +37,14 @@ pub fn get(state: &State) -> Value {
 /// when it differs. Runs on its own thread; a second call while one runs is dropped.
 pub fn refresh_async(state: std::sync::Arc<State>, max_age: Duration) {
     {
-        let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
-        let c = CACHE.lock().unwrap();
+        let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
+        let c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(c), Some(a)) = (c.as_ref(), active) {
             if c.account == a && c.at.elapsed() < max_age {
                 return;
             }
         }
-        let mut r = RUNNING.lock().unwrap();
+        let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         if *r {
             return;
         }
@@ -52,11 +52,11 @@ pub fn refresh_async(state: std::sync::Arc<State>, max_age: Duration) {
     }
     std::thread::spawn(move || {
         let res = read(&state);
-        *RUNNING.lock().unwrap() = false;
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = false;
         match res {
             Ok((account, value)) => {
                 let changed = {
-                    let mut c = CACHE.lock().unwrap();
+                    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
                     let changed = c.as_ref().map(|c| c.account != account || c.value != value).unwrap_or(true);
                     *c = Some(Cached { account, value: value.clone(), at: Instant::now() });
                     changed

@@ -47,14 +47,14 @@ impl PreHash {
     /// The SHA-1 this file had when it was hashed during the download, if it hasn't changed since.
     pub fn hash_of(&self, app: &str, file: &str, path: &Path) -> Option<String> {
         let m = std::fs::metadata(path).ok()?;
-        let seen = self.seen.lock().unwrap();
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let s = seen.get(&(app.to_string(), file.to_string()))?;
         (s.size == m.len() && m.modified().ok()? == s.modified).then(|| s.sha.clone())
     }
 
     #[cfg(test)]
     pub fn count(&self) -> usize {
-        self.seen.lock().unwrap().len()
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     fn follow(&self, cfg: &Path, base: Option<&str>) {
@@ -91,7 +91,7 @@ impl PreHash {
                     let Some(root) = roots.get(&app) else { continue };
                     let Some(p) = crate::lan::safe_join(root, &file) else { continue };
                     if let Some(seen) = hash_file(&p, &mut buf) {
-                        self.seen.lock().unwrap().insert((app.clone(), file), seen);
+                        self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert((app.clone(), file), seen);
                         busy = true;
                     }
                 }

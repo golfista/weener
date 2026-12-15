@@ -205,7 +205,7 @@ pub fn register() {
         let Ok(exe) = std::env::current_exe() else { return };
         let command = format!("\"{}\" uri \"%1\"", exe.display());
         let key = format!("HKCU\\Software\\Classes\\{SCHEME}");
-        let current = std::process::Command::new("reg")
+        let current = crate::sys::windows_command("reg")
             .args(["query", &format!("{key}\\shell\\open\\command"), "/ve"])
             .creation_flags_hidden()
             .output()
@@ -215,7 +215,7 @@ pub fn register() {
             return;
         }
         let run = |args: &[&str]| {
-            let _ = std::process::Command::new("reg").args(args).creation_flags_hidden().output();
+            let _ = crate::sys::windows_command("reg").args(args).creation_flags_hidden().output();
         };
         run(&["add", &key, "/ve", "/d", "URL:Epic Games Launcher (weener)", "/f"]);
         run(&["add", &key, "/v", "URL Protocol", "/d", "", "/f"]);

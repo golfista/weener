@@ -20,6 +20,9 @@ use std::time::Duration;
 use base64::Engine;
 use serde_json::{Value, json};
 
+/// The most a download from the art server or a store is read for (a hostile or broken server must not fill memory).
+const MAX_BODY: u64 = 64 * 1024 * 1024;
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(90)))
@@ -31,7 +34,7 @@ fn agent() -> ureq::Agent {
 fn get_bytes(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
     let mut res = agent.get(url).call().ok()?;
     let mut buf = Vec::new();
-    res.body_mut().as_reader().read_to_end(&mut buf).ok()?;
+    res.body_mut().as_reader().take(MAX_BODY).read_to_end(&mut buf).ok()?; // (capped: review 2026-12-15 nit)
     (!buf.is_empty()).then_some(buf)
 }
 
@@ -94,7 +97,7 @@ pub fn fingerprint(bytes: &[u8]) -> String {
 }
 
 /// What the art depends on, besides time: Epic's image versions, the game's title and version.
-fn inputs(game: &Value, sgdb: bool) -> String {
+pub(crate) fn inputs(game: &Value, sgdb: bool) -> String {
     // "v2": bump when the asset set changes (v2 added icons), so caches are re-resolved once.
     // (The game's own .exe icon is added to a cached answer without re-resolving, below.)
     // The server's revision of the game's links: new links on the server re-resolve the cache.
@@ -153,6 +156,12 @@ fn epic_key_art(agent: &ureq::Agent, game: &Value) -> serde_json::Map<String, Va
 const ART_SERVER: &str = "https://stats.cantv.us/api/art";
 /// How long an answer from the server is used before asking again.
 const ART_SERVER_TTL: Duration = Duration::from_secs(25 * 60);
+
+/// Tests: the art server counts as unreachable (no network), for the next 25 minutes.
+#[cfg(test)]
+pub(crate) fn offline_art_server() {
+    *server_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), None));
+}
 
 fn server_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, Option<Value>)>> {
     static C: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Option<Value>)>>> = std::sync::OnceLock::new();
@@ -309,7 +318,7 @@ fn steamgriddb(agent: &ureq::Agent, key: &str, title: &str) -> serde_json::Map<S
     let get = |url: &str| -> Option<Value> {
         let mut res = agent.get(url).header("Authorization", &format!("Bearer {key}")).call().ok()?;
         let mut buf = Vec::new();
-        res.body_mut().as_reader().read_to_end(&mut buf).ok()?;
+        res.body_mut().as_reader().take(MAX_BODY).read_to_end(&mut buf).ok()?; // (capped: review 2026-12-15 nit)
         serde_json::from_slice(&buf).ok()
     };
     let term: String = title.chars().filter(|c| !matches!(c, '™' | '®' | '©')).collect();
@@ -341,6 +350,67 @@ fn steamgriddb(agent: &ureq::Agent, key: &str, title: &str) -> serde_json::Map<S
     assets
 }
 
+/// weener's SteamGridDB relay (stats.cantv.us/api/sgdb): the same art as `steamgriddb`, found with
+/// weener's own key on the server; the pictures come from SteamGridDB's image server (no key there).
+const SGDB_RELAY: &str = "https://stats.cantv.us/api/sgdb";
+
+/// The relay's answer for a title: only a 200 with `found` true or false is one. HTTP 429 (too many
+/// lookups from this address), 5xx (503 while the server has no key, a Cloudflare error) and anything else
+/// is "no answer, try later": never read as "not found", which would be stored and not asked again for a
+/// day (leftover of the 2026-12-15 review; checked here instead of leaving it to the HTTP client's default).
+fn relay_get(agent: &ureq::Agent, url: &str) -> Option<Value> {
+    let Ok(mut res) = agent.get(url).config().http_status_as_error(false).build().call() else {
+        relay_backoff();
+        return None;
+    };
+    let status = res.status().as_u16();
+    if status != 200 {
+        if status == 429 || status >= 500 {
+            crate::log(&format!("art: weener's SteamGridDB relay answered HTTP {status}; trying again later"));
+            relay_backoff();
+        }
+        return None;
+    }
+    let mut buf = Vec::new();
+    res.body_mut().as_reader().take(MAX_BODY).read_to_end(&mut buf).ok()?;
+    serde_json::from_slice::<Value>(&buf).ok().filter(|v| v["found"].is_boolean())
+}
+
+/// After an HTTP 429, a 5xx or no connection the relay isn't asked again for this long, so one sync of 200 games
+/// doesn't send the rest of them into its rate limit (300 lookups an hour per address) or an outage.
+const RELAY_BACKOFF_SECS: u64 = 300;
+static RELAY_QUIET_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn relay_backoff() {
+    RELAY_QUIET_UNTIL.store(crate::accounts::now() + RELAY_BACKOFF_SECS, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn relay_quiet() -> bool {
+    crate::accounts::now() < RELAY_QUIET_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// None when the relay didn't answer (unreachable, no key on the server, too many lookups).
+fn sgdb_relay(agent: &ureq::Agent, title: &str) -> Option<serde_json::Map<String, Value>> {
+    if relay_quiet() {
+        return None;
+    }
+    let mut assets = serde_json::Map::new();
+    let v = relay_get(agent, &format!("{SGDB_RELAY}?title={}", encode(title)))?;
+    if v["found"] != true {
+        return Some(assets);
+    }
+    let kinds: [(&str, Option<(u32, u32)>); 5] = [("capsule", None), ("header", Some((920, 430))), ("hero", None), ("logo", None), ("icon", Some((256, 256)))];
+    for (kind, crop) in kinds {
+        let Some(url) = v["assets"][kind].as_str().filter(|u| u.starts_with("https://cdn2.steamgriddb.com/") && u.len() < 400) else { continue };
+        let Some(b) = get_bytes(agent, url) else { continue };
+        if kind == "logo" && !b.starts_with(b"\x89PNG") {
+            continue;
+        }
+        assets.insert(kind.into(), asset(b, ext_of(url), crop));
+    }
+    Some(assets)
+}
+
 fn asset(bytes: Vec<u8>, ext: &str, crop: Option<(u32, u32)>) -> Value {
     json!({
         "fp": fingerprint(&bytes),
@@ -362,35 +432,25 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
     let cache = cache_dir.join(format!("{app}.json"));
     let now = crate::accounts::now();
     let old = std::fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    if let Some(v) = old.clone() {
-        // A record kept after a lookup that came back without the main picture (no connection, a
-        // store down) is tried again at `retryAt`, whatever its inputs say.
-        // New inputs (new pictures in the library, new links on the art server) are looked up at once,
-        // also during that wait (the Fortnite modes' covers and icons waited 2 hours, 2026-12-14).
-        let same_inputs = v["inputs"].as_str() == Some(inputs(game, sgdb_key.is_some()).as_str());
-        // a banner from Epic with no logo record from before the empty logo (2026-12-15): looked up again
-        let same_inputs = same_inputs && !(v["source"] == "epic" && v["assets"]["hero"].is_object() && !v["assets"]["logo"].is_object());
-        let fresh = match v["retryAt"].as_u64() {
-            Some(r) => now < r && same_inputs,
-            None => same_inputs && now.saturating_sub(v["resolvedAt"].as_u64().unwrap_or(0)) < MAX_AGE,
-        };
-        if fresh {
+    // (no clone of the record, base64 and all: performance review 2026-12-15 #2c)
+    let old = match old {
+        Some(mut v) if cache_fresh(&v, game, sgdb_key, now) => {
             // Installed since: the game's own icon replaces the cached one (no other art changes).
             // Not Fortnite's: its icon is always the server's default blue "F" (a seasonal .exe icon
             // would bring a season's colour back; user, 2026-12-13).
-            let mut v = v;
             let keep_server_icon = v["serverIcon"] == true || (v["source"] == "weener" && v["assets"]["icon"].is_object());
             if let Some(b) = exe_icon(cache_dir, game).filter(|_| !keep_server_icon) {
                 if v["assets"]["icon"]["fp"].as_str() != Some(fingerprint(&b).as_str()) {
                     if let Some(assets) = v["assets"].as_object_mut() {
                         assets.insert("icon".into(), asset(b, "png", None));
-                        let _ = crate::sys::write_atomic(&cache, v.to_string());
+                        let _ = write_cache(&cache, &v);
                     }
                 }
             }
             return Ok(v);
         }
-    }
+        other => other,
+    };
     let agent = agent();
     let title = game["title"].as_str().unwrap_or(app);
     let mut out = json!({ "source": "epic", "assets": {} });
@@ -470,13 +530,27 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
         }
     }
 
-    // 2. SteamGridDB, when the user set a key (WEENER → Settings).
+    // 2. SteamGridDB: with the person's own key when they set one (weener's settings), else through
+    // weener's relay, which holds weener's own key on the server (user, 2026-12-15: "lets host our own
+    // relay for our steamgriddb key so it does not get leaked"): no key needed on any PC.
+    let mut relay_answered = false;
+    let mut relay_silent = false;
     if out["source"] == "epic" {
-        if let Some(key) = sgdb_key {
-            let assets = steamgriddb(&agent, key, title);
-            if assets.contains_key("capsule") {
-                out = json!({ "source": "steamgriddb", "assets": assets });
-            }
+        let assets = match sgdb_key {
+            Some(key) => steamgriddb(&agent, key, title),
+            None => match sgdb_relay(&agent, title) {
+                Some(a) => {
+                    relay_answered = true;
+                    a
+                }
+                None => {
+                    relay_silent = true;
+                    serde_json::Map::new()
+                }
+            },
+        };
+        if assets.contains_key("capsule") {
+            out = json!({ "source": "steamgriddb", "assets": assets });
         }
     }
 
@@ -542,6 +616,28 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
     if server_icon {
         out["serverIcon"] = json!(true);
     }
+    // The relay didn't answer (429, 5xx, offline) for a game whose art came from SteamGridDB before: its
+    // record stays (the Epic art that would replace it has the title painted in and the old logo clear: the
+    // title twice again), and the relay is asked again in 2 hours, as for a lookup with no cover below.
+    if relay_silent && out["source"] == "epic" {
+        if let Some(keep) = keep_for_silent_relay(old.as_ref(), now, &inputs(game, sgdb_key.is_some())) {
+            let _ = write_cache(&cache, &keep);
+            return Ok(keep);
+        }
+        // Epic's own art stands for now, and the relay is asked again in 2 hours, not at every call
+        // (`cache_fresh` asks it once a day from `relayAt2`).
+        out["relayAt2"] = json!(now.saturating_sub(24 * 3600 - RETRY_INCOMPLETE));
+    }
+    // (only an answer counts: while the relay had no key yet it answered 503, and those games then
+    // waited a day; `relayAt2`, so the marks from then are ignored)
+    if relay_answered {
+        out["relayAt2"] = json!(now);
+    }
+    // A picture that didn't download this time (90 s timeout, no retry) must not look like one the
+    // source doesn't have: `pending` clears a kind the record lacks, so one dropped logo took the logo
+    // off a game that had it. The previous record's picture of that kind stays while the same source
+    // answers again (review 2026-12-15 B8).
+    keep_missing_assets(&mut out, old.as_ref());
     out["inputs"] = json!(inputs(game, sgdb_key.is_some()));
     out["resolvedAt"] = json!(now);
     let _ = std::fs::create_dir_all(cache_dir);
@@ -564,19 +660,169 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
         // the inputs this lookup was made with, so the wait isn't skipped as "new inputs" each time
         keep["inputs"] = looked_up_with;
         if keep["assets"].as_object().is_some_and(|a| !a.is_empty()) {
-            let _ = crate::sys::write_atomic(&cache, keep.to_string());
+            let _ = write_cache(&cache, &keep);
         }
         return Ok(keep);
     }
     if out["assets"].as_object().is_some_and(|a| !a.is_empty()) {
-        let _ = crate::sys::write_atomic(&cache, out.to_string());
+        let _ = write_cache(&cache, &out);
     }
     Ok(out)
+}
+
+/// Whether a cached record (with or without its base64) still stands: nothing it was looked up with
+/// changed and it isn't due. Used by `resolve` and by `resolve_lite`, so both decide alike.
+fn cache_fresh(v: &Value, game: &Value, sgdb_key: Option<&str>, now: u64) -> bool {
+    // A record kept after a lookup that came back without the main picture (no connection, a
+    // store down) is tried again at `retryAt`, whatever its inputs say.
+    // New inputs (new pictures in the library, new links on the art server) are looked up at once,
+    // also during that wait (the Fortnite modes' covers and icons waited 2 hours, 2026-12-14).
+    let same_inputs = v["inputs"].as_str() == Some(inputs(game, sgdb_key.is_some()).as_str());
+    // a banner from Epic with no logo record from before the empty logo (2026-12-15): looked up again
+    let same_inputs = same_inputs && !(v["source"] == "epic" && v["assets"]["hero"].is_object() && !v["assets"]["logo"].is_object());
+    // art from Epic's store pictures: weener's SteamGridDB relay is asked again (once a day)
+    let same_inputs = same_inputs && !(v["source"] == "epic" && sgdb_key.is_none() && now.saturating_sub(v["relayAt2"].as_u64().unwrap_or(0)) > 24 * 3600);
+    match v["retryAt"].as_u64() {
+        Some(r) => now < r && same_inputs,
+        None => same_inputs && now.saturating_sub(v["resolvedAt"].as_u64().unwrap_or(0)) < MAX_AGE,
+    }
+}
+
+// ---- The cache's metadata sidecar (performance review 2026-12-15 #2c) -----------------------------
+// `data\art\<AppName>.json` holds the pictures as base64 (up to 16 MB, 344 MB over 214 games), and
+// deciding that nothing is to be done only needs the record without them. `<AppName>.meta` is that
+// record, tied to the exact cache file it came from by its size and modification time; a cache with no
+// sidecar, or a changed one, is parsed once and the sidecar made (migrated on read; old caches keep
+// working). The extension isn't `json`, so nothing that lists the cache folder takes it for a cache.
+
+fn meta_path(cache: &Path) -> std::path::PathBuf {
+    cache.with_extension("meta")
+}
+
+/// (size, modification time in ns) of a file: what ties a sidecar to its cache.
+fn stamp(path: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((m.len(), u64::try_from(t).ok()?))
+}
+
+/// The record without the pictures' base64 (everything else, fingerprints included, stays).
+fn without_b64(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(assets) = v["assets"].as_object_mut() {
+        for a in assets.values_mut() {
+            if let Some(m) = a.as_object_mut() {
+                m.remove("b64");
+            }
+        }
+    }
+    v
+}
+
+/// Writes the sidecar for the cache file as it is now (`record` = what was written to it).
+fn write_meta(cache: &Path, record: &Value) {
+    let Some((len, mtime)) = stamp(cache) else { return };
+    let meta = json!({ "len": len, "mtime": mtime, "record": without_b64(record) });
+    let _ = crate::sys::write_atomic(meta_path(cache), meta.to_string());
+}
+
+/// Writes a cache record, and its sidecar.
+fn write_cache(cache: &Path, record: &Value) -> std::io::Result<()> {
+    crate::sys::write_atomic(cache, record.to_string())?;
+    write_meta(cache, record);
+    Ok(())
+}
+
+/// The cache's record without base64: from the sidecar while it matches the cache file, else parsed
+/// from the cache once (and the sidecar made). None when there is no readable cache.
+pub fn cached_meta(cache: &Path) -> Option<Value> {
+    let now = stamp(cache)?;
+    if let Some(m) = std::fs::read_to_string(meta_path(cache)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        if m["len"].as_u64() == Some(now.0) && m["mtime"].as_u64() == Some(now.1) && m["record"].is_object() {
+            return Some(m["record"].clone());
+        }
+    }
+    let record: Value = std::fs::read_to_string(cache).ok().and_then(|t| serde_json::from_str(&t).ok())?;
+    write_meta(cache, &record);
+    Some(without_b64(&record))
+}
+
+/// `resolve`, for deciding what to apply: when the cached record still stands it comes back from the
+/// sidecar, **without** its pictures' base64 (`true`); anything that needs looking up, or a game icon
+/// that changed, goes through `resolve` and comes back whole (`false`). Same decisions as `resolve`.
+pub fn resolve_lite(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result<(Value, bool), String> {
+    let app = game["appName"].as_str().ok_or("game has no appName")?;
+    let cache = cache_dir.join(format!("{app}.json"));
+    if let Some(v) = cached_meta(&cache).filter(|v| cache_fresh(v, game, sgdb_key, crate::accounts::now())) {
+        // Same check as `resolve`'s: an installed game's own icon replaces the cached one.
+        let keep_server_icon = v["serverIcon"] == true || (v["source"] == "weener" && v["assets"]["icon"].is_object());
+        let icon_changed = !keep_server_icon && exe_icon_fp(cache_dir, game).is_some_and(|fp| v["assets"]["icon"]["fp"].as_str() != Some(fp.as_str()));
+        if !icon_changed {
+            return Ok((v, true));
+        }
+    }
+    resolve(game, cache_dir, sgdb_key).map(|v| (v, false))
+}
+
+/// The record that stays when the relay gave no answer: the previous one, if it was SteamGridDB's with a cover,
+/// tried again in 2 hours with the inputs of this lookup.
+fn keep_for_silent_relay(old: Option<&Value>, now: u64, inputs: &str) -> Option<Value> {
+    let mut keep = old.filter(|o| o["source"] == "steamgriddb" && o["assets"]["capsule"].is_object())?.clone();
+    keep["retryAt"] = json!(now + RETRY_INCOMPLETE);
+    keep["inputs"] = json!(inputs);
+    Some(keep)
+}
+
+/// Fills the kinds a fresh record lacks from the previous record of the same source. A failed download
+/// and a picture the source doesn't have look the same here (both are just absent), so a picture the
+/// source dropped for good stays until the source or its inputs change; that is the cheaper mistake
+/// than clearing art the person sees. Only when the new record has its cover (a real lookup).
+fn keep_missing_assets(out: &mut Value, old: Option<&Value>) {
+    let Some(old) = old else { return };
+    if old["source"] != out["source"] || !out["assets"]["capsule"].is_object() {
+        return;
+    }
+    let epic = out["source"] == "epic";
+    let (Some(from), Some(to)) = (old["assets"].as_object(), out["assets"].as_object_mut()) else { return };
+    // Epic's wide art has the title painted in and goes with a blank logo (never a real one over it: the
+    // title twice). If the banner is the one carried over, its logo comes with it, as a group.
+    if epic && !to.contains_key("hero") && from.get("hero").is_some_and(Value::is_object) {
+        for kind in ["hero", "header", "logo"] {
+            match from.get(kind).filter(|a| a.is_object()) {
+                Some(a) => {
+                    to.insert(kind.to_string(), a.clone());
+                }
+                None if kind == "logo" => {
+                    to.remove("logo");
+                }
+                None => {}
+            }
+        }
+    }
+    for kind in ["capsule", "header", "hero", "logo", "icon"] {
+        if let (false, Some(a)) = (to.contains_key(kind), from.get(kind).filter(|a| a.is_object())) {
+            to.insert(kind.to_string(), a.clone());
+        }
+    }
 }
 
 /// The installed game's executable icon as a 256 px PNG, cached in `dataicons-exe<AppName>.png`
 /// (re-read when the game is installed again or updated).
 fn exe_icon(cache_dir: &Path, game: &Value) -> Option<Vec<u8>> {
+    let out = exe_icon_file(cache_dir, game)?;
+    std::fs::read(&out).ok().filter(|b| b.len() > 100)
+}
+
+/// The fingerprint of the game's executable icon (what `fingerprint(&exe_icon(..))` gives), by the
+/// memoised file fingerprint: no read of the PNG while it is unchanged.
+fn exe_icon_fp(cache_dir: &Path, game: &Value) -> Option<String> {
+    let out = exe_icon_file(cache_dir, game)?;
+    let m = std::fs::metadata(&out).ok().filter(|m| m.is_file() && m.len() > 100)?;
+    file_fp(&out, m.len(), m.modified().ok()?)
+}
+
+/// Extracts the icon when needed and says where the file is.
+fn exe_icon_file(cache_dir: &Path, game: &Value) -> Option<std::path::PathBuf> {
     let app = game["appName"].as_str()?;
     let data = cache_dir.parent()?;
     let out = data.join("icons-exe").join(format!("{}.png", crate::launch::file_name(app)));
@@ -595,13 +841,18 @@ fn exe_icon(cache_dir: &Path, game: &Value) -> Option<Vec<u8>> {
         if let Some(exe) = exe.filter(|e| e.is_file() && stale(e)) {
             let _ = std::fs::create_dir_all(out.parent()?);
             const SCRIPT: &str = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class WeenerIco { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern uint PrivateExtractIcons(string f,int i,int cx,int cy,IntPtr[] h,IntPtr[] id,uint n,uint flags); [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h); }'; Add-Type -AssemblyName System.Drawing; $h=New-Object IntPtr[] 1; $id=New-Object IntPtr[] 1; $n=[WeenerIco]::PrivateExtractIcons($env:WEENER_EXE,0,256,256,$h,$id,1,0); if($n -ge 1 -and $h[0] -ne [IntPtr]::Zero){ $ic=[System.Drawing.Icon]::FromHandle($h[0]); $ic.ToBitmap().Save($env:WEENER_OUT,[System.Drawing.Imaging.ImageFormat]::Png); [void][WeenerIco]::DestroyIcon($h[0]) }"#;
-            let _ = crate::sys::hide_window(std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]))
+            let _ = crate::sys::hide_window(crate::sys::windows_command("powershell").args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]))
                 .env("WEENER_EXE", &exe)
                 .env("WEENER_OUT", &out)
                 .output();
+            // No icon came out: an empty file stands for "tried", so PowerShell isn't started again at
+            // every art.pending until the .exe changes (review 2026-12-15 nit); read below as none.
+            if !out.exists() {
+                let _ = std::fs::write(&out, b"");
+            }
         }
     }
-    std::fs::read(&out).ok().filter(|b| b.len() > 100)
+    Some(out)
 }
 
 // ---- Applying, without ever overwriting the user's own art ----------------------------------
@@ -731,8 +982,28 @@ fn grid_file(grid: &Path, app_id: u64, kind: &str) -> Option<std::path::PathBuf>
     ["png", "jpg", "jpeg", "webp"].iter().map(|e| grid.join(format!("{app_id}{suffix}.{e}"))).find(|p| p.is_file())
 }
 
-fn file_fp(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|b| fingerprint(&b))
+/// Fingerprints of files already read, by path, tied to the size and modification time they had
+/// (performance review 2026-12-15 #2b: every sync read each of a game's grid files about three times).
+static FP_MEMO: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (u64, std::time::SystemTime, String)>>> = std::sync::LazyLock::new(Default::default);
+
+/// The fingerprint of a file's bytes, from the memo while its size and modification time are the ones it
+/// was read with. A file written in the last 2 seconds is read every time and not remembered: a second
+/// write of the same size within the clock's granularity must not be missed (the same rule git uses).
+fn file_fp(path: &Path, len: u64, mtime: std::time::SystemTime) -> Option<String> {
+    if let Some((l, t, fp)) = FP_MEMO.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        if *l == len && *t == mtime {
+            return Some(fp.clone());
+        }
+    }
+    let fp = fingerprint(&std::fs::read(path).ok()?);
+    if mtime.elapsed().is_ok_and(|age| age > Duration::from_secs(2)) {
+        let mut memo = FP_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        if memo.len() > 8192 {
+            memo.clear();
+        }
+        memo.insert(path.to_path_buf(), (len, mtime, fp.clone()));
+    }
+    Some(fp)
 }
 
 /// Every file Steam has for this kind (`<appid>p.png` and `<appid>p.jpg` can both be there: Steam
@@ -744,23 +1015,38 @@ fn grid_files(grid: &Path, app_id: u64, kind: &str) -> Vec<(std::path::PathBuf, 
         .map(|e| grid.join(format!("{app_id}{suffix}.{e}")))
         .filter_map(|p| {
             let m = std::fs::metadata(&p).ok().filter(|m| m.is_file())?;
-            Some((p.clone(), file_fp(&p)?, m.modified().ok()?))
+            let at = m.modified().ok()?;
+            Some((p.clone(), file_fp(&p, m.len(), at)?, at))
         })
         .collect();
     v.sort_by(|a, b| b.2.cmp(&a.2));
     v
 }
 
+/// A game's grid files of every kind, listed once per `pending` (it asked for each kind's three times;
+/// performance review 2026-12-15 #2).
+struct GridFiles(Vec<(&'static str, Vec<(std::path::PathBuf, String, std::time::SystemTime)>)>);
+
+impl GridFiles {
+    fn read(grid: &Path, app_id: u64) -> GridFiles {
+        GridFiles(KINDS.iter().map(|(kind, _)| (*kind, grid_files(grid, app_id, kind))).collect())
+    }
+
+    fn of(&self, kind: &str) -> &[(std::path::PathBuf, String, std::time::SystemTime)] {
+        self.0.iter().find(|(k, _)| *k == kind).map_or(&[], |(_, v)| v.as_slice())
+    }
+}
+
 /// When weener last applied art for this game here: the newest grid file (of any kind) that is one
 /// weener recorded, or a record's `at`. None when nothing is known.
-fn weener_since(applied: &Value, grid: &Path, app_id: u64) -> Option<std::time::SystemTime> {
+fn weener_since(applied: &Value, listed: &GridFiles) -> Option<std::time::SystemTime> {
     let mut best: Option<std::time::SystemTime> = None;
     for (kind, _) in KINDS.iter() {
         let rec = &applied[*kind];
         let known = known_files(rec);
-        for (_, f, at) in grid_files(grid, app_id, kind) {
-            if known.contains(&f) && best.is_none_or(|b| at > b) {
-                best = Some(at);
+        for (_, f, at) in listed.of(kind) {
+            if known.contains(f) && best.is_none_or(|b| *at > b) {
+                best = Some(*at);
             }
         }
         if let Some(t) = rec["at"].as_u64().map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s)) {
@@ -794,7 +1080,8 @@ fn known_files(rec: &Value) -> Vec<String> {
 ///   Fortnite art although the server had the season's): weener's, applied.
 pub fn pending(art: &Value, applied: &Value, grid: &Path, app_id: u64, user: &Value) -> Value {
     let mut out = serde_json::Map::new();
-    let since = weener_since(applied, grid, app_id);
+    let listed = GridFiles::read(grid, app_id);
+    let since = weener_since(applied, &listed);
     for (kind, a) in art["assets"].as_object().into_iter().flatten() {
         if user[kind.as_str()] == true {
             continue;
@@ -817,7 +1104,7 @@ pub fn pending(art: &Value, applied: &Value, grid: &Path, app_id: u64, user: &Va
         // A file older than weener's latest art for this game can't be a picture the person put there
         // afterwards: it's left from before (the second PC's 2017 set came from a weener that kept no
         // record, and weener's later files sat beside it as .jpg copies).
-        let files = grid_files(grid, app_id, kind);
+        let files = listed.of(kind);
         let known = known_files(rec);
         // when weener applied this kind: its record's time (kept since 2026-12-15); for an older
         // record, when weener last applied any kind here (once, for records from before)
@@ -847,7 +1134,7 @@ pub fn pending(art: &Value, applied: &Value, grid: &Path, app_id: u64, user: &Va
         if !rec.is_object() {
             continue;
         }
-        let files = grid_files(grid, app_id, kind);
+        let files = listed.of(kind);
         let Some((_, newest, at)) = files.first() else { continue };
         let known = known_files(rec);
         let kind_since = rec["at"].as_u64().map(|t| std::time::UNIX_EPOCH + Duration::from_secs(t.saturating_sub(60))).or(since);
@@ -890,25 +1177,43 @@ pub fn applied_for(entry: &Value, account: &str, grid: &Path, app_id: u64) -> Va
     shared
 }
 
+/// Waits (5 s at most, for all kinds together) until Steam has written each applied kind's file just
+/// now. Steam writes it right after SetCustomArtworkForApp resolves; the old loop stopped at the
+/// first file of the kind, which could be the old `7p.jpg` while the new `7p.png` was still coming,
+/// so the new file was never recorded as weener's (review 2026-12-15 R1). Called without the library
+/// lock held (the wait used to run 5 s per kind inside it).
+pub fn wait_for_written(grid: &Path, app_id: u64, kinds: &Value) {
+    let since = std::time::SystemTime::now() - Duration::from_secs(20);
+    let wanted: Vec<&str> = kinds.as_object().into_iter().flatten().map(|(k, _)| k.as_str()).filter(|k| *k != "icon").collect();
+    for _ in 0..25 {
+        if wanted.iter().all(|k| grid_files(grid, app_id, k).first().is_some_and(|(_, _, at)| *at >= since)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// After Steam saved the art: remembers, per kind, the source fingerprint and the file's own.
+#[cfg(test)]
 pub fn record_applied(grid: &Path, app_id: u64, kinds: &Value, applied: &mut Value, wait: bool) {
+    record_applied_keeping(grid, app_id, kinds, applied, wait, None)
+}
+
+/// `backup`: where a file deleted as an "older copy" that weener has no record of is kept first (weener's own
+/// data folder, never the Steam folder: it holds only `secur32.dll` and `weener\`; review 2026-12-15 R2).
+pub fn record_applied_keeping(grid: &Path, app_id: u64, kinds: &Value, applied: &mut Value, wait: bool, backup: Option<&Path>) {
     if !applied.is_object() {
         *applied = json!({});
+    }
+    if wait {
+        wait_for_written(grid, app_id, kinds);
     }
     for (kind, fp) in kinds.as_object().into_iter().flatten() {
         if kind == "icon" {
             applied["icon"] = json!({ "fp": fp });
             continue;
         }
-        // Steam writes the file right after SetCustomArtworkForApp resolves; allow a moment.
-        let mut files = Vec::new();
-        for _ in 0..if wait { 25 } else { 1 } {
-            files = grid_files(grid, app_id, kind);
-            if !files.is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        let files = grid_files(grid, app_id, kind);
         let Some((_, newest, _)) = files.first().cloned() else { continue };
         // the files weener wrote before stay known (up to 20), so an older one of weener's is
         // never taken for the user's
@@ -923,6 +1228,16 @@ pub fn record_applied(grid: &Path, app_id: u64, kinds: &Value, applied: &mut Val
         let newest_at = files.first().map(|x| x.2);
         for (path, f, at) in files.iter().skip(1) {
             if history.contains(f) || newest_at.is_some_and(|n| *at < n) {
+                // A file weener has no record of is only guessed to be a leftover (by its time, and
+                // Explorer keeps a copied file's old time): kept in weener's data folder first, so art the person
+                // copied in is never lost (review 2026-12-15 R2).
+                if let (false, Some(keep)) = (history.contains(f), backup) {
+                    if std::fs::create_dir_all(keep).is_ok() {
+                        if let Some(name) = path.file_name() {
+                            let _ = std::fs::copy(path, keep.join(name));
+                        }
+                    }
+                }
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -933,6 +1248,29 @@ pub fn record_applied(grid: &Path, app_id: u64, kinds: &Value, applied: &mut Val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_download_keeps_the_picture_it_had() {
+        let old = json!({ "source": "steamgriddb", "assets": { "capsule": { "fp": "a" }, "logo": { "fp": "l" } } });
+        let mut out = json!({ "source": "steamgriddb", "assets": { "capsule": { "fp": "b" } } });
+        keep_missing_assets(&mut out, Some(&old));
+        assert_eq!(out["assets"]["capsule"]["fp"], "b");
+        assert_eq!(out["assets"]["logo"]["fp"], "l");
+        // another source: nothing carried over
+        let mut other = json!({ "source": "epic", "assets": { "capsule": { "fp": "b" } } });
+        keep_missing_assets(&mut other, Some(&old));
+        assert!(!other["assets"]["logo"].is_object());
+        // Epic's banner carried over brings its blank logo, not the new real one (title twice)
+        let old_epic = json!({ "source": "epic", "assets": { "capsule": { "fp": "a" }, "hero": { "fp": "h" }, "header": { "fp": "hd" }, "logo": { "fp": "blank" } } });
+        let mut new_epic = json!({ "source": "epic", "assets": { "capsule": { "fp": "b" }, "logo": { "fp": "real" } } });
+        keep_missing_assets(&mut new_epic, Some(&old_epic));
+        assert_eq!(new_epic["assets"]["hero"]["fp"], "h");
+        assert_eq!(new_epic["assets"]["logo"]["fp"], "blank");
+        // no cover: not a real lookup
+        let mut nocover = json!({ "source": "steamgriddb", "assets": {} });
+        keep_missing_assets(&mut nocover, Some(&old));
+        assert!(nocover["assets"].as_object().unwrap().is_empty());
+    }
 
     #[test]
     fn icons_as_ico() {
@@ -952,6 +1290,55 @@ mod tests {
         assert!(icon_repoint(ico, None).is_none());
         assert!(!is_weener_png_icon(r"C:\games\Fortnite.png"));
         assert!(!is_weener_png_icon(r"C:\program files (x86)\steam\weener\data\icons\Fortnite.ico"));
+    }
+
+    /// One-shot local HTTP server: answers every request with the status and body, returns its address.
+    fn serve(status: &'static str, body: &'static str) -> String {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut b = [0u8; 2048];
+                let _ = std::io::Read::read(&mut c, &mut b);
+                let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        format!("http://{addr}/api/sgdb")
+    }
+
+    #[test]
+    fn a_silent_relay_keeps_the_steamgriddb_art() {
+        offline_art_server();
+        let old = json!({ "source": "steamgriddb", "assets": { "capsule": { "fp": "a" }, "logo": { "fp": "l" } }, "inputs": "old", "resolvedAt": 5 });
+        let keep = keep_for_silent_relay(Some(&old), 1000, "new").unwrap();
+        assert_eq!((keep["assets"].clone(), keep["retryAt"].as_u64(), keep["inputs"].as_str()), (old["assets"].clone(), Some(1000 + RETRY_INCOMPLETE), Some("new")));
+        // nothing from SteamGridDB before (Epic's art, Steam's, none), or no cover in it: nothing to keep
+        assert!(keep_for_silent_relay(None, 1000, "new").is_none());
+        assert!(keep_for_silent_relay(Some(&json!({ "source": "epic", "assets": { "capsule": {} } })), 1000, "new").is_none());
+        assert!(keep_for_silent_relay(Some(&json!({ "source": "steamgriddb", "assets": { "logo": {} } })), 1000, "new").is_none());
+        // and the record then counts as fresh for the 2 hours, and not after
+        let mut g = json!({ "appName": "G", "title": "G", "installed": null });
+        g["imageVersions"] = Value::Null;
+        let mut k = keep_for_silent_relay(Some(&old), crate::accounts::now(), &inputs(&g, false)).unwrap();
+        k["resolvedAt"] = json!(0); // far older than MAX_AGE: only the retry time holds it
+        assert!(cache_fresh(&k, &g, None, crate::accounts::now() + 60));
+        assert!(!cache_fresh(&k, &g, None, crate::accounts::now() + RETRY_INCOMPLETE + 60));
+    }
+
+    #[test]
+    fn the_relay_failing_is_no_answer_not_not_found() {
+        let a = agent();
+        // too many lookups, no key on the server, a bad gateway: try later, whatever the body says
+        for (status, body) in [("429 Too Many Requests", r#"{"found":false,"assets":{}}"#), ("503 Service Unavailable", r#"{"found":false}"#), ("502 Bad Gateway", "bad gateway"), ("500 Internal Server Error", r#"{"found":false}"#), ("404 Not Found", r#"{"found":false}"#)] {
+            assert!(relay_get(&a, &serve(status, body)).is_none(), "{status}");
+        }
+        // a 200 that isn't the relay's answer (an error page, no found flag) is none either
+        assert!(relay_get(&a, &serve("200 OK", "<html>captive portal</html>")).is_none());
+        assert!(relay_get(&a, &serve("200 OK", r#"{"error":"x"}"#)).is_none());
+        // the real answers: not found (kept as one) and found
+        assert_eq!(relay_get(&a, &serve("200 OK", r#"{"found":false,"assets":{}}"#)).unwrap()["found"], false);
+        assert_eq!(relay_get(&a, &serve("200 OK", r#"{"found":true,"assets":{"capsule":"https://cdn2.steamgriddb.com/x.png"}}"#)).unwrap()["found"], true);
     }
 
     #[test]
@@ -1120,4 +1507,16 @@ mod tests {
         let entry = json!({ "artApplied": rec, "artAppliedBy": { "2": own } });
         assert!(kinds(&pending(&art("b"), &applied_for(&entry, "2", &b, 7), &b, 7, &Value::Null)).is_empty());
     }
+}
+
+/// Tests: forget every remembered file fingerprint (the cost of a first read).
+#[cfg(test)]
+pub(crate) fn clear_fp_memo() {
+    FP_MEMO.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Tests: `grid_files` for the memo test.
+#[cfg(test)]
+pub(crate) fn grid_files_for_test(grid: &Path, app_id: u64, kind: &str) -> Vec<(std::path::PathBuf, String, std::time::SystemTime)> {
+    grid_files(grid, app_id, kind)
 }

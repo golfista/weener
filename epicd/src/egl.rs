@@ -33,11 +33,27 @@ fn env_dir(var: &str, default: &str) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(default))
 }
 
-/// The new launcher's data folder from the registry (`AppDataPath`).
+/// The new launcher's data folder from the registry (`AppDataPath`). `reg query` is a process start, and
+/// `scan` runs with every library refresh: the answer is kept while its folder still has the launcher's
+/// `installations.jsonl` (performance review 2026-12-15 #10), and "no launcher" for 5 minutes.
 fn registry_app_data() -> Option<PathBuf> {
+    static KNOWN: std::sync::Mutex<Option<(std::time::Instant, Option<PathBuf>)>> = std::sync::Mutex::new(None);
+    if let Some((at, found)) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        match &found {
+            Some(dir) if dir.join("installations.jsonl").is_file() => return found,
+            None if at.elapsed() < std::time::Duration::from_secs(300) => return None,
+            _ => {}
+        }
+    }
+    let found = query_registry_app_data();
+    *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), found.clone()));
+    found
+}
+
+fn query_registry_app_data() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let out = crate::sys::hide_window(std::process::Command::new("reg").args(["query", r"HKCU\Software\Epic Games\EpicGamesLauncher", "/v", "AppDataPath"])).output().ok()?;
+        let out = crate::sys::hide_window(crate::sys::windows_command("reg").args(["query", r"HKCU\Software\Epic Games\EpicGamesLauncher", "/v", "AppDataPath"])).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.lines().find(|l| l.contains("AppDataPath"))?;
         let value = line.split("REG_").nth(1)?.split_once(char::is_whitespace)?.1.trim();
@@ -455,7 +471,7 @@ pub fn classic_login_available() -> bool {
 /// Whether the Epic Games Launcher is running.
 #[cfg(windows)]
 fn launcher_running() -> bool {
-    crate::sys::hide_window(std::process::Command::new("tasklist").args(["/FI", "IMAGENAME eq EpicGamesLauncher.exe", "/NH"]))
+    crate::sys::hide_window(crate::sys::windows_command("tasklist").args(["/FI", "IMAGENAME eq EpicGamesLauncher.exe", "/NH"]))
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("epicgameslauncher.exe"))
 }
@@ -473,16 +489,21 @@ pub fn close_launcher() -> bool {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         };
-        if launcher_running() {
-            let _ = crate::sys::hide_window(std::process::Command::new("taskkill").args(["/IM", "EpicGamesLauncher.exe"])).output();
+        let was_running = launcher_running();
+        if was_running {
+            let _ = crate::sys::hide_window(crate::sys::windows_command("taskkill").args(["/IM", "EpicGamesLauncher.exe"])).output();
             wait(3);
             if launcher_running() {
                 crate::log("launcher: didn't close when asked; ending it");
-                let _ = crate::sys::hide_window(std::process::Command::new("taskkill").args(["/IM", "EpicGamesLauncher.exe", "/F"])).output();
+                let _ = crate::sys::hide_window(crate::sys::windows_command("taskkill").args(["/IM", "EpicGamesLauncher.exe", "/F"])).output();
                 wait(5);
             }
         }
-        let _ = crate::sys::hide_window(std::process::Command::new("taskkill").args(["/IM", "EpicWebHelper.exe", "/F"])).output();
+        // Only the launcher's own web helpers, and only if it was running: another Epic product or a game
+        // can ship the same EpicWebHelper.exe for its in-game browser (review 2026-12-15 R6).
+        if was_running {
+            crate::sys::end_processes_matching(&|img| img.ends_with("\\epicwebhelper.exe") && (img.contains("\\epic games\\launcher\\") || img.contains("\\epicgameslauncher\\")));
+        }
         !launcher_running()
     }
     #[cfg(not(windows))]
@@ -497,13 +518,13 @@ pub fn remove_from_startup() -> Option<String> {
     let old: Option<String> = None;
     #[cfg(windows)]
     let old: Option<String> = {
-        let old = crate::sys::hide_window(std::process::Command::new("reg").args(["query", RUN_KEY, "/v", "EpicGamesLauncher"]))
+        let old = crate::sys::hide_window(crate::sys::windows_command("reg").args(["query", RUN_KEY, "/v", "EpicGamesLauncher"]))
             .output()
             .ok()
             .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().find(|l| l.contains("EpicGamesLauncher")).and_then(|l| l.split("REG_").nth(1)).and_then(|v| v.split_once(char::is_whitespace)).map(|(_, v)| v.trim().to_string()))
             .filter(|v| !v.is_empty());
         if old.is_some() {
-            let _ = crate::sys::hide_window(std::process::Command::new("reg").args(["delete", RUN_KEY, "/v", "EpicGamesLauncher", "/f"])).output();
+            let _ = crate::sys::hide_window(crate::sys::windows_command("reg").args(["delete", RUN_KEY, "/v", "EpicGamesLauncher", "/f"])).output();
             crate::log("launcher: removed from Windows startup (classic launcher's Run value)");
         }
         old
@@ -551,7 +572,7 @@ pub fn restore_start_on_boot(backup: &Path) {
 pub fn restore_startup(value: &str) {
     #[cfg(windows)]
     {
-        let _ = crate::sys::hide_window(std::process::Command::new("reg").args(["add", RUN_KEY, "/v", "EpicGamesLauncher", "/t", "REG_SZ", "/d", value, "/f"])).output();
+        let _ = crate::sys::hide_window(crate::sys::windows_command("reg").args(["add", RUN_KEY, "/v", "EpicGamesLauncher", "/t", "REG_SZ", "/d", value, "/f"])).output();
         crate::log("launcher: back in Windows startup");
     }
     #[cfg(not(windows))]

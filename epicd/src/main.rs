@@ -17,6 +17,7 @@ mod quality;
 mod art;
 mod cdp;
 mod dev;
+mod dlproxy;
 mod eac;
 mod eos;
 mod egl;
@@ -38,6 +39,7 @@ mod sdl;
 mod secret;
 mod seed;
 mod stats;
+mod storedata;
 #[allow(dead_code)]
 mod shortcutsvdf;
 mod login;
@@ -133,8 +135,29 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args { cdp_read: r.ok_or("--cdp-read missing")?, cdp_write: w.ok_or("--cdp-write missing")?, steam_dir: dir.ok_or("--steam-dir missing")?, webhelper_pid: pid, guest: gr.zip(gw), lan: lt.zip(lu) })
 }
 
+/// A log is moved to `<name>.1` (replacing the last one) when it passes this size, so a log never grows
+/// past about twice it and the last 2 MB of history are kept (epicd.log was 3.1 MB and never trimmed;
+/// performance review 2026-12-15 #10).
+const LOG_MAX: u64 = 2 * 1024 * 1024;
+
+/// Moves `path` to `<path>.1` when it is over `max` bytes. Whoever still has it open keeps writing to the
+/// moved file (Rust opens files shareable for delete); a failed move is not tried again before the next check.
+fn rotate_log(path: &std::path::Path, max: u64) -> bool {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > max) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        return std::fs::rename(path, old).is_ok();
+    }
+    false
+}
+
 pub fn log(msg: &str) {
     let Some(path) = LOG_PATH.get() else { return };
+    // the size is looked at on the first line and then every 64th (a stat per line isn't needed)
+    static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 == 0 {
+        rotate_log(path, LOG_MAX);
+    }
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         // One write per line: writeln! on an unbuffered file issues a write per piece, and lines
@@ -199,7 +222,17 @@ fn main() {
         let lock = data.join("presetids-exit.lock");
         // Line 1: this step's process; line 2: the Steam it waits for. A new steam.exe waits only once
         // that Steam has exited (not while it still runs: a web helper restart, a steam:// link).
-        let closing = steam_pids();
+        // A tasklist that can't run is "unknown", not "Steam has exited": the step rewrote Steam's files
+        // while Steam still ran (review 2026-12-15 R7). Tried a few times, then given up.
+        let Some(closing) = (0..5).find_map(|i| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            steam_pids()
+        }) else {
+            log("preset ids after Steam exit: couldn't list Steam's processes; not touching Steam's files");
+            return;
+        };
         let _ = sys::write_atomic(&lock, format!("{}\n{}", std::process::id(), closing.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")));
         struct Unlock(std::path::PathBuf);
         impl Drop for Unlock {
@@ -211,10 +244,12 @@ fn main() {
         // Wait for this Steam to exit fully (it writes shortcuts.vdf as it closes): its own process,
         // so a Steam started again meanwhile doesn't keep this step waiting.
         let started = std::time::Instant::now();
-        while steam_pids().iter().any(|p| closing.contains(p)) && started.elapsed() < std::time::Duration::from_secs(180) {
+        // (a failed listing counts as "still running")
+        let still_running = || steam_pids().is_none_or(|now| now.iter().any(|p| closing.contains(p)));
+        while still_running() && started.elapsed() < std::time::Duration::from_secs(180) {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        if steam_pids().iter().any(|p| closing.contains(p)) {
+        if still_running() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -270,7 +305,7 @@ fn main() {
             }
             #[cfg(windows)]
             if !started {
-                match std::process::Command::new("explorer.exe").arg(&exe).spawn() {
+                match crate::sys::windows_command("explorer.exe").arg(&exe).spawn() {
                     Ok(_) => log("Steam restarted through Explorer (weener's Restart Steam)"),
                     Err(e) => log(&format!("couldn't start Steam again (Explorer): {e}")),
                 }
@@ -516,7 +551,7 @@ fn main() {
             spawn_preset_ids_on_exit();
             return;
         };
-        *state.session.lock().unwrap() = Some(session.clone());
+        *state.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
         update::mark_healthy(&update_paths(), VERSION);
         let _ = crate::sys::write_atomic(&session_file, &session);
         let mut script_id = inject(&cdp, &session, &ui.source);
@@ -739,13 +774,17 @@ impl UiSource {
 
 /// Steam is still running (steam.exe).
 /// The running steam.exe processes' ids.
-fn steam_pids() -> Vec<u32> {
-    let mut cmd = std::process::Command::new("tasklist");
+/// None when the list couldn't be read (tasklist missing, blocked, or failing);
+/// "no steam.exe" is Some(empty): tasklist then prints its "INFO: No tasks" line.
+fn steam_pids() -> Option<Vec<u32>> {
+    let mut cmd = crate::sys::windows_command("tasklist");
     cmd.args(["/FI", "IMAGENAME eq steam.exe", "/FO", "CSV", "/NH"]);
     sys::hide_window(&mut cmd);
-    let out = cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let o = cmd.output().ok().filter(|o| o.status.success())?;
+    // (exit 0 with nothing on stdout is "no steam.exe": the "INFO: No tasks" line can come on either stream)
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
     // "steam.exe","12345","Console","1","123,456 K"
-    pids_from_tasklist(&out)
+    Some(pids_from_tasklist(&out))
 }
 
 fn pids_from_tasklist(out: &str) -> Vec<u32> {
@@ -779,10 +818,34 @@ fn spawn_preset_ids_on_exit() {
 }
 
 #[cfg(test)]
+mod log_tests {
+    #[test]
+    fn a_big_log_is_moved_aside_once() {
+        let dir = std::env::temp_dir().join(format!("weener-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("epicd.log");
+        std::fs::write(&log, vec![b'x'; 100]).unwrap();
+        assert!(!super::rotate_log(&log, 100), "at the limit it stays");
+        std::fs::write(&log, vec![b'y'; 101]).unwrap();
+        assert!(super::rotate_log(&log, 100));
+        assert!(!log.exists());
+        assert_eq!(std::fs::read(dir.join("epicd.log.1")).unwrap(), vec![b'y'; 101]);
+        // the next one replaces the moved one
+        std::fs::write(&log, vec![b'z'; 150]).unwrap();
+        assert!(super::rotate_log(&log, 100));
+        assert_eq!(std::fs::read(dir.join("epicd.log.1")).unwrap(), vec![b'z'; 150]);
+        // a log that isn't there is nothing to move
+        assert!(!super::rotate_log(&log, 100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "0.12.2-alpha");
+        assert_eq!(super::version_label(), "0.12.3-alpha");
         assert_eq!(super::pids_from_tasklist("\"steam.exe\",\"1234\",\"Console\",\"1\",\"300,000 K\"\r\n\"steam.exe\",\"88\",\"Console\",\"1\",\"1 K\""), vec![1234, 88]);
         assert!(super::pids_from_tasklist("INFO: No tasks are running which match the specified criteria.").is_empty());
         assert_eq!(super::label_of("0.12.1-alpha"), "0.12.1-alpha");

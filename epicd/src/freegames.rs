@@ -255,7 +255,7 @@ fn cpu_busy_percent(over: Duration) -> u64 {
 #[cfg(windows)]
 fn gpu_busy_percent() -> u64 {
     const PS: &str = "$s = Get-CimInstance -ClassName Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*engtype_3D' }; if ($s) { [int](($s | Measure-Object UtilizationPercentage -Sum).Sum) } else { 0 }";
-    crate::sys::hide_window(std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", PS]))
+    crate::sys::hide_window(crate::sys::windows_command("powershell").args(["-NoProfile", "-NonInteractive", "-Command", PS]))
         .output()
         .ok()
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
@@ -592,13 +592,14 @@ pub fn status(state: &State) -> Value {
     let s = settings(state);
     let results = read_results(state);
     let off = |id: &str| s["freeGamesOff"].as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(id)));
+    let nicknames = crate::accounts::nicknames(&state.data_dir);
     let accounts: Vec<Value> = state
         .accounts
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .list
         .iter()
-        .map(|a| json!({ "id": a.id, "name": a.display_name, "active": a.active, "on": !off(&a.id), "results": results["epic"][&a.id] }))
+        .map(|a| json!({ "id": a.id, "name": crate::accounts::shown_name(&nicknames, &a.id, &a.display_name), "active": a.active, "on": !off(&a.id), "results": results["epic"][&a.id] }))
         .collect();
     let mut v = json!({
         "enabled": crate::addon::opted_in(&s),
@@ -766,6 +767,28 @@ fn account_country(id: &str, token: &str) -> String {
     c
 }
 
+/// Whether `(namespace, offer)` is a giveaway running now: in Epic's own free-games promotions (price 0,
+/// `epic_from_promotions`), started and not ended. The quick purchase asks Epic's order service with the
+/// account's login, so this is checked here, in open code, against Epic's list itself (not weener's
+/// server's): the closed add-on isn't what keeps a paid offer out (review 2026-12-15, 1.7).
+pub fn is_current_giveaway(list: &[Value], namespace: &str, offer: &str, now_ms: u64) -> bool {
+    list.iter().any(|g| g["ns"].as_str() == Some(namespace) && g["id"].as_str() == Some(offer) && g["upcoming"] != json!(true) && g["start"].as_u64().is_some_and(|s| s <= now_ms) && g["end"].as_u64().is_some_and(|e| now_ms < e))
+}
+
+/// Epic's own list of giveaways, kept ten minutes.
+fn epic_giveaways() -> Option<Vec<Value>> {
+    static CACHE: std::sync::Mutex<Option<(u64, Vec<Value>)>> = std::sync::Mutex::new(None);
+    if let Some((at, list)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if now().saturating_sub(*at) < 600 {
+            return Some(list.clone());
+        }
+    }
+    let epic: Value = agent().get(EPIC_LIST).call().ok().filter(|r| r.status() == 200).and_then(|mut r| r.body_mut().read_to_string().ok().and_then(|t| serde_json::from_str(&t).ok()))?;
+    let list = epic_from_promotions(&epic, now() * 1000);
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now(), list.clone()));
+    Some(list)
+}
+
 /// Epic's quick purchase for one offer and one account, as Epic's own launcher claims a free game (user,
 /// 2026-12-13: "ok build it"; CLAUDE.md 2.12): the order service with the account's launcher login
 /// (legendary's). Epic decides per order: `Ok(status)` is its `quickPurchaseStatus` (CHECKOUT when it
@@ -775,6 +798,15 @@ pub fn quick_purchase(state: &State, id: &str, namespace: &str, offer: &str) -> 
     let ok_id = |s: &str| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !ok_id(id) || !ok_id(namespace) || !ok_id(offer) {
         return Err("bad ids".into());
+    }
+    // Only a giveaway Epic lists as free right now; an unreachable list is no answer (the add-on falls back to the page).
+    match epic_giveaways() {
+        Some(list) if is_current_giveaway(&list, namespace, offer, now() * 1000) => {}
+        Some(_) => {
+            log(&format!("free games: quick purchase refused: {}… isn't a current free giveaway", short(offer)));
+            return Err("not a current free giveaway".into());
+        }
+        None => return Err("couldn't check Epic's free games list".into()),
     }
     let dir = {
         let a = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
@@ -813,6 +845,20 @@ pub fn list_for_ui() -> Value {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn only_a_running_giveaway_is_bought() {
+        let list = vec![
+            json!({ "ns": "n1", "id": "o1", "start": 1000, "end": 2000, "upcoming": false }),
+            json!({ "ns": "n2", "id": "o2", "start": 3000, "end": 4000, "upcoming": true }),
+        ];
+        assert!(super::is_current_giveaway(&list, "n1", "o1", 1500));
+        assert!(!super::is_current_giveaway(&list, "n1", "o1", 2000));
+        assert!(!super::is_current_giveaway(&list, "n1", "o1", 999));
+        assert!(!super::is_current_giveaway(&list, "n2", "o2", 3500), "upcoming");
+        assert!(!super::is_current_giveaway(&list, "n1", "o2", 1500), "another namespace's offer");
+        assert!(!super::is_current_giveaway(&[], "n1", "o1", 1500));
+    }
 
     #[test]
     fn reads_epics_promotions() {

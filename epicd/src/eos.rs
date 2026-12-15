@@ -50,7 +50,7 @@ pub(crate) fn read(step: &str, r: Result<ureq::http::Response<ureq::Body>, ureq:
 }
 
 /// The EOS token for the account (and how long it lasts, seconds).
-fn eos_token(legendary_token: &str) -> Result<(String, u64), String> {
+fn eos_token(me: &str, legendary_token: &str) -> Result<(String, u64), String> {
     let a = agent();
     let code = read("exchange", a.get(&format!("{ACCOUNT_API}/exchange")).header("Authorization", &format!("bearer {legendary_token}")).call())?["code"].as_str().ok_or("no code")?.to_string();
     let basic = base64::engine::general_purpose::STANDARD.encode(FORTNITE_CLIENT);
@@ -71,7 +71,7 @@ fn eos_token(legendary_token: &str) -> Result<(String, u64), String> {
     })();
     fetch_avatars(&a, &fnt);
     // Chat signing key: registered with Epic once per sign-in (Fortnite client token).
-    register_chat_key(&a, &fnt);
+    register_chat_key(&a, &fnt, me);
     // The Fortnite session isn't needed any more.
     let _ = read("end fortnite session", a.delete(&format!("{ACCOUNT_API}/sessions/kill/{fnt}")).header("Authorization", &format!("bearer {fnt}")).call());
     result
@@ -294,7 +294,7 @@ fn publisher_session(state: &State) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(500));
             }
             let user: Value = read_user().ok_or("no login")?;
-            let (t, ttl) = eos_token(user["access_token"].as_str().ok_or("no token")?)?;
+            let (t, ttl) = eos_token(&me, user["access_token"].as_str().ok_or("no token")?)?;
             *CACHE.lock().unwrap() = Some((me.clone(), t.clone(), Instant::now(), ttl));
             save_token(&me, &t, ttl);
             (t, Instant::now(), ttl)
@@ -473,11 +473,38 @@ fn ol_publish(token: &str, me: &str, conn: &str, away: bool) -> Result<Value, St
 static SEND: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 /// (signing key, jwt from Epic's public-key service).
 static KEY: std::sync::Mutex<Option<(ed25519_dalek::SigningKey, String)>> = std::sync::Mutex::new(None);
+/// Which account the signing key above was registered for, and when its jwt expires (unix seconds, 0 =
+/// unknown): after an account switch, or when the jwt is about to run out, a new key is registered
+/// (2026-12-15 review: the first account's key kept signing the second account's messages).
+static KEY_FOR: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
+
+/// The claims of a jwt (Null if it isn't one).
+fn jwt_claims(jwt: &str) -> Value {
+    jwt.split('.').nth(1).and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+}
+
+/// The signing key and jwt, only if they belong to `me`.
+fn chat_key_for(me: &str) -> Result<(ed25519_dalek::SigningKey, String), String> {
+    if KEY_FOR.lock().unwrap().as_ref().is_none_or(|(who, _)| who != me) {
+        return Err("Chat isn't ready yet (no signing key)".into());
+    }
+    KEY.lock().unwrap().clone().ok_or_else(|| "Chat isn't ready yet (no signing key)".to_string())
+}
+
+/// Whether the key in memory is this account's and has at least ten minutes left (an unknown expiry
+/// counts as twelve hours from when it was registered, the age check the saved key uses).
+fn key_usable_for(me: &str) -> bool {
+    if KEY.lock().unwrap().is_none() {
+        return false;
+    }
+    KEY_FOR.lock().unwrap().as_ref().is_some_and(|(who, exp)| who == me && *exp > crate::accounts::now() + 600)
+}
+
 /// "<account>:<friend>" → DM conversation id (a conversation belongs to the pair: after an account
 /// switch the other account's id was used, and history and sending failed).
 static CONVS: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
 
-fn register_chat_key(a: &ureq::Agent, fnt: &str) {
+fn register_chat_key(a: &ureq::Agent, fnt: &str, me: &str) {
     let mut seed = [0u8; 32];
     if let Err(e) = getrandom::getrandom(&mut seed) {
         log(&format!("eos chat key: no random source: {e}"));
@@ -500,7 +527,10 @@ fn register_chat_key(a: &ureq::Agent, fnt: &str) {
                 // message failed with "no signing key" after a restart).
                 let seed = base64::engine::general_purpose::STANDARD.encode(key.to_bytes());
                 let _ = crate::secret::write(&chat_key_file(), json!({ "seed": seed, "jwt": jwt, "at": crate::accounts::now() }).to_string().as_bytes());
+                // (no `exp` in the jwt: treated as good for twelve hours)
+                let exp = jwt_claims(jwt)["exp"].as_u64().unwrap_or_else(|| crate::accounts::now() + 12 * 3600);
                 *KEY.lock().unwrap() = Some((key, jwt.to_string()));
+                *KEY_FOR.lock().unwrap() = Some((me.to_string(), exp));
                 log("eos chat key: registered");
             }
             None => log(&format!("eos chat key: no jwt in the answer (fields: {:?})", v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()))),
@@ -517,23 +547,29 @@ fn chat_key_file() -> std::path::PathBuf {
 /// its jwt lasts, else a new one registered with legendary's login (as the launcher does; no
 /// Fortnite sign-in).
 fn ensure_chat_key(me: &str, legendary_token: &str) {
-    if KEY.lock().unwrap().is_some() {
+    if key_usable_for(me) {
         return;
     }
     let saved: Option<Value> = crate::secret::read_string(&chat_key_file()).and_then(|t| serde_json::from_str(&t).ok());
     if let Some(v) = saved {
         let jwt = v["jwt"].as_str().unwrap_or("").to_string();
-        let claims: Value = jwt.split('.').nth(1).and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let claims = jwt_claims(&jwt);
         let mine = claims.to_string().contains(me);
         let fresh = claims["exp"].as_u64().map(|e| e > crate::accounts::now() + 600).unwrap_or_else(|| v["at"].as_u64().is_some_and(|a| crate::accounts::now().saturating_sub(a) < 12 * 3600));
         let seed = v["seed"].as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
         if let (true, true, Some(seed)) = (mine, fresh, seed) {
+            let exp = claims["exp"].as_u64().unwrap_or_else(|| v["at"].as_u64().unwrap_or(0) + 12 * 3600);
             *KEY.lock().unwrap() = Some((ed25519_dalek::SigningKey::from_bytes(&seed), jwt));
+            *KEY_FOR.lock().unwrap() = Some((me.to_string(), exp));
             log("eos chat key: saved one reused");
             return;
         }
     }
-    register_chat_key(&agent(), legendary_token);
+    // (never sign as another account while the new key isn't there yet)
+    if KEY_FOR.lock().unwrap().as_ref().is_some_and(|(who, _)| who != me) {
+        *KEY.lock().unwrap() = None;
+    }
+    register_chat_key(&agent(), legendary_token, me);
 }
 
 fn uuid() -> String {
@@ -552,7 +588,7 @@ fn now_ms() -> u128 {
 /// Sends a DM to an Epic friend through Epic's chat service.
 pub fn send_dm(friend: &str, text: &str) -> Result<(), String> {
     let (me, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
-    let (key, jwt) = KEY.lock().unwrap().clone().ok_or("Chat isn't ready yet (no signing key)")?;
+    let (key, jwt) = chat_key_for(&me)?;
     let a = agent();
     let conv = dm_conversation(&a, &token, &me, friend)?;
     send_signed(&me, &token, &key, &jwt, &conv, &[friend.to_string(), me.clone()], text)
@@ -642,7 +678,7 @@ fn chat_text(b64: &str) -> Option<String> {
 /// Sends a message to your current Epic party's chat (conversation `ep-<party id>`, as Fortnite).
 pub fn send_party(party: &str, members: &[String], text: &str) -> Result<(), String> {
     let (me, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
-    let (key, jwt) = KEY.lock().unwrap().clone().ok_or("Chat isn't ready yet (no signing key)")?;
+    let (key, jwt) = chat_key_for(&me)?;
     let mut to: Vec<String> = members.iter().filter(|m| **m != me).cloned().collect();
     to.push(me.clone());
     send_signed(&me, &token, &key, &jwt, &format!("ep-{party}"), &to, text)
@@ -753,10 +789,11 @@ fn check_party(token: &str, me: &str) -> bool {
                 let fresh: Vec<Value> = list
                     .iter()
                     .filter_map(|i| {
-                        let party = i["party_id"].as_str()?;
-                        let from = i["sent_by"].as_str()?;
+                        // (ids checked like the live invite's: they go into Steam's invite markup and URLs)
+                        let party = i["party_id"].as_str().filter(|p| valid_party_id(p))?;
+                        let from = i["sent_by"].as_str().filter(|f| valid_party_id(f))?;
                         let old = known.iter().find(|k| k["partyId"] == party);
-                        let name = i["meta"]["urn:epic:member:dn_s"].as_str().map(|s| json!(s)).or_else(|| old.map(|o| o["fromName"].clone())).unwrap_or(Value::Null);
+                        let name = i["meta"]["urn:epic:member:dn_s"].as_str().map(|s| json!(plain_name(s))).or_else(|| old.map(|o| o["fromName"].clone())).unwrap_or(Value::Null);
                         let at = old.and_then(|o| o["at"].as_u64()).or_else(|| i["sent_at"].as_str().map(crate::news::parse_time).filter(|&t| t > 0)).unwrap_or_else(crate::accounts::now);
                         Some(json!({ "partyId": party, "from": from, "fromName": name, "expires": i["expires_at"], "at": at }))
                     })
@@ -766,7 +803,7 @@ fn check_party(token: &str, me: &str) -> bool {
         }
         Err(e) => {
             log(&format!("eos party: {e}"));
-            if e.contains("401") {
+            if e.contains("HTTP 401") {
                 return false;
             }
         }
@@ -887,6 +924,11 @@ pub fn valid_party_id(id: &str) -> bool {
     id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// A display name a friend chose, for a Steam invite: no control characters, at most 64 characters.
+fn plain_name(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
 pub fn join_party(party: &str) -> Result<(), String> {
     if !valid_party_id(party) {
         return Err("not an Epic party id".into());
@@ -936,12 +978,28 @@ pub fn leave_party() -> Result<(), String> {
 static CACHE: std::sync::Mutex<Option<(String, String, Instant, u64)>> = std::sync::Mutex::new(None);
 
 /// Epic rejected the token (expired, 401): the next connection gets a fresh one.
+///
+/// At most one new sign-in per window: the whole Fortnite-client chain (an exchange, a Fortnite token,
+/// a second exchange, the EOS token, pictures, a chat key, a session kill: ~11 calls) runs for each new
+/// token, and with a refusal that persists (Epic answering 401 at the WebSocket upgrade) a new token
+/// every retry hammered Epic's logins on the user's account (2026-12-15 review; rule 1.5). Within the
+/// window the rejected token is kept and the retries wait their (slow, refusal) backoff.
 fn forget_token_if_rejected(err: &str) {
     if err.starts_with("launcher connection:") {
         return; // legendary's login, not the EOS token
     }
+    static LAST_FORGET: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    const WINDOW: Duration = Duration::from_secs(300);
     let e = err.to_lowercase();
-    if e.contains("401") || e.contains("expired") || e.contains("authentication") || e.contains("unauthorized") {
+    if e.contains("http 401") || e.contains("http error: 401") || e.contains("(401)") || e.contains("expired") || e.contains("authentication") || e.contains("unauthorized") {
+        {
+            let mut last = LAST_FORGET.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < WINDOW) {
+                log("eos: token rejected again; no new sign-in yet (one per five minutes)");
+                return;
+            }
+            *last = Some(Instant::now());
+        }
         *CACHE.lock().unwrap() = None;
         // The saved copy too: reloading it from disk retried the rejected token forever
         // (2026-12-09: Epic friends stayed offline after Fortnite closed).
@@ -984,13 +1042,26 @@ pub(crate) fn url_encode(s: &str) -> String {
 /// front of it ("Online - In Steam", "Away - In Steam"; user, 2026-12-09).
 pub(crate) fn activity_text(away: bool) -> String {
     let game = crate::social::steam_game();
-    let settings = std::fs::read_to_string(crate::social::data_dir().join("settings.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let on = settings.as_ref().is_none_or(|v| v["showSteamGameOnEpic"] != json!(false)); // on unless turned off (user, 2026-12-09)
+    // (settings.json is read at most every 2 s: the publishing loops ask several times a second)
+    static CACHED: std::sync::Mutex<Option<(Instant, bool, bool)>> = std::sync::Mutex::new(None);
+    let (on, in_steam_off) = {
+        let mut c = CACHED.lock().unwrap();
+        match c.as_ref() {
+            Some((at, a, b)) if at.elapsed() < Duration::from_secs(2) => (*a, *b),
+            _ => {
+                let settings = std::fs::read_to_string(crate::social::data_dir().join("settings.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+                let on = settings.as_ref().is_none_or(|v| v["showSteamGameOnEpic"] != json!(false)); // on unless turned off (user, 2026-12-09)
+                let off = settings.as_ref().is_some_and(|v| v["showInSteamOnEpic"] == json!(false));
+                *c = Some((Instant::now(), on, off));
+                (on, off)
+            }
+        }
+    };
     if on && !game.is_empty() {
         return format!("Playing {game} on Steam");
     }
     // "Show that I'm in Steam" off (user, 2026-12-09): no text, only Online / Away.
-    if settings.as_ref().is_some_and(|v| v["showInSteamOnEpic"] == json!(false)) {
+    if in_steam_off {
         return String::new();
     }
     // Fortnite puts "Away - " in front when away and nothing when online (user, 2026-12-09: online has
@@ -1207,7 +1278,7 @@ fn session(state: &State) -> Result<(), String> {
             while crate::social::friend_ids().is_empty() && wait.elapsed() < Duration::from_secs(30) {
                 std::thread::sleep(Duration::from_millis(500));
             }
-            let (t, ttl) = eos_token(user["access_token"].as_str().ok_or("no token")?)?;
+            let (t, ttl) = eos_token(&me, user["access_token"].as_str().ok_or("no token")?)?;
             *CACHE.lock().unwrap() = Some((me.clone(), t.clone(), Instant::now(), ttl));
             save_token(&me, &t, ttl);
             *SEND.lock().unwrap() = Some((me.clone(), t.clone()));
@@ -1227,9 +1298,7 @@ fn launcher_session(state: &State, me: &str, user: &Value) -> Result<(), String>
     let token = user["access_token"].as_str().ok_or("no token")?.to_string();
     let left = user["expires_at"].as_str().and_then(|e| chrono_left(e)).unwrap_or(3600);
     *SEND.lock().unwrap() = Some((me.to_string(), token.clone()));
-    if KEY.lock().unwrap().is_none() {
-        register_chat_key(&agent(), &token);
-    }
+    ensure_chat_key(me, &token);
     log(&format!("eos: launcher-mode login ({} min left)", left / 60));
     // The live connection and your status: the launcher's EOS token (presence scope), made from
     // legendary's login as the launcher client for the launcher's deployment (test 1).
@@ -1246,7 +1315,12 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
     let me = me.to_string();
     let send = |ws: &mut Socket, t: String| ws.send(tungstenite::Message::text(t)).map_err(|e| e.to_string());
     let (mut ws, sub) = if ol {
-        crate::olsocial::open(&token, &me)?
+        // (a refusal at the upgrade counts like a STOMP error: two in a row = the older path for an hour)
+        crate::olsocial::open(&token, &me).inspect_err(|e| {
+            if crate::social::is_refusal(e) {
+                ol_refused("connect refused");
+            }
+        })?
     } else {
         let req = tungstenite::ClientRequestBuilder::new(CONNECT.parse().map_err(|e| format!("{e}"))?)
             .with_header("Authorization", format!("Bearer {token}"))
@@ -1556,10 +1630,11 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
                         // (never a friend's name in the log: logs can go into crash reports)
                         log("eos invite received");
                         record_invite_shape(state, p);
-                        if !p["party_id"].as_str().is_some_and(valid_party_id) {
+                        if !p["party_id"].as_str().is_some_and(valid_party_id) || !p["inviter_id"].as_str().is_some_and(valid_party_id) {
                             continue;
                         }
-                        let inv = json!({ "partyId": p["party_id"], "from": p["inviter_id"], "fromName": p["inviter_dn"], "expires": p["expires_at"], "at": crate::accounts::now() });
+                        let from_name = p["inviter_dn"].as_str().map(|s| json!(plain_name(s))).unwrap_or(Value::Null);
+                        let inv = json!({ "partyId": p["party_id"], "from": p["inviter_id"], "fromName": from_name, "expires": p["expires_at"], "at": crate::accounts::now() });
                         remember_invite(inv.clone());
                         state.emit("social.invite", inv);
                     }
@@ -1572,8 +1647,18 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
                             }
                             if from != me {
                                 match chat_body_rid(b).filter(|r| r.starts_with("ep-")) {
-                                    // Party chat: into the party conversation, not the sender's DM.
-                                    Some(rid) => crate::social::party_message(state, from, &rid[3..], &decode_chat_body(b)),
+                                    // Party chat: into the party conversation, not the sender's DM. Only your own
+                                    // party's: the conversation id is the sender's to choose, and a friend could
+                                    // otherwise file messages under any party id (2026-12-15 review). One that
+                                    // names another party isn't kept (the party is read again at once, in case
+                                    // it is a party you only just joined).
+                                    Some(rid) => {
+                                        if crate::social::current_party_id().as_deref() == Some(&rid[3..]) {
+                                            crate::social::party_message(state, from, &rid[3..], &decode_chat_body(b));
+                                        } else {
+                                            PARTY_CHECK_NOW.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                    }
                                     None => crate::social::eos_message(state, from, &decode_chat_body(b)),
                                 }
                             }
@@ -1674,6 +1759,10 @@ mod tests {
 /// (user, 2026-12-14: Rocket League invites "should show as rl and join the lobby in there"; weener
 /// had only seen Fortnite's, so the shape of another game's invite is read from these first).
 fn record_invite_shape(state: &crate::state::State, p: &Value) {
+    // Dev installs only (2026-12-15 review): it keeps field values and friends' status texts in plain files.
+    if !state.weener_dir.join("dev").exists() {
+        return;
+    }
     let gameish = |k: &str| {
         let k = k.to_ascii_lowercase();
         ["platform", "build", "type", "app", "product", "deployment", "namespace", "game", "cfg", "version", "join", "source"].iter().any(|w| k.contains(w)) && !k.contains("dn") && !k.contains("_id") && !k.ends_with("id")
@@ -1698,6 +1787,10 @@ fn record_invite_shape(state: &crate::state::State, p: &Value) {
 }
 
 fn record_presence_shape(state: &crate::state::State, p: &Value, own: bool) {
+    // Dev installs only (2026-12-15 review), like record_invite_shape.
+    if !state.weener_dir.join("dev").exists() {
+        return;
+    }
     static FRIEND_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !own && FRIEND_DONE.load(std::sync::atomic::Ordering::Relaxed) {
         return;

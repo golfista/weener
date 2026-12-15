@@ -5,14 +5,14 @@
 // Non-invasive: shown once, after Steam has settled; Skip moves past a page without applying it; closing the window (or Esc) closes it for good (it can be
 // opened again from the WEENER page).
 //
-// Pages: Welcome · Epic Games Launcher import · Epic accounts · SteamGridDB · Support a creator ·
-// Finished (the import and the rest run there).
+// Pages: Welcome · Epic Games Launcher import · Epic accounts · Steam game on Epic · Support a
+// creator · Finished (the import and the rest run there). No SteamGridDB page: weener's relay needs
+// no key (user, 2026-12-15).
 
 import { h, useEffect, useState } from '../h';
 import { VERSION_LABEL } from '../version';
 import { call, on } from '../ipc';
 import { loginStatus, onLoginStatus, startEpicSignIn, windowToFront } from '../epic/login';
-import { suggestedSgdbUsername } from '../epic/state';
 import { Spinner } from '../epic/spinner';
 import { EpicAvatar } from '../epic/avatars';
 import { allEpicGames } from '../epic/state';
@@ -436,60 +436,6 @@ function SteamStatus() {
   );
 }
 
-function SteamGridDb() {
-  const [state, setState] = useState<'idle' | 'working' | 'username' | 'done' | 'error'>('idle');
-  const [msg, setMsg] = useState('');
-  // No SteamGridDB account yet: a username box (user, 2026-12-12), offered with the Steam name.
-  const [username, setUsername] = useState('');
-  useEffect(() => {
-    call('settings.get').then((s: any) => s && s.steamGridDbKey && setState('done'));
-  }, []);
-  const go = (name?: string) => {
-    setState('working');
-    setMsg('');
-    call('sgdb.setup', name ? { username: name } : {}, 150000)
-      .then((r: any) => {
-        if (r && r.needsUsername) {
-          setUsername((u) => u || suggestedSgdbUsername() || String(r.suggested || ''));
-          setState('username');
-        } else setState('done');
-      })
-      .catch((e: any) => {
-        const m = String((e && e.message) || e);
-        // a name SteamGridDB didn't take: back to the box with its reason
-        if (name && m.startsWith('SteamGridDB:')) return setState('username'), setMsg(m);
-        setState('error');
-        setMsg(m);
-      });
-  };
-  return (
-    <div style={txt}>
-      {/* user, 2026-12-13: "mention that this is needed for images on some of egs/third party games" */}
-      <p style={{ marginTop: 4 }}>Some Epic games, and games from other stores, have no pictures on Steam: SteamGridDB is needed for their covers, heroes, logos and icons (without it they only get Epic's store art, cut to Steam's shapes). weener signs you in to SteamGridDB with your Steam account and uses your own free API key.</p>
-      <div style={row}>
-        {state === 'done' ? (
-          <div style={{ color: '#a1cd44', fontSize: 15 }}>✓ SteamGridDB is set up</div>
-        ) : state === 'username' ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <input className="DialogInput DialogInputPlaceholder DialogTextInputBase" style={{ width: 240 }} value={username} maxLength={25} placeholder="Username" onChange={(e: any) => (setUsername(e.target.value), setMsg(''))} />
-            <button type="button" className={btnPrimary} style={{ width: 'auto', padding: '0 18px' }} disabled={!username.trim()} onClick={() => go(username.trim())}>
-              Create account
-            </button>
-          </div>
-        ) : (
-          <button type="button" className={btnPrimary} style={{ width: 'auto', padding: '0 18px' }} disabled={state === 'working'} onClick={() => go()}>
-            {state === 'working' ? 'Setting up…' : 'Set up SteamGridDB'}
-          </button>
-        )}
-      </div>
-      {state === 'username' ? (
-        <div style={{ fontSize: 12, color: msg ? '#d94126' : '#8b929a' }}>{msg || "You don't have a SteamGridDB account yet. Pick a username and weener creates it with your Steam sign-in, then sets up your key."}</div>
-      ) : null}
-      {state === 'error' ? <div style={{ fontSize: 12, color: '#8b929a' }}>{msg} You can skip this; Epic's own art is used meanwhile.</div> : null}
-    </div>
-  );
-}
-
 /** Pages skipped with Skip (user, 2026-12-10: "instead of a later button add a skip which skips the
  *  current screen"): their choice isn't applied (no import, no creator code). Next on a page un-skips it. */
 const skipped = new Set<string>();
@@ -744,7 +690,6 @@ const META: Array<{ title: string; description?: string; body: () => any }> = [
   { title: IMPORT_PAGE, description: "These will move your games to steam's folders, you can choose to keep your current install of the Epic Games Launcher (if this breaks)", body: () => <LauncherImport /> },
   { title: 'Add your accounts', description: 'Sign in to your Epic accounts. You can add more than one; games from all of them show in your Steam library.', body: () => <Accounts /> },
   { title: 'Show your Steam game on Fortnite and Epic?', description: 'While you play a game on Steam, your Epic friends can see it.', body: () => <SteamStatus /> },
-  { title: 'SteamGridDB', body: () => <SteamGridDb /> },
   { title: CREATOR_PAGE, body: () => <Creator /> },
   { title: 'Finished', body: () => <Finished /> },
 ];

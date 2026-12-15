@@ -161,11 +161,16 @@ fn sync_windows(state: &State, lib: &Value) {
     // ---- Installed apps: for everyone through weener's service, else for this user --------------
     let mut for_everyone = reg::machine_install();
     if for_everyone {
-        if machine_differs(&entries, &names) {
+        // The service is asked once for each state of the library that differs, not at every refresh: a
+        // service of another build (the installer's, not updated with epicd) may write other text for
+        // the same game, and would be started again and again without ever agreeing (review
+        // 2026-12-15, I7).
+        if machine_differs(&entries, &names).is_some_and(|sig| ASKED.swap(sig, std::sync::atomic::Ordering::SeqCst) != sig) {
             match start_service() {
                 Ok(()) => crate::log("windows: weener's service asked to update Installed apps for everyone"),
                 Err(e) => {
                     crate::log(&format!("windows: weener's service {e}; Installed apps for this user instead"));
+                    ASKED.store(0, std::sync::atomic::Ordering::SeqCst); // asked again at the next refresh
                     for_everyone = false;
                 }
             }
@@ -304,15 +309,36 @@ fn write_user_entries(entries: &[Entry], names: &std::collections::HashSet<Strin
     }
 }
 
-/// Whether the entries for everyone (HKLM, the service's) differ from what the library says.
+/// The state the service was last asked to write (a hash of what differed), 0 = none yet.
 #[cfg(windows)]
-fn machine_differs(entries: &[Entry], names: &std::collections::HashSet<String>) -> bool {
+static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the entries for everyone (HKLM, the service's) differ from what the library says: a hash
+/// of the wanted state when they do.
+#[cfg(windows)]
+fn machine_differs(entries: &[Entry], names: &std::collections::HashSet<String>) -> Option<u64> {
     // (Windows paths ignore case: the service may have the Steam folder in other capitals)
     let wrong = entries.iter().any(|e| e.strings.iter().any(|(n, v)| !reg::get_string(reg::HKLM, &e.key(), n).is_some_and(|x| x.eq_ignore_ascii_case(v))));
     let extra = reg::subkeys(reg::HKLM, UNINSTALL_KEY).into_iter().any(|sub| {
         sub.strip_prefix(PREFIX).is_some_and(|app| !names.contains(app) && reg::get_string(reg::HKLM, &format!("{UNINSTALL_KEY}\\{sub}"), "WeenerAppName").is_some())
     });
-    wrong || extra
+    if !(wrong || extra) {
+        ASKED.store(0, std::sync::atomic::Ordering::SeqCst); // in line again: a later difference asks again
+        return None;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for e in entries {
+        e.app.hash(&mut h);
+        for (n, v) in &e.strings {
+            n.hash(&mut h);
+            v.hash(&mut h);
+        }
+    }
+    let mut left: Vec<&String> = names.iter().collect();
+    left.sort();
+    left.hash(&mut h);
+    Some(h.finish().max(1))
 }
 
 /// weener is installed for everyone on this PC: the installer's record and its service exist.

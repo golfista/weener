@@ -50,6 +50,10 @@ struct Shared {
     party: Value,
     /// our own account playing on another device (or Null)
     me_elsewhere: Value,
+    /// Our own account's presence, merged from its updates (Epic sends them as per-namespace
+    /// deltas, like friends'; own samples 2026-12-14: one update with only `_`, the next with only
+    /// Fortnite's entry), with the account it belongs to.
+    me_presence: Option<(String, Value)>,
     /// The party check's own answer, kept apart from the presence one (2026-12-10: two writers of
     /// one value took turns, and weener removed and republished its status in a loop).
     party_elsewhere: Value,
@@ -332,9 +336,19 @@ pub fn eos_resync() {
     });
 }
 
-/// Whether an error is the network's (no connection, a timeout, a dropped socket), not Epic refusing.
+/// Whether an error is Epic refusing (an HTTP 4xx, at an ordinary request or at the WebSocket upgrade:
+/// tungstenite says `HTTP error: 401 Unauthorized`), not the network. 429 counts: Epic asks to be left alone.
+pub fn is_refusal(e: &str) -> bool {
+    ["HTTP error: 4", "HTTP 4"].iter().any(|w| e.contains(w))
+}
+
+/// Whether an error is the network's (no connection, a timeout, a dropped socket, a gateway's 5xx), not
+/// Epic refusing. (The words "connect:" are only the prefix of every connect error, refused or not.)
 pub fn is_network_error(e: &str) -> bool {
-    ["URL error", "IO error", "Unable to connect", "timed out", "os error", "Connection", "connect:", "closed", "Tls", "dns"].iter().any(|w| e.contains(w))
+    if is_refusal(e) {
+        return false;
+    }
+    ["URL error", "IO error", "Unable to connect", "timed out", "os error", "Connection", "closed", "Tls", "dns", "HTTP error: 5"].iter().any(|w| e.contains(w))
 }
 
 /// How long to wait before connecting again after `fails` failures in a row, like Epic's launcher
@@ -448,6 +462,13 @@ pub fn eos_presence(state: &State, id: &str, payload: &Value) {
         // PC) playing → "playing elsewhere" (the Epic pill goes green).
         let own = OWN_CONN.lock().unwrap().clone();
         log(&format!("social: own presence update ({} products)", payload["perNs"].as_array().map(|a| a.len()).unwrap_or(0)));
+        // Merged with what came before the way a friend's is: an update that carries only weener's
+        // own entry (the echo of its status) must not make a phone's game disappear.
+        let me_id = s.me.clone();
+        let prev = s.me_presence.take().filter(|(who, _)| *who == me_id).map(|(_, p)| p);
+        let merged = merge_presence(prev.as_ref(), payload);
+        s.me_presence = Some((me_id, merged.clone()));
+        let payload = &merged;
         let mut found = Value::Null;
         // Every live session of this account that isn't weener's (the party check counts a party
         // connection as another device only when it's one of these; 2026-12-10).
@@ -526,13 +547,44 @@ fn merge_presence(prev: Option<&Value>, update: &Value) -> Value {
     }
     let key = |e: &Value| format!("{}|{}", e["ns"].as_str().unwrap_or(""), e["productId"].as_str().unwrap_or(""));
     let mut entries: Vec<Value> = prev.and_then(|p| p["perNs"].as_array().cloned()).unwrap_or_default();
+    // A connection closing (the account's general entry "_" lists fewer connections than before)
+    // ends the games that ran on exactly those connections: Epic sends no "offline" for them (a
+    // closed Rocket League stayed shown, 2026-12-15). Only those: a game whose own connection is
+    // still listed stays (a friend who closes the Epic launcher during Fortnite loses the launcher's
+    // connection, not Fortnite's), and so does anything when the update says nothing about
+    // connections. Connection ids are compared by the part before "#" (a game's connection appears in
+    // "_"'s list under the same id; seen in our own presence 2026-12-14); a game entry that isn't
+    // linked to "_"'s list that way is kept and left to the resync. A "_" update with the same
+    // connections is only a status change (a launcher publishing) and keeps the rest. Entries of
+    // weener's own connections arrive in updates of their own and are kept until replaced (a real
+    // game's entry wins over them anyway).
+    let norm = |id: &str| id.split('#').next().unwrap_or(id).to_string();
+    let conns_in = |e: &Value| -> Option<Vec<String>> { e["conns"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_str().map(norm)).collect()) };
+    let general_conns = |p: Option<&Value>| -> Option<Vec<String>> { p.and_then(|p| p["perNs"].as_array()).and_then(|a| a.iter().find(|e| e["ns"].as_str() == Some("_"))).and_then(conns_in) };
+    if let (Some(before), Some(after)) = (general_conns(prev), general_conns(Some(update))) {
+        let removed: Vec<String> = before.into_iter().filter(|c| !after.contains(c)).collect();
+        if !removed.is_empty() {
+            let listed: Vec<String> = update["perNs"].as_array().into_iter().flatten().map(key).collect();
+            let weeners = |e: &Value| e["conns"].as_array().into_iter().flatten().any(|c| c["props"][crate::eos::WEENER_CONN_PROP].as_str().is_some());
+            let ended = |e: &Value| conns_in(e).is_some_and(|c| !c.is_empty() && c.iter().all(|x| removed.contains(x)));
+            entries.retain(|x| x["ns"].as_str() == Some("_") || listed.contains(&key(x)) || weeners(x) || !ended(x));
+        }
+    }
     for e in update["perNs"].as_array().into_iter().flatten() {
         let k = key(e);
+        let old_conns = entries.iter().find(|x| key(x) == k).map(|x| x["conns"].clone());
         entries.retain(|x| key(x) != k);
         let gone = e["status"].as_str() == Some("offline") || e["conns"].as_array().is_some_and(|c| c.is_empty());
         if !gone {
             // (when weener last heard of this entry: a resync drops the ones Epic didn't send again)
             let mut e = e.clone();
+            // A "_" entry that says nothing about connections keeps the list it had: the next update's
+            // comparison needs it.
+            if e["ns"].as_str() == Some("_") && !e["conns"].is_array() {
+                if let Some(c) = old_conns.filter(|c| c.is_array()) {
+                    e["conns"] = c;
+                }
+            }
             e["_weenerAt"] = json!(now_ms());
             entries.push(e);
         }
@@ -625,17 +677,49 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// An attribute of the stanza's first element.
+/// An attribute of the stanza's first element. The opening tag is read attribute by attribute with its
+/// quotes, so text inside one friend-chosen value (`id="x from='…'"`) is never taken for an attribute
+/// of its own (2026-12-15 review).
 fn attr(stanza: &str, name: &str) -> Option<String> {
-    let head = &stanza[..stanza.find('>').unwrap_or(stanza.len())];
-    for q in ['"', '\''] {
-        let key = format!(" {name}={q}");
-        if let Some(i) = head.find(&key) {
-            let rest = &head[i + key.len()..];
-            return rest.find(q).map(|j| unescape(&rest[..j]));
-        }
+    let b = stanza.as_bytes();
+    let mut i = stanza.find('<')? + 1;
+    // the tag's name
+    while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' && b[i] != b'/' {
+        i += 1;
     }
-    None
+    loop {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+            i += 1;
+        }
+        if i >= b.len() || b[i] == b'>' {
+            return None;
+        }
+        let start = i;
+        while i < b.len() && b[i] != b'=' && b[i] != b'>' && !b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key = &stanza[start..i];
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'=' {
+            continue; // an attribute without a value, or the end
+        }
+        i += 1;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let q = *b.get(i)?;
+        if q != b'"' && q != b'\'' {
+            return None;
+        }
+        let from = i + 1;
+        let len = stanza[from..].find(q as char)?;
+        if key == name {
+            return Some(unescape(&stanza[from..from + len]));
+        }
+        i = from + len + 1;
+    }
 }
 
 /// The text inside the first `<tag …>…</tag>`.
@@ -843,7 +927,7 @@ fn load_friends(state: &State, me: &str, token: &str) {
             "steam" => "Steam player",
             _ => "Epic player",
         };
-        format!("{label} ({})", &i[..4.min(i.len())])
+        format!("{label} ({})", i.chars().take(4).collect::<String>())
     };
     // An account with no Epic display name and no shared console name (e.g. PlayStation-only):
     // "PlayStation player (1a2b)" rather than its raw id. Requests too.
@@ -1212,7 +1296,18 @@ fn friend_json(s: &Shared, id: &str) -> Value {
         let status = p["status"].as_str().unwrap_or("offline");
         let online = status != "offline";
         let ns: Vec<&Value> = p["perNs"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
-        let game = ns.iter().find(|n| n["status"].as_str().is_some_and(|x| x != "offline") && n["productId"].as_str().is_some());
+        let live = |n: &&&Value| n["status"].as_str().is_some_and(|x| x != "offline") && n["productId"].as_str().is_some();
+        // A real game's entry wins over weener's own "In Steam" one: Epic doesn't tell friends when a
+        // status is removed (it sends only what's left), so a weener friend's "In Steam" from before
+        // their game started stayed and hid Rocket League (second PC, 2026-12-15).
+        let weeners = |n: &&&Value| {
+            is_weener_text(n["activity"]["value"].as_str().unwrap_or(""))
+                || n["conns"].as_array().into_iter().flatten().any(|c| c["props"][crate::eos::WEENER_CONN_PROP].as_str().is_some())
+        };
+        // and of two games, the one Epic told about last (a closed game's entry can stay when no
+        // removal reached weener: golfista. showed in Rocket League through a whole Fortnite session)
+        let at = |n: &&&Value| n["_weenerAt"].as_u64().unwrap_or(0);
+        let game = ns.iter().filter(|n| live(n) && !weeners(n)).max_by_key(|n| at(n)).or_else(|| ns.iter().find(|n| live(n)));
         let text = game.and_then(|n| n["activity"]["value"].as_str().or(n["props"]["EOS_RichPresence"].as_str())).unwrap_or("").to_string();
         // Another weener user's "Playing <game> on Steam" is published under Fortnite's product (the
         // only sign-in that may publish a status), but they're playing that Steam game, not Fortnite:
@@ -1438,6 +1533,12 @@ fn playing_elsewhere(own: Option<&HashMap<String, Value>>) -> Value {
     Value::Null
 }
 
+/// `social.me`: `{ meElsewhere }`, the same value `social.state` has, without every friend.
+pub fn me_json() -> Value {
+    let s = shared().lock().unwrap();
+    json!({ "meElsewhere": elsewhere(&s) })
+}
+
 pub fn state_json() -> Value {
     let s = shared().lock().unwrap();
     let mut friends: Vec<Value> = s.names.keys().map(|id| friend_json(&s, id)).collect();
@@ -1503,6 +1604,84 @@ mod tests {
     }
 
     #[test]
+    fn a_game_missing_from_a_full_update_has_ended() {
+        let rl = json!({ "ns": "da32", "status": "away", "productId": "e6bc", "activity": { "value": "Main Menu" }, "props": { "EOS_ProductName": "Rocket League" }, "conns": [{ "id": "r#sub-eas-2", "props": {} }] });
+        let in_steam = json!({ "ns": "62a9", "status": "online", "productId": "prod-fn", "activity": { "value": "Online - In Steam" }, "conns": [{ "id": "x#sub-eas-1", "props": { "weener": "1" } }] });
+        let general = json!({ "ns": "_", "status": "online", "conns": [{ "id": "z", "props": {} }] });
+        let general_rl = json!({ "ns": "_", "status": "online", "conns": [{ "id": "z", "props": {} }, { "id": "r", "props": {} }] });
+        let a = merge_presence(None, &json!({ "status": "online", "perNs": [rl.clone(), general_rl.clone()] }));
+        assert_eq!(a["perNs"].as_array().unwrap().len(), 2);
+        // a weener "In Steam" arrives on its own: kept beside the rest
+        let b = merge_presence(Some(&a), &json!({ "status": "online", "perNs": [in_steam.clone()] }));
+        assert_eq!(b["perNs"].as_array().unwrap().len(), 3);
+        // a status change of "_" (same connections) keeps Rocket League
+        let same = merge_presence(Some(&b), &json!({ "status": "online", "perNs": [general_rl.clone()] }));
+        assert_eq!(same["perNs"].as_array().unwrap().len(), 3);
+        // Rocket League closed: "_" lost its connection and the update has no Rocket League entry
+        let c = merge_presence(Some(&same), &json!({ "status": "online", "perNs": [general.clone()] }));
+        let ns: Vec<&str> = c["perNs"].as_array().unwrap().iter().filter_map(|e| e["ns"].as_str()).collect();
+        assert!(!ns.contains(&"da32") && ns.contains(&"62a9") && ns.contains(&"_"), "{ns:?}");
+    }
+
+    #[test]
+    fn a_friend_closing_the_launcher_keeps_their_game() {
+        // Fortnite runs on connection f, the Epic launcher on l; both are listed in "_"
+        let fortnite = json!({ "ns": "62a9", "status": "online", "productId": "prod-fn", "activity": { "value": "Battle Royale - In Lobby" }, "props": { "EOS_ProductName": "Fortnite" }, "conns": [{ "id": "f#sub-eas-1", "props": {} }] });
+        let general = |ids: &[&str]| json!({ "ns": "_", "status": "online", "conns": ids.iter().map(|i| json!({ "id": i, "props": {} })).collect::<Vec<_>>() });
+        let a = merge_presence(None, &json!({ "status": "online", "perNs": [fortnite.clone(), general(&["l", "f"])] }));
+        // the launcher closes: "_" lists one connection less and the update has no Fortnite entry
+        let b = merge_presence(Some(&a), &json!({ "status": "online", "perNs": [general(&["f"])] }));
+        let ns = |p: &Value| p["perNs"].as_array().unwrap().iter().filter_map(|e| e["ns"].as_str().map(str::to_string)).collect::<Vec<_>>();
+        assert!(ns(&b).contains(&"62a9".to_string()), "{:?}", ns(&b));
+        // an update that says nothing about connections prunes nothing
+        let c = merge_presence(Some(&b), &json!({ "status": "online", "perNs": [{ "ns": "_", "status": "away" }] }));
+        assert!(ns(&c).contains(&"62a9".to_string()));
+        // Fortnite's own connection leaving ends it
+        let d = merge_presence(Some(&c), &json!({ "status": "online", "perNs": [general(&[])] }));
+        assert!(!ns(&d).contains(&"62a9".to_string()), "{:?}", ns(&d));
+    }
+
+    #[test]
+    fn own_updates_are_merged_like_friends() {
+        // our own account's updates are deltas too: a phone's game survives an update that carries only "_"
+        let phone = json!({ "ns": "da32", "status": "online", "productId": "e6bc", "activity": { "value": "Main Menu" }, "conns": [{ "id": "p#sub", "props": {} }] });
+        let general = json!({ "ns": "_", "status": "online", "conns": [{ "id": "p", "props": {} }, { "id": "w", "props": { "weener": "1" } }] });
+        let a = merge_presence(None, &json!({ "status": "online", "perNs": [phone] }));
+        let b = merge_presence(Some(&a), &json!({ "status": "online", "perNs": [general] }));
+        assert_eq!(b["perNs"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_game_told_about_last_wins() {
+        let mut s = Shared::default();
+        s.eos.insert(
+            "a".into(),
+            json!({ "status": "online", "perNs": [
+                { "ns": "da32", "status": "away", "productId": "e6bc", "activity": { "value": "Main Menu" }, "props": { "EOS_ProductName": "Rocket League" }, "conns": [{ "id": "y", "props": {} }], "_weenerAt": 1000 },
+                { "ns": "62a9", "status": "online", "productId": "prod-fn", "activity": { "value": "Battle Royale - Lobby" }, "props": { "EOS_ProductName": "Fortnite" }, "conns": [{ "id": "f", "props": {} }], "_weenerAt": 2000 }
+            ] }),
+        );
+        assert_eq!(friend_json(&s, "a")["productName"].as_str(), Some("Fortnite"));
+    }
+
+    #[test]
+    fn a_real_game_wins_over_a_stale_in_steam() {
+        // a weener friend's "In Steam" (Fortnite's product, weener's connection) left from before
+        // their Rocket League started (Epic sends no removal), listed first
+        let mut s = Shared::default();
+        s.eos.insert(
+            "a".into(),
+            json!({ "status": "online", "perNs": [
+                { "ns": "62a9", "status": "online", "productId": "prod-fn", "activity": { "value": "Online - In Steam" }, "props": { "EOS_ProductName": "Fortnite", "EOS_Platform": "WIN" }, "conns": [{ "id": "x#sub-eas-1", "props": { "weener": "1" } }] },
+                { "ns": "_", "status": "online", "conns": [] },
+                { "ns": "da32", "status": "away", "productId": "e6bc", "activity": { "value": "Main Menu" }, "props": { "EOS_ProductName": "Rocket League", "EOS_Platform": "WIN" }, "conns": [{ "id": "y#sub-eas-2", "props": {} }] }
+            ] }),
+        );
+        let a = friend_json(&s, "a");
+        assert_eq!((a["playing"].as_bool(), a["productName"].as_str(), a["status"].as_str()), (Some(true), Some("Rocket League"), Some("Main Menu")));
+    }
+
+    #[test]
     fn presence_updates_merge_by_namespace() {
         let game = json!({ "ns": "fn", "productId": "prod-fn", "status": "online", "activity": { "value": "Battle Royale" }, "conns": [{ "id": "a" }] });
         let general = json!({ "ns": "_", "status": "online", "conns": [{ "id": "b" }] });
@@ -1533,6 +1712,11 @@ mod tests {
         assert!((24..=36).contains(&refused), "{refused}");
         assert!(retry_after(30, true) <= Duration::from_secs(720));
         assert!(is_network_error("connect: IO error: timed out"));
+        // Epic refusing the WebSocket upgrade is a refusal (slow backoff), not a network error
+        assert!(!is_network_error("connect: HTTP error: 401 Unauthorized"));
+        assert!(is_refusal("launcher connection: connect: HTTP error: 403 Forbidden"));
+        assert!(is_refusal("party: HTTP 401 errors.com.epicgames.common.authentication"));
+        assert!(!is_refusal("connect: IO error: timed out"));
         assert!(!is_network_error("STOMP error: errors.com.epicgames.common.authentication"));
     }
 
@@ -1545,6 +1729,20 @@ mod tests {
         assert_eq!(bare("abc@prod.ol.epicgames.com/V2:Fortnite:WIN::X"), ("abc", "V2:Fortnite:WIN::X"));
         let m = "<message from='f@prod.ol.epicgames.com/r' type='chat'><body>hi &amp; bye</body></message>";
         assert_eq!(attr(m, "type").as_deref(), Some("chat"));
+        // a value that merely contains text like an attribute is not one
+        let spoof = "<message id=\"x from='victim@prod.ol.epicgames.com/r'\" from='real@prod.ol.epicgames.com/r'><body>hi</body></message>";
+        assert_eq!(attr(spoof, "from").as_deref(), Some("real@prod.ol.epicgames.com/r"));
+        assert_eq!(attr(spoof, "to"), None);
         assert_eq!(inner(m, "body").as_deref(), Some("hi & bye"));
+    }
+}
+
+#[cfg(test)]
+mod me_tests {
+    #[test]
+    fn social_me_is_the_state_without_the_friends() {
+        let me = super::me_json();
+        assert_eq!(me.as_object().map(|o| o.len()), Some(1));
+        assert_eq!(me["meElsewhere"], super::state_json()["meElsewhere"]);
     }
 }

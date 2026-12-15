@@ -21,6 +21,15 @@ fn load() -> Value {
     std::fs::read(crate::social::data_dir().join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}))
 }
 
+/// The value as an object: anything else in its place (a file of another shape) is replaced by an
+/// empty one, so the thread never dies on it (2026-12-15 review).
+fn obj(v: &mut Value) -> &mut Map<String, Value> {
+    if !v.is_object() {
+        *v = json!({});
+    }
+    v.as_object_mut().unwrap_or_else(|| unreachable!())
+}
+
 fn save(v: &Value) {
     let _ = crate::sys::write_atomic(crate::social::data_dir().join(FILE), serde_json::to_vec(v).unwrap_or_default());
 }
@@ -37,12 +46,13 @@ fn tick() {
             continue;
         }
         let (Some(id), Some(product)) = (f["id"].as_str(), f["product"].as_str()) else { continue };
-        let games = data.as_object_mut().unwrap();
+        let games = obj(&mut data);
         let g = games.entry(product.to_string()).or_insert_with(|| json!({}));
-        let e = g.as_object_mut().unwrap().entry(id.to_string()).or_insert_with(|| json!({ "total": 0, "days": {} }));
+        let e = obj(g).entry(id.to_string()).or_insert_with(|| json!({ "total": 0, "days": {} }));
+        obj(e);
         e["last"] = json!(now);
         e["total"] = json!(e["total"].as_u64().unwrap_or(0) + 1);
-        let days = e["days"].as_object_mut().unwrap();
+        let days = obj(&mut e["days"]);
         let k = today.to_string();
         let m = days.get(&k).and_then(Value::as_u64).unwrap_or(0) + 1;
         days.insert(k, json!(m));

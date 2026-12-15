@@ -376,6 +376,26 @@ fn fetch_older(saved: &Value) -> Value {
 
 static NEWS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Per game: (when the last failed fetch was, how many failed in a row), for the wait before the next try.
+static FAILED: std::sync::Mutex<Vec<(String, u64, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn wait_after(failures: u32) -> u64 {
+    (60u64 << failures.saturating_sub(1).min(5)).min(1800)
+}
+
+fn backing_off(app: &str, now: u64) -> bool {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(a, at, n)| a == app && now.saturating_sub(*at) < wait_after(*n))
+}
+
+fn note_fetch(app: &str, now: u64, ok: bool) {
+    let mut f = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = f.iter().find(|(a, _, _)| a == app).map(|(_, _, n)| *n).unwrap_or(0);
+    f.retain(|(a, _, _)| a != app);
+    if !ok {
+        f.push((app.to_string(), now, prev + 1));
+    }
+}
+
 /// The game's news, newest first: `{ items: [{ id, title, summary, body (BBCode), image, time,
 /// url, votes, comments, kind }], more }`. `older`: also load the next older posts (Steam's feed
 /// and reader scrolling past the last one); `more` says whether there are older ones still.
@@ -391,11 +411,14 @@ pub fn news(data_dir: &Path, app_name: &str, older: bool) -> Value {
     let now = crate::accounts::now();
     let stale = now.saturating_sub(saved["fetched"].as_u64().unwrap_or(0)) > REFRESH_SECS || saved.get("highlights").is_none();
     let mut changed = false;
-    if stale {
+    // After a failed fetch the next one waits (1, 2, 4 ... 30 minutes): every news.get used to retry at once,
+    // each holding the lock up to 80 s, so an offline PC stacked threads for minutes (review 2026-12-15)
+    if stale && !backing_off(app_name, now) {
         let fresh = match app_name {
             "Fortnite" => fetch_fortnite(&saved),
             _ => None,
         };
+        note_fetch(app_name, now, fresh.is_some());
         if let Some(f) = fresh {
             saved["items"] = f["items"].clone();
             saved["highlights"] = f["highlights"].clone();
@@ -420,6 +443,16 @@ pub fn news(data_dir: &Path, app_name: &str, older: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_fetch_waits_before_the_next() {
+        assert_eq!([1, 2, 3, 6, 9].map(wait_after), [60, 120, 240, 1800, 1800]);
+        note_fetch("TestGame", 1000, false);
+        assert!(backing_off("TestGame", 1030));
+        assert!(!backing_off("TestGame", 1000 + 61));
+        note_fetch("TestGame", 2000, true);
+        assert!(!backing_off("TestGame", 2001));
+    }
 
     #[test]
     fn dates() {

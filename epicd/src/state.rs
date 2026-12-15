@@ -45,7 +45,7 @@ impl State {
     }
 
     pub fn session(&self) -> Option<String> {
-        self.session.lock().unwrap().clone()
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Evaluates JS in SharedJSContext.

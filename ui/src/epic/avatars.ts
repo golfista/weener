@@ -181,6 +181,6 @@ export function EpicAvatar(props: { account?: { id: string; displayName: string 
   return h(
     'div',
     { style: { ...box, background: a ? tileColor(a.id) : '#2a2a2a', color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: Math.round(props.size * 0.5) } },
-    a ? a.displayName.trim().slice(0, 1).toUpperCase() : 'E',
+    a ? (Array.from(a.displayName.trim())[0] || 'E').toUpperCase() : 'E',
   );
 }

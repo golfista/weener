@@ -23,3 +23,9 @@ tools/captures/
 # Cloudflare stats service build output and local state
 stats/node_modules/
 stats/.wrangler/
+
+# local agent notes (split from CLAUDE.md, 2026-12-15)
+agents/
+
+# backup copies of files (an old copy of a closed-source step was untracked here, 2026-12-15)
+*.bak

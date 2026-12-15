@@ -124,11 +124,20 @@ pub fn save_web_session(cdp: &Cdp, account_dir: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     // Only this account's own session (security review, 2026-12-09): a website signed in to
-    // another account is never kept under this one.
+    // another account is never kept under this one, and neither is one whose owner can't be told
+    // (no EPIC_EG1 and no bearer token Epic's check vouches for; 2026-12-15 review: another account's
+    // "remember me" session was filed under the active one).
     let id = account_dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    if let Some(owner) = session_owner(&keep).filter(|o| !o.eq_ignore_ascii_case(id)) {
-        log(&format!("web session belongs to another account ({}…), not kept", &owner[..owner.len().min(6)]));
-        return Ok(false);
+    match owner_of_cookies(&keep) {
+        Some(owner) if owner.eq_ignore_ascii_case(id) => {}
+        Some(owner) => {
+            log(&format!("web session belongs to another account ({}…), not kept", &owner[..owner.len().min(6)]));
+            return Ok(false);
+        }
+        None => {
+            log("web session: can't tell whose it is, not kept");
+            return Ok(false);
+        }
     }
     crate::secret::write(&account_dir.join(WEB_SESSION_FILE), &serde_json::to_vec(&keep).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     Ok(true)
@@ -163,7 +172,12 @@ pub fn restore_web_session(cdp: &Cdp, account_dir: &Path) -> Result<bool, String
 pub fn web_session_owner(cdp: &Cdp) -> Option<String> {
     let all = cdp.call("Storage.getCookies", json!({}), None).ok()?;
     let keep: Vec<Value> = all["cookies"].as_array().into_iter().flatten().filter(|c| is_epic_session_cookie(c)).cloned().collect();
-    if let Some(o) = session_owner(&keep) {
+    owner_of_cookies(&keep)
+}
+
+/// The owner of these Epic session cookies (see `web_session_owner`).
+fn owner_of_cookies(keep: &[Value]) -> Option<String> {
+    if let Some(o) = session_owner(keep) {
         return Some(o);
     }
     let bearer = keep.iter().find(|c| c["name"].as_str() == Some("EPIC_BEARER_TOKEN"))?["value"].as_str()?.to_string();
@@ -507,7 +521,8 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(x) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            // (`get`: a multibyte character after the % must not panic; hex digits only, no "+1")
+            if let Some(x) = s.get(i + 1..i + 3).filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit())).and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(x);
                 i += 3;
                 continue;

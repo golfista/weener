@@ -200,6 +200,19 @@ pub fn apply_staged(paths: &Paths, current: &str) -> Result<Outcome, String> {
         }
     }
     let mut restart = false;
+    // Files already put in place: if a later one fails (an antivirus lock), they go back, so the install
+    // is never half old and half new with no rollback guard (review 2026-12-15 R8).
+    let mut replaced: Vec<(std::path::PathBuf, std::path::PathBuf, bool)> = Vec::new();
+    let undo = |replaced: &[(std::path::PathBuf, std::path::PathBuf, bool)]| {
+        for (target, prev, had_old) in replaced.iter().rev() {
+            if *had_old {
+                let _ = std::fs::remove_file(target);
+                let _ = std::fs::rename(prev, target);
+            } else {
+                let _ = std::fs::remove_file(target);
+            }
+        }
+    };
     for name in m.files.keys() {
         let (target, prev) = paths.target(name).unwrap();
         let new = staged.join(name);
@@ -208,14 +221,22 @@ pub fn apply_staged(paths: &Paths, current: &str) -> Result<Outcome, String> {
             continue;
         }
         let _ = std::fs::remove_file(&prev);
-        if target.exists() {
+        let had_old = target.exists();
+        if had_old {
             // A running exe and a loaded DLL can be renamed (same volume).
-            std::fs::rename(&target, &prev).map_err(|e| format!("couldn't move {} aside: {e}", target.display()))?;
+            if let Err(e) = std::fs::rename(&target, &prev) {
+                undo(&replaced);
+                return Err(format!("couldn't move {} aside: {e}", target.display()));
+            }
         }
         if let Err(e) = std::fs::rename(&new, &target).or_else(|_| std::fs::copy(&new, &target).map(|_| ())) {
-            let _ = std::fs::rename(&prev, &target);
+            if had_old {
+                let _ = std::fs::rename(&prev, &target);
+            }
+            undo(&replaced);
             return Err(format!("couldn't put the new {name} in place: {e}"));
         }
+        replaced.push((target, prev, had_old));
         restart |= name == "epicd.exe";
     }
     let applied = Applied { version: m.version.clone(), previous: current.to_string(), starts: 0, healthy: false };
@@ -245,7 +266,11 @@ pub fn guard_start(paths: &Paths, current: &str) -> bool {
             let bad = paths.dir().join(format!("{name}.bad"));
             let _ = std::fs::remove_file(&bad);
             let _ = std::fs::rename(&target, &bad);
-            let _ = std::fs::rename(&prev, &target);
+            // If the old file can't come back (antivirus lock), the failed one does: never no epicd.exe
+            // at all (review 2026-12-15 R8).
+            if std::fs::rename(&prev, &target).is_err() {
+                let _ = std::fs::rename(&bad, &target);
+            }
         }
     }
     let mut skip = skipped(paths);
@@ -290,12 +315,12 @@ static LAST_CHECK: std::sync::Mutex<Option<(u64, Option<String>)>> = std::sync::
 
 fn note_check(r: &Result<(), String>) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    *LAST_CHECK.lock().unwrap() = Some((now, r.as_ref().err().cloned()));
+    *LAST_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, r.as_ref().err().cloned()));
 }
 
 /// Whether a check is running, and the last one's time and error (for weener's settings).
 pub fn check_state() -> (bool, Option<(u64, Option<String>)>) {
-    (CHECKING.load(std::sync::atomic::Ordering::SeqCst), LAST_CHECK.lock().unwrap().clone())
+    (CHECKING.load(std::sync::atomic::Ordering::SeqCst), LAST_CHECK.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
 /// The newest release a developer install's check found, when newer than what runs (it never
@@ -303,7 +328,7 @@ pub fn check_state() -> (bool, Option<(u64, Option<String>)>) {
 static AVAILABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub fn available() -> Option<String> {
-    AVAILABLE.lock().unwrap().clone()
+    AVAILABLE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Checks now, in the background (when Steam checks for its own updates, or Check for updates).
@@ -317,7 +342,7 @@ pub fn check_now(paths: Paths, current: &'static str, dev: bool) -> bool {
         std::thread::spawn(move || {
             let r = getter(current)(LATEST_RELEASE).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string())).map(|v| v["tag_name"].as_str().unwrap_or_default().trim_start_matches('v').to_string());
             if let Ok(tag) = &r {
-                *AVAILABLE.lock().unwrap() = Some(tag.clone()).filter(|t| newer(t, current));
+                *AVAILABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tag.clone()).filter(|t| newer(t, current));
             }
             note_check(&r.map(|_| ()));
             CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -372,7 +397,7 @@ fn getter(current: &str) -> impl Fn(&str) -> Result<Vec<u8>, String> {
     move |url: &str| -> Result<Vec<u8>, String> {
         let mut res = agent.get(url).call().map_err(|e| e.to_string())?;
         let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut res.body_mut().as_reader(), &mut buf).map_err(|e| e.to_string())?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(res.body_mut().as_reader(), 512 * 1024 * 1024), &mut buf).map_err(|e| e.to_string())?;
         Ok(buf)
     }
 }

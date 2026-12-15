@@ -95,7 +95,10 @@ fn login(cfg: &Path, legendary: &crate::legendary::Legendary) -> Option<(String,
             return Some((me, t));
         }
     }
-    let _ = legendary.run(cfg, &["status", "--json"]);
+    // (no tries again, and not at all while Epic is known to be unreachable: this check never holds a launch up)
+    if !crate::legendary::network_down() {
+        let _ = legendary.run_no_retry(cfg, &["status", "--json"]);
+    }
     read().filter(|(_, _, left)| *left > 60).map(|(me, t, _)| (me, t))
 }
 

@@ -87,7 +87,7 @@ function serveEulaTexts() {
 export function launchDisplayStatus(appId: number): number {
   const l = launches.get(appId);
   if (!l) return closing.has(appId) ? TERMINATING : 0;
-  if (l.phase === 'syncing' || l.phase === 'starting' || l.phase === 'cloudfailed' || l.phase === 'chooseaccount' || l.phase === 'eula' || l.phase === 'launchoption' || PREREQ_PHASES.includes(l.phase)) return LAUNCHING;
+  if (l.phase === 'syncing' || l.phase === 'starting' || l.phase === 'cloudfailed' || l.phase === 'cloudconflict' || l.phase === 'chooseaccount' || l.phase === 'eula' || l.phase === 'launchoption' || PREREQ_PHASES.includes(l.phase)) return LAUNCHING;
   if (l.phase === 'stopping') return TERMINATING;
   if (l.phase === 'finishing') {
     const g = allEpicGames().find((x) => x.appId === appId);
@@ -99,7 +99,7 @@ export function launchDisplayStatus(appId: number): number {
 function taskFor(phase: string): string {
   if (PREREQ_PHASES.includes(phase)) return 'RunningInstallScript';
   if (phase === 'eula') return 'ShowEula';
-  return phase === 'syncing' || phase === 'cloudfailed' ? 'SynchronizingCloud' : 'CreatingProcess';
+  return phase === 'syncing' || phase === 'cloudfailed' || phase === 'cloudconflict' ? 'SynchronizingCloud' : 'CreatingProcess';
 }
 
 function gameIdFor(appId: number): string {
@@ -153,7 +153,8 @@ function apply(list: any[]) {
       l = { appName: g.appName, appId: g.appId, gameid: gameIdFor(g.appId), phase: '', detail: '', actionId: 0 };
       launches.set(g.appId, l);
     }
-    if (l.phase === s.phase) continue;
+    // the same phase again: nothing to do, except a new prerequisite's name while installing them
+    if (l.phase === s.phase && (l.phase !== 'prereqs' || l.detail === String(s.detail || ''))) continue;
     l.detail = String(s.detail || '');
     const before = l.phase;
     l.phase = String(s.phase);
@@ -203,7 +204,17 @@ function apply(list: any[]) {
       }
       emitGameActionTaskFor(l.actionId, l.gameid, 'LaunchApp', 'SynchronizingCloud', '');
       emitGameActionUserRequest(l.actionId, l.gameid, 'LaunchApp', 'SynchronizingCloud', 'syncfailed');
-    } else if (l.phase === 'prereqsfailed') {
+    } else if (l.phase === 'cloudconflict') {
+      // Both the saves here and Epic's cloud save changed since the last sync (epicd cloud.rs): Steam's own
+      // Cloud Conflict dialog (its user request "SynchronizingCloud" / "cloudconflict"; Local save vs Cloud
+      // save with their times from GetConflictingFileTimestamps, cloudConflict.ts). Continue answers
+      // KeepLocal / KeepRemote, Cancel stops the launch.
+      if (!l.actionId) {
+        l.actionId = nextAction++;
+        emitGameActionStart(l.actionId, l.gameid, 'LaunchApp', 100);
+      }
+      emitGameActionTaskFor(l.actionId, l.gameid, 'LaunchApp', 'SynchronizingCloud', '');
+      emitGameActionUserRequest(l.actionId, l.gameid, 'LaunchApp', 'SynchronizingCloud', 'cloudconflict');    } else if (l.phase === 'prereqsfailed') {
       if (!l.actionId) {
         l.actionId = nextAction++;
         emitGameActionStart(l.actionId, l.gameid, 'LaunchApp', 100);
@@ -250,8 +261,9 @@ function watchClosing(appId: number) {
 }
 
 /**
- * Steam's STOP on an Epic game: close it the normal way (epicd ends it itself after 20 s and still
- * syncs saves up); Steam's own terminate only as a last resort, after 45 s and never while saves sync.
+ * Steam's STOP on an Epic game: epicd ends the game at once, as Steam does for its own games, and
+ * still syncs saves up; Steam's own terminate only as a last resort, after 45 s and never while saves
+ * sync.
  */
 function stopEpicGame(gameid: string, steamTerminate: () => void): boolean {
   const l = [...launches.values()].find((x) => x.gameid === gameid || String(x.appId) === gameid);
@@ -279,7 +291,7 @@ export function startEpicLaunches() {
     details(actionId) {
       for (const l of launches.values()) {
         if (l.actionId === actionId) {
-          return { strActionName: 'LaunchApp', strTaskName: taskFor(l.phase), strTaskDetails: l.phase === 'cloudfailed' ? 'syncfailed' : PREREQ_PHASES.includes(l.phase) ? l.detail : '', strNumDone: '0', strNumTotal: '0', bWaitingForUI: l.phase === 'cloudfailed' || l.phase === 'prereqsfailed' || l.phase === 'eula' || l.phase === 'launchoption', gameid: l.gameid, nGameActionID: actionId };
+          return { strActionName: 'LaunchApp', strTaskName: taskFor(l.phase), strTaskDetails: l.phase === 'cloudfailed' ? 'syncfailed' : l.phase === 'cloudconflict' ? 'cloudconflict' : PREREQ_PHASES.includes(l.phase) ? l.detail : '', strNumDone: '0', strNumTotal: '0', bWaitingForUI: l.phase === 'cloudfailed' || l.phase === 'cloudconflict' || l.phase === 'prereqsfailed' || l.phase === 'eula' || l.phase === 'launchoption', gameid: l.gameid, nGameActionID: actionId };
         }
       }
       return null;
@@ -301,7 +313,11 @@ export function startEpicLaunches() {
             call('launch.choice', { appName: l.appName, choice: /^\d{1,2}$/.test(String(choice)) ? String(choice) : '0' }).catch(() => {});
             return true;
           }
-          call('launch.choice', { appName: l.appName, choice: choice === 'Retry' ? 'retry' : 'continue' }).catch(() => {});
+          if (l.phase === 'cloudconflict') {
+            // Steam's Cloud Conflict dialog: Local save / Cloud save (anything else plays on, unsynced)
+            call('launch.choice', { appName: l.appName, choice: choice === 'KeepLocal' ? 'keeplocal' : choice === 'KeepRemote' ? 'keepremote' : 'continue' }).catch(() => {});
+            return true;
+          }          call('launch.choice', { appName: l.appName, choice: choice === 'Retry' ? 'retry' : 'continue' }).catch(() => {});
           return true;
         }
       }

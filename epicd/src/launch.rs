@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::cloud::Outcome;
 use crate::legendary::{Legendary, last_error};
 use crate::log;
 
@@ -45,6 +46,9 @@ pub struct Steps {
 enum Choice {
     Continue,
     Retry,
+    /// Steam's Cloud Conflict dialog: keep the local saves / the cloud save.
+    KeepLocal,
+    KeepRemote,
     Cancel,
 }
 
@@ -55,6 +59,8 @@ impl Steps {
         let name = crate::launch::file_name(app);
         let s = Steps { file: dir.join(format!("{name}.json")), stop: dir.join(format!("{name}.stop")), app: app.to_string() };
         let _ = std::fs::remove_file(&s.stop);
+        // an answer left from an earlier launch must not answer this one's first dialog (review 2026-12-15 R3)
+        let _ = std::fs::remove_file(s.stop.with_extension("choice"));
         s
     }
     fn set(&self, phase: &str) {
@@ -74,6 +80,8 @@ impl Steps {
         match self.wait_answer() {
             None => Choice::Cancel,
             Some(c) if c == "retry" => Choice::Retry,
+            Some(c) if c == "keeplocal" => Choice::KeepLocal,
+            Some(c) if c == "keepremote" => Choice::KeepRemote,
             Some(_) => Choice::Continue,
         }
     }
@@ -122,6 +130,30 @@ fn ask_account_here(data: &Path, app: &str, owners: &[&str]) -> bool {
 /// File name for an AppName (same rule as the other per-game files).
 pub fn file_name(app: &str) -> String {
     app.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
+/// The phases in which a launch waits for the person's answer (Steam's dialogs): `<AppName>.choice`
+/// is read only then.
+const WAITING_PHASES: [&str; 6] = ["chooseaccount", "eula", "launchoption", "prereqsfailed", "cloudfailed", "cloudconflict"];
+
+/// A launch's own file (`data/launch/<AppName>.json`): the launcher's process id and its phase, while
+/// the launch is there.
+pub fn launch_state(data: &Path, app: &str) -> Option<(u32, String)> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(data.join("launch").join(format!("{}.json", file_name(app)))).ok()?).ok()?;
+    Some((v["pid"].as_u64()? as u32, v["phase"].as_str().unwrap_or("").to_string()))
+}
+
+/// Whether the launch waits for an answer now. `launch.choice` writes its file only then: an answer
+/// left on disk by a second click answered the next launch's first dialog at once (review 2026-12-15 R3).
+pub fn waiting_for_answer(data: &Path, app: &str) -> bool {
+    launch_state(data, app).is_some_and(|(_, phase)| WAITING_PHASES.contains(&phase.as_str()))
+}
+
+/// The 30 s STOP fallback (rpc `launch.stop`) acts only if the launch it was pressed for is still
+/// there (same launcher process) and its `.stop` file is still unanswered: the launcher removes the
+/// file when it ends the game, and a new launch has another process id (review 2026-12-15 B2).
+pub fn stop_still_pending(data: &Path, app: &str, launcher_pid: u32) -> bool {
+    launch_state(data, app).is_some_and(|(pid, _)| pid == launcher_pid) && data.join("launch").join(format!("{}.stop", file_name(app))).exists()
 }
 
 fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
@@ -244,7 +276,7 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
                     // launch), Cancel stops.
                     steps.set_detail("prereqsfailed", &pre.name);
                     match steps.wait_choice() {
-                        Choice::Continue => break,
+                        Choice::Continue | Choice::KeepLocal | Choice::KeepRemote => break,
                         Choice::Retry => continue,
                         Choice::Cancel => {
                             log(&format!("{title}: launch cancelled (prerequisites failed)"));
@@ -274,20 +306,44 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
     let cloud = game["cloudSaves"].as_bool().unwrap_or(false) && settings["cloudSync"].as_bool() != Some(false);
     if cloud {
         steps.set("syncing");
-        let mut ok = cloud_sync(&legendary, &cfg, &data, app, Direction::Down);
-        // Like Steam when Steam Cloud fails before a launch: Steam's own "Unable to sync" dialog (the
-        // UI shows it from this step); Play anyway continues, Retry syncs again, Cancel stops.
-        while !ok {
-            steps.set("cloudfailed");
-            match steps.wait_choice() {
-                Choice::Continue => break,
-                Choice::Retry => {
-                    steps.set("syncing");
-                    ok = cloud_sync(&legendary, &cfg, &data, app, Direction::Down);
+        let mut outcome = cloud_sync(&legendary, &cfg, &data, app, Direction::Down);
+        loop {
+            match outcome.clone() {
+                Outcome::Done(_) => break,
+                // Like Steam when Steam Cloud fails before a launch: Steam's own "Unable to sync" dialog (the
+                // UI shows it from this step); Play anyway continues, Retry syncs again, Cancel stops.
+                Outcome::Failed(_) => {
+                    steps.set("cloudfailed");
+                    match steps.wait_choice() {
+                        Choice::Continue | Choice::KeepLocal | Choice::KeepRemote => break,
+                        Choice::Retry => {
+                            steps.set("syncing");
+                            outcome = cloud_sync(&legendary, &cfg, &data, app, Direction::Down);
+                        }
+                        Choice::Cancel => {
+                            log(&format!("{title}: launch cancelled (cloud sync failed)"));
+                            return Ok(());
+                        }
+                    }
                 }
-                Choice::Cancel => {
-                    log(&format!("{title}: launch cancelled (cloud sync failed)"));
-                    return Ok(());
+                // Both the local saves and Epic's cloud save changed since the last sync (user, 2026-12-15:
+                // "the cloud save conflict dialog"): nothing moved. Steam's own Cloud Conflict dialog (its
+                // "SynchronizingCloud" / "cloudconflict" request, Local save vs Cloud save with their times)
+                // picks the side that wins, then the launch goes on; Cancel stops it.
+                Outcome::Conflict(l, c) => {
+                    steps.set_detail("cloudconflict", &format!("{},{}", l.unwrap_or(0), c.unwrap_or(0)));
+                    let keep_local = match steps.wait_choice() {
+                        Choice::KeepLocal => true,
+                        Choice::KeepRemote => false,
+                        // (Steam's dialog has no other button) play on; the session's upload asks again
+                        Choice::Continue | Choice::Retry => break,
+                        Choice::Cancel => {
+                            log(&format!("{title}: launch cancelled (cloud save conflict)"));
+                            return Ok(());
+                        }
+                    };
+                    steps.set("syncing");
+                    outcome = cloud_resolve(&legendary, &cfg, &data, app, keep_local);
                 }
             }
         }
@@ -394,7 +450,12 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
     let mut child = cmd.spawn().map_err(|e| format!("Couldn't start {title}: {e}"))?;
     steps.set("running");
 
-    // Steam's STOP: close the game's windows the way a person would, then keep waiting for it.
+    // Steam's STOP ends the game at once, as Steam does for its own games (Steam's code calls
+    // TerminateApp(game, false), and Big Picture's confirm says "Any unsaved data will be lost"; user,
+    // 2026-12-15: "make the stop button behave like steam's"). Before, weener asked the game's windows
+    // to close and ended it after 20 s. This launcher lives on: saves still go up and the play time
+    // is still reported once the game is gone.
+    let install_dir = game["installed"]["path"].as_str().filter(|p| !p.is_empty()).map(PathBuf::from);
     let playing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let watcher = {
         let playing = playing.clone();
@@ -403,22 +464,17 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
         let file = steps.file.clone();
         let app = app.to_string();
         std::thread::spawn(move || {
-            let mut asked: Option<std::time::Instant> = None;
             let mut ended = false;
             while playing.load(std::sync::atomic::Ordering::SeqCst) {
-                // Still running 20 s after STOP: end the game here, so this launcher lives on to
-                // sync saves up and report the play time (Steam's own terminate would end it too).
-                if let Some(t) = asked {
-                    if !ended && t.elapsed() > Duration::from_secs(20) {
-                        ended = true;
-                        log(&format!("the game didn't close; ended {} process(es)", closer.end_game()));
-                    }
-                }
-                if asked.is_none() && stop.exists() {
-                    asked = Some(std::time::Instant::now());
+                if !ended && stop.exists() {
+                    ended = true;
                     let v = json!({ "appName": app, "phase": "stopping", "pid": std::process::id(), "at": now_ms() as u64 / 1000 });
                     let _ = crate::sys::write_atomic(&file, v.to_string());
-                    log(&format!("stop requested: asked {} window(s) to close", closer.close_windows()));
+                    log(&format!("stop requested: ended {} process(es)", closer.end_game()));
+                }
+                // (a process the game starts right after, e.g. its crash reporter, goes too)
+                if ended && stop.exists() {
+                    closer.end_game();
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -430,12 +486,25 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
     session.wait_rest();
     playing.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = watcher.join();
+    // STOP pressed, and the launcher found nothing left in its job: a game that left the job (a bootstrapper
+    // that hands over to another process tree) still runs from the install folder. The launcher knows this is
+    // the launch STOP was meant for, so it ends those here instead of leaving it to rpc's 30 s fallback, which
+    // can't tell by then (the launch file is gone). Not while another launch is live: UEFN and the Fortnite
+    // modes share Fortnite's folder (review 2026-12-15 B2).
+    if steps.stop_requested() && !other_launch_alive(&data) {
+        if let Some(dir) = &install_dir {
+            let n = crate::sys::end_processes_in(dir);
+            if n > 0 {
+                log(&format!("{title}: stop requested; ended {n} process(es) still running from its folder"));
+            }
+        }
+    }
     log(&format!("{title} closed"));
     steps.set("finishing");
     let ended_ms = now_ms();
     // ...and new saves go up after it closes.
     if cloud {
-        cloud_sync(&legendary, &cfg, &data, app, Direction::Up);
+        let _ = cloud_sync(&legendary, &cfg, &data, app, Direction::Up);
     }
     // The session counts in the account's Epic play time (what Steam shows for Epic games).
     report_playtime(&legendary, &cfg, &data, app, started_ms, ended_ms);
@@ -618,41 +687,98 @@ enum Direction {
     Up,
 }
 
-/// Runs `legendary sync-saves` one way and records the outcome in `data\cloud\<app>.json`
-/// (`{ lastSync, direction, ok, message, state }`, cloud.rs), which the game page reads for Steam's cloud
+/// Looks at the game's saves and moves a side only when the other did not change since the last
+/// sync (cloud.rs `sync`; a conflict moves nothing), recording the outcome in `data\cloud\<app>.json`
+/// (`{ lastSync, direction, ok, message, state, ... }`), which the game page reads for Steam's cloud
 /// status. A failed sync never blocks playing (like Steam Cloud's "play anyway").
-/// Turned off by `"cloudSync": false` in `data\settings.json` (Settings → Epic Games).
-fn cloud_sync(legendary: &Legendary, cfg: &Path, data: &Path, app: &str, dir: Direction) -> bool {
+/// Turned off by `"cloudSync": false` in `data\settings.json` (Settings -> Epic Games).
+fn cloud_sync(legendary: &Legendary, cfg: &Path, data: &Path, app: &str, dir: Direction) -> Outcome {
+    use crate::cloud::{Found, Mode};
     let settings: Option<Value> = std::fs::read_to_string(data.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
     if settings.as_ref().and_then(|s| s["cloudSync"].as_bool()) == Some(false) {
-        return true;
+        return Outcome::Done(Found::Synced);
     }
-    let (flag, name) = match dir {
-        Direction::Down => ("--skip-upload", "down"),
-        Direction::Up => ("--skip-download", "up"),
+    let (mode, name) = match dir {
+        Direction::Down => (Mode::Down, "down"),
+        Direction::Up => (Mode::Up, "up"),
     };
     // (Testing: an empty `data\launch\<AppName>.cloudfail` file makes the next sync fail once,
     // recorded like a real failure.)
     let forced = data.join("launch").join(format!("{}.cloudfail", file_name(app)));
-    use crate::cloud::Found;
-    let (ok, message, found) = if std::fs::remove_file(&forced).is_ok() {
-        (false, "(test failure)".to_string(), Found::Unknown)
+    let outcome = if std::fs::remove_file(&forced).is_ok() {
+        Outcome::Failed("(test failure)".to_string())
     } else {
-        // --accept-path: a game whose save folder isn't set yet gets the one legendary computes
-        // (with -y alone legendary skipped every such game and the sync counted as done; cloud.rs).
-        match legendary.run(cfg, &["sync-saves", flag, "--accept-path", app]) {
-            Ok(o) if o.ok => {
-                // The newer side is what this sync moves; a save folder legendary can't work out stays unknown.
-                let unknown = crate::cloud::parse(&o.stderr).into_iter().any(|(a, f)| a == app && f == Found::Unknown);
-                (true, String::new(), if unknown { Found::Unknown } else { Found::Synced })
-            }
-            Ok(o) => (false, last_error(&o.stderr), Found::Unknown),
-            Err(e) => (false, e, Found::Unknown),
-        }
+        // (a game whose save folder legendary can't work out stays unknown; the sync tries once when
+        // Epic was just found unreachable, review 2026-12-15 R12: cloud.rs)
+        crate::cloud::sync(legendary, cfg, data, app, mode)
     };
-    log(&format!("cloud sync {name} for {app}: ok={ok} {message}"));
-    crate::cloud::record_sync(data, app, name, ok, &message, found);
-    ok
+    log(&format!("cloud sync {name} for {app}: {}", crate::cloud::describe(&outcome)));
+    crate::cloud::record_outcome(data, app, name, &outcome);
+    outcome
 }
 
+/// The person's answer to Steam's Cloud Conflict dialog: the saves they kept go up (Local save) or
+/// come down (Cloud save), whichever side is older.
+fn cloud_resolve(legendary: &Legendary, cfg: &Path, data: &Path, app: &str, keep_local: bool) -> Outcome {
+    let outcome = crate::cloud::resolve(legendary, cfg, data, app, keep_local);
+    let name = if keep_local { "up" } else { "down" };
+    log(&format!("cloud conflict for {app}, kept the {} saves: {}", if keep_local { "local" } else { "cloud" }, crate::cloud::describe(&outcome)));
+    crate::cloud::record_outcome(data, app, name, &outcome);
+    outcome
+}
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
 
+    fn launch_dir(name: &str) -> (PathBuf, PathBuf) {
+        let data = std::env::temp_dir().join(format!("weener-stop-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let dir = data.join("launch");
+        std::fs::create_dir_all(&dir).unwrap();
+        (data, dir)
+    }
+
+    #[test]
+    fn stop_fallback_only_for_the_same_launch_with_its_stop_file() {
+        let (data, dir) = launch_dir("stop");
+        let file = dir.join("Fortnite.json");
+        std::fs::write(&file, r#"{"appName":"Fortnite","phase":"running","pid":4242,"at":1}"#).unwrap();
+        // no .stop file: the launcher already ended the game
+        assert!(!stop_still_pending(&data, "Fortnite", 4242));
+        std::fs::write(dir.join("Fortnite.stop"), b"").unwrap();
+        assert!(stop_still_pending(&data, "Fortnite", 4242));
+        // the person started the game again: another launcher process owns the file
+        std::fs::write(&file, r#"{"appName":"Fortnite","phase":"starting","pid":777,"at":9}"#).unwrap();
+        assert!(!stop_still_pending(&data, "Fortnite", 4242));
+        // the launch is gone altogether
+        std::fs::remove_file(&file).unwrap();
+        assert!(!stop_still_pending(&data, "Fortnite", 4242));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn choice_is_taken_only_while_a_dialog_waits() {
+        let (data, dir) = launch_dir("choice");
+        assert!(!waiting_for_answer(&data, "Fortnite"));
+        std::fs::write(dir.join("Fortnite.json"), r#"{"phase":"running","pid":1}"#).unwrap();
+        assert!(!waiting_for_answer(&data, "Fortnite"));
+        std::fs::write(dir.join("Fortnite.json"), r#"{"phase":"eula","pid":1}"#).unwrap();
+        assert!(waiting_for_answer(&data, "Fortnite"));
+        // a new launch removes an answer left on disk
+        std::fs::write(dir.join("Fortnite.choice"), "continue").unwrap();
+        let _steps = Steps::new(&data, "Fortnite");
+        assert!(!dir.join("Fortnite.choice").exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}
+
+/// Whether another launch than this one is running (its launch file names a live launcher process).
+fn other_launch_alive(data: &Path) -> bool {
+    std::fs::read_dir(data.join("launch")).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).any(|e| {
+        std::fs::read_to_string(e.path())
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v["pid"].as_u64())
+            .is_some_and(|pid| pid as u32 != std::process::id() && crate::sys::process_alive(pid as u32))
+    })
+}

@@ -69,7 +69,7 @@ setInterval(() => {
 
 // Your account playing elsewhere is re-read every 30 s (an epicd restart doesn't send the change).
 setInterval(() => {
-  call('social.state')
+  readElsewhere()
     .then((s: any) => {
       const v = (s && s.meElsewhere) || null;
       if (JSON.stringify(v) !== JSON.stringify(elsewhere)) {
@@ -115,7 +115,19 @@ let elsewhere: any = null;
 export function epicPlayingElsewhere(): any {
   return elsewhere;
 }
-setTimeout(() => call('social.state').then((s: any) => ((elsewhere = (s && s.meElsewhere) || null), listeners.forEach((cb) => cb()))).catch(() => {}), 0);
+// `social.me` is a few bytes; `social.state` (every friend) was 163 KB and 25 ms of epicd each time (performance
+// review 2026-12-15 #6). An epicd without it (an older one still running after an update) answers "unknown method":
+// the full state is read instead, from then on.
+let meUnknown = false;
+function readElsewhere(): Promise<any> {
+  if (meUnknown) return call('social.state');
+  return call('social.me').catch((e: any) => {
+    if (!/unknown method/i.test(String((e && e.message) || e))) throw e;
+    meUnknown = true;
+    return call('social.state');
+  });
+}
+setTimeout(() => readElsewhere().then((s: any) => ((elsewhere = (s && s.meElsewhere) || null), listeners.forEach((cb) => cb()))).catch(() => {}), 0);
 on('social.me', (v: any) => {
   elsewhere = v || null;
   listeners.forEach((cb) => cb());

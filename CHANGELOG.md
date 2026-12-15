@@ -5,6 +5,63 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.3-alpha, 15 december 2026
+
+### steam's library knows more about epic games
+- **steam store details for epic games**: tags, genres and features (single-player, co-op, controller…), steam reviews,
+  metacritic, languages and the release date, from the same game on steam when it's there, else from epic's own tags.
+  steam's library filters (genre, features, tags, players) and sorts (release date, metacritic, steam review, size on
+  disk) now include epic games.
+- **steam deck compatibility** on epic games: valve's rating of the game's steam version, else protondb's rating mapped
+  onto steam's labels (the details say where it comes from). games that are only on epic stay "unknown".
+- **size on disk** for installed epic games (storage sort and the size under each game).
+- steam's **installed** and **ready to play** filters list only epic games that are really installed (they listed all
+  of them).
+- **big picture**: epic games are in all games, and installed ones in installed / ready to play (steam leaves
+  non-steam games out of those tabs).
+
+### downloads like steam's
+- **steam's download speed limit** and "suspend download limit" apply to epic downloads.
+- **"allow downloads during gameplay"** (steam's setting and each game's own): epic downloads wait while a game runs
+  and carry on after; a download you paused yourself stays paused.
+- **"launch when complete"** on an epic download starts the game through steam when it finishes.
+- local network transfers work between different steam accounts when steam's "game file transfer over local network"
+  allows it (steam friends or anyone), like steam's own, and count in the download's size.
+- a paused epic download shows steam's paused state and its real percent.
+
+### cloud saves
+- **steam's cloud conflict dialog** for epic games: when the save on this pc and the one in epic's cloud both changed
+  since the last sync, steam asks which to keep (with both times) instead of the newer one silently winning. cancel
+  stops the launch and moves nothing.
+- a save changed on another pc while you play is never overwritten when the game closes.
+
+### accounts and settings
+- the account pills in the header are tiles you drag left or right in weener's settings, in the title bar and big
+  picture.
+- **nicknames for epic accounts**: hover an account's picture in weener's settings and click the pencil. the nickname
+  shows everywhere in weener instead of the epic name (epic friends still see the epic name).
+- **show my epic balance** can be turned off; turning it back on shows it again right away.
+- weener's settings are worded like steam's own.
+
+### safety and fixes (from a full code review)
+- the installer checks the release's signature before installing, starts windows tools from the system folder, and a
+  "just me" install is locked to your windows user.
+- the folder with epic sign-ins is locked again if it's restored or moved.
+- local network transfers answer only pcs on the local network that steam's setting allows (vpn overlays like
+  tailscale count; hamachi and public addresses don't).
+- epic refusing a request backs off instead of retrying fast; crash reports hide the pc name and addresses.
+- moving a game never deletes a folder weener didn't create; stop acts only on the game it launched; removing dlc
+  deletes its files; a signed-out account no longer stops the library refresh.
+- stop ends the game at once like steam's, even during its first minute.
+- epic friends: a closed game no longer stays shown, and a real game wins over "in steam".
+- art from steamgriddb comes through weener's own server for games not on steam (no key needed).
+
+### faster
+- the library refresh only touches steam when something changed; art is checked 20 games at a time; download progress
+  no longer rewrites files; installed games are read without starting legendary; smaller friends polling; logs rotate.
+
+---
+
 ## 0.12.2-alpha, 15 december 2026
 
 ### fortnite's modes as their own games

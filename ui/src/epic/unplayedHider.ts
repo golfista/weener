@@ -13,24 +13,15 @@
 // - A game added to an Epic account in the last 7 days stays shown (recentlyAdded).
 
 import { call, on } from '../ipc';
+import { readAccount, writeAccount } from '../steam/accountStorage';
 import { epicGameByName } from './state';
 
 const HIDDEN_KEY = 'weener.unplayedHidden';
 const KEEP_KEY = 'weener.unplayedKeep';
 
-function read<T>(key: string, fallback: T): T {
-  try {
-    const v = JSON.parse(localStorage.getItem(key) || 'null');
-    return v == null ? fallback : v;
-  } catch {
-    return fallback;
-  }
-}
-function write(key: string, v: unknown) {
-  try {
-    localStorage.setItem(key, JSON.stringify(v));
-  } catch {}
-}
+// kept per Steam account: Steam's Hidden collection is per account (review 2026-12-15)
+const read = readAccount;
+const write = writeAccount;
 
 export function hiddenUnplayed(): Record<string, number> {
   return read<Record<string, number>>(HIDDEN_KEY, {});

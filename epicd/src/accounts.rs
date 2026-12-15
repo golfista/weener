@@ -27,7 +27,9 @@ pub struct Accounts {
 impl Accounts {
     pub fn load(data_dir: &Path) -> Accounts {
         let file = data_dir.join("accounts.json");
-        let list = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // a damaged accounts.json falls back to its .bak instead of loading as no accounts (and the next
+        // sign-in saving a file with one; review 2026-12-15 nit)
+        let list = crate::sys::read_json_or_bak(&file).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         let root = data_dir.join("accounts");
         // legendary keeps each login in plain text there (it must read it): only this Windows user,
         // SYSTEM and administrators may open the folder (security review, 2026-12-09).
@@ -51,9 +53,7 @@ impl Accounts {
     pub fn save(&self) -> Result<(), String> {
         let _ = std::fs::create_dir_all(self.file.parent().unwrap());
         let text = serde_json::to_string_pretty(&self.list).map_err(|e| e.to_string())?;
-        let tmp = self.file.with_extension("json.tmp");
-        crate::sys::write_atomic(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.file).map_err(|e| e.to_string())
+        crate::sys::write_keep_bak(&self.file, text).map_err(|e| e.to_string())
     }
 
     pub fn config_dir(&self, id: &str) -> PathBuf {
@@ -119,4 +119,33 @@ impl Accounts {
 
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The person's nicknames for their accounts (`accountNicknames` in settings.json, `{ id: nickname }`).
+pub fn nicknames(data_dir: &Path) -> serde_json::Value {
+    std::fs::read_to_string(data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).map(|s| s["accountNicknames"].clone()).unwrap_or(serde_json::Value::Null)
+}
+
+/// The nickname an account has, when it has one.
+pub fn nickname_of(nicknames: &serde_json::Value, id: &str) -> Option<String> {
+    nicknames[id].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+}
+
+/// The name weener shows for an account: its nickname, else Epic's name. Everything epicd sends the UI
+/// as an account's name goes through this (review 2026-12-15 B10: the Free games page showed the real
+/// Epic name to people who nicknamed their accounts to hide it).
+pub fn shown_name(nicknames: &serde_json::Value, id: &str, real: &str) -> String {
+    nickname_of(nicknames, id).unwrap_or_else(|| real.to_string())
+}
+
+#[cfg(test)]
+mod nickname_tests {
+    #[test]
+    fn nickname_replaces_the_epic_name() {
+        let n = serde_json::json!({ "a1": "  Main ", "a2": "  " });
+        assert_eq!(super::shown_name(&n, "a1", "RealName"), "Main");
+        assert_eq!(super::shown_name(&n, "a2", "Other"), "Other");
+        assert_eq!(super::shown_name(&n, "zz", "Third"), "Third");
+        assert_eq!(super::shown_name(&serde_json::Value::Null, "a1", "RealName"), "RealName");
+    }
 }

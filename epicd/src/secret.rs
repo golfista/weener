@@ -94,11 +94,34 @@ fn restrict(_: &Path) {}
 /// Folders holding legendary's logins (its own plain-text user.json, which legendary must read):
 /// only this Windows user, SYSTEM and administrators may open them (Steam's folder lets every
 /// local user in). Applied once per folder; Linux: 0700.
+/// Does the folder have its own access list, not inherited from its parent (what step 1 below
+/// sets)? None when Windows can't say.
+#[cfg(windows)]
+fn dacl_protected(dir: &Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED};
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut sd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let r = unsafe { GetNamedSecurityInfoW(wide.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sd) };
+    if r != 0 || sd.is_null() {
+        return None;
+    }
+    let (mut control, mut rev) = (0u16, 0u32);
+    let ok = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) } != 0;
+    unsafe { LocalFree(sd as _) };
+    ok.then_some(control & SE_DACL_PROTECTED != 0)
+}
+
 pub fn restrict_folder(dir: &Path) {
     #[cfg(windows)]
     {
         let marker = dir.join(".weener-acl");
-        if marker.exists() {
+        // The folder's own list is what counts, not the marker: a data folder copied back from a
+        // backup or moved carries the marker but inherits its new parent's list again (PC2,
+        // 2026-12-15: data\accounts restored with BUILTIN\Users full control).
+        if dacl_protected(dir) == Some(true) {
             return;
         }
         let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
@@ -110,7 +133,7 @@ pub fn restrict_folder(dir: &Path) {
         //    legendary's user.json with an empty list nobody could open (2026-12-09).
         // 2. Everything inside drops its own entries and inherits the folder's.
         let run = |args: &[std::ffi::OsString]| -> bool {
-            let mut cmd = std::process::Command::new("icacls");
+            let mut cmd = crate::sys::windows_command("icacls");
             cmd.args(args);
             crate::sys::hide_window(&mut cmd);
             match cmd.output() {

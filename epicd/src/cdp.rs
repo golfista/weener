@@ -142,7 +142,7 @@ impl Cdp {
     /// Relays a second client (Millennium) over this connection: reads its requests from
     /// `read` and writes Chromium's replies and its events to `write`.
     pub fn start_guest(self: &Arc<Self>, read: File, write: File) {
-        *self.guest.lock().unwrap() = Some(write);
+        *self.guest.lock().unwrap_or_else(|e| e.into_inner()) = Some(write);
         let me = self.clone();
         std::thread::spawn(move || {
             let mut reader = BufReader::with_capacity(1 << 20, read);
@@ -157,19 +157,19 @@ impl Cdp {
                     buf.pop();
                 }
                 let Ok(msg) = serde_json::from_slice::<Value>(&buf) else { continue };
-                let msg = me.router.lock().unwrap().from_guest(msg);
-                let mut w = me.writer.lock().unwrap();
+                let msg = me.router.lock().unwrap_or_else(|e| e.into_inner()).from_guest(msg);
+                let mut w = me.writer.lock().unwrap_or_else(|e| e.into_inner());
                 if write_frame(&mut w, &msg).is_err() {
                     break;
                 }
             }
             crate::log("guest CDP client (Millennium) disconnected");
-            *me.guest.lock().unwrap() = None;
+            *me.guest.lock().unwrap_or_else(|e| e.into_inner()) = None;
         });
     }
 
     fn to_guest(&self, msg: &Value) {
-        let mut g = self.guest.lock().unwrap();
+        let mut g = self.guest.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = g.as_mut() {
             if write_frame(w, msg).is_err() {
                 *g = None;
@@ -190,7 +190,7 @@ impl Cdp {
                 buf.pop();
             }
             let Ok(msg) = serde_json::from_slice::<Value>(&buf) else { continue };
-            let own = match self.router.lock().unwrap().from_chrome(msg) {
+            let own = match self.router.lock().unwrap_or_else(|e| e.into_inner()).from_chrome(msg) {
                 Route::Guest(m) => {
                     self.to_guest(&m);
                     continue;
@@ -202,7 +202,7 @@ impl Cdp {
                 Route::Own(m) => m,
             };
             if let Some(id) = own.get("id").and_then(Value::as_u64) {
-                if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+                if let Some(tx) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
                     let _ = tx.send(own);
                 }
             } else if events.send(own).is_err() {
@@ -211,7 +211,7 @@ impl Cdp {
         }
         self.closed.store(true, Ordering::SeqCst);
         // Wake everyone still waiting.
-        self.pending.lock().unwrap().clear();
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn is_closed(&self) -> bool {
@@ -227,17 +227,17 @@ impl Cdp {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         msg["id"] = json!(id);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        self.router.lock().unwrap().own_call(id, msg["method"].as_str().unwrap_or_default());
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        self.router.lock().unwrap_or_else(|e| e.into_inner()).own_call(id, msg["method"].as_str().unwrap_or_default());
         {
-            let mut w = self.writer.lock().unwrap();
+            let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = write_frame(&mut w, &msg) {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 return Err(format!("write failed: {e}"));
             }
         }
         let reply = rx.recv_timeout(timeout).map_err(|_| {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             if self.is_closed() { "CDP pipe closed".to_string() } else { format!("timeout waiting for {}", msg["method"]) }
         })?;
         if let Some(err) = reply.get("error") {

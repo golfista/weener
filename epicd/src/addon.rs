@@ -391,13 +391,14 @@ fn handle(state: &Arc<State>, req: &Value, session: &mut Option<freegames::Accou
         "config" => {
             let s = freegames::settings(state);
             let off = |id: &str| s["freeGamesOff"].as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(id)));
+            let nicknames = crate::accounts::nicknames(&state.data_dir);
             let accounts: Vec<Value> = {
                 let a = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 a.list
                     .iter()
                     .map(|x| {
                         let at = std::fs::metadata(a.config_dir(&x.id).join("web-session.json")).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-                        json!({ "id": x.id, "name": x.display_name, "active": x.active, "on": !off(&x.id), "sessionAt": at })
+                        json!({ "id": x.id, "name": crate::accounts::shown_name(&nicknames, &x.id, &x.display_name), "active": x.active, "on": !off(&x.id), "sessionAt": at })
                     })
                     .collect()
             };
@@ -441,8 +442,8 @@ fn handle(state: &Arc<State>, req: &Value, session: &mut Option<freegames::Accou
         "drive" => {
             let url = str_param(p, "url")?;
             let epic = url.starts_with("https://store.epicgames.com/");
-            if !epic && !url.starts_with("https://store.steampowered.com/") {
-                return Err("only Epic's and Steam's stores".into());
+            if !drive_url_allowed(url) {
+                return Err("only the store pages the claim flows use".into());
             }
             if epic && session.is_none() {
                 return Err("no account session".into());
@@ -471,6 +472,21 @@ fn handle(state: &Arc<State>, req: &Value, session: &mut Option<freegames::Accou
     }
 }
 
+/// The pages the add-on's step scripts may be opened on: Epic's store, and of Steam's store only the pages
+/// the claim flows use (a game's page, the owned lists, the free-license form). This limits which page is
+/// opened, not what a script does there: a script on one of these pages runs with Steam's store cookies and
+/// can still fetch other store paths from the same origin. The signature on the add-on is what covers that
+/// (review 2026-12-15, 1.7).
+fn drive_url_allowed(url: &str) -> bool {
+    if url.len() > 600 || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\' || c == '@') {
+        return false;
+    }
+    if url.starts_with("https://store.epicgames.com/") {
+        return true;
+    }
+    url.strip_prefix("https://store.steampowered.com/").is_some_and(|rest| ["app/", "dynamicstore/userdata/", "freelicense/"].iter().any(|p| rest.starts_with(p)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,6 +496,23 @@ mod tests {
         let bytes = v.to_string().into_bytes();
         let sig = base64::engine::general_purpose::STANDARD.encode(k.sign(&bytes).to_bytes());
         (bytes, sig)
+    }
+
+    #[test]
+    fn the_add_on_may_drive_only_known_store_pages() {
+        assert!(drive_url_allowed("https://store.epicgames.com/en-US/p/some-game?lang=en-US"));
+        assert!(drive_url_allowed("https://store.epicgames.com/purchase?offers=1-ns-offer"));
+        assert!(drive_url_allowed("https://store.steampowered.com/app/1234/?l=english"));
+        assert!(drive_url_allowed("https://store.steampowered.com/dynamicstore/userdata/"));
+        assert!(drive_url_allowed("https://store.steampowered.com/freelicense/addfreelicense/"));
+        // other Steam store paths (account, cart, login) stay out of reach
+        assert!(!drive_url_allowed("https://store.steampowered.com/account/"));
+        assert!(!drive_url_allowed("https://store.steampowered.com/cart/"));
+        assert!(!drive_url_allowed("https://store.steampowered.com/"));
+        assert!(!drive_url_allowed("https://store.steampowered.com.evil.com/app/1/"));
+        assert!(!drive_url_allowed("https://store.steampowered.com/app/1/\\@evil.com"));
+        assert!(!drive_url_allowed("http://store.epicgames.com/x"));
+        assert!(!drive_url_allowed("https://evil.com/https://store.epicgames.com/"));
     }
 
     #[test]

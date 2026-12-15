@@ -16,21 +16,53 @@ function chunkUrls(): string[] {
 export async function steamClassFromCode(id: string, use: RegExp, fallback: string): Promise<string> {
   const known = cache.get(id);
   if (known) return known;
-  let value = fallback;
   try {
     for (const url of chunkUrls()) {
-      const text = await (await fetch(url)).text();
+      const text = await chunkText(url);
       const m = use.exec(text);
       if (!m) continue;
       const name = m[1].replace(/[$]/g, '\\$');
       const v = new RegExp(`[,\\s;]${name}=\`([^\`]+)\``).exec(text);
-      if (v) value = v[1];
+      if (v) {
+        cache.set(id, v[1]);
+        return v[1];
+      }
       break;
     }
   } catch {}
-  cache.set(id, value);
-  return value;
+  // not found (yet): the fallback for now, and nothing kept, so a later call looks again (at boot
+  // Steam's chunks may not be listed yet; review 2026-12-15)
+  return fallback;
 }
+
+/** Each chunk's text is fetched once while classes are looked up (the lookups share it). */
+const chunkTexts = new Map<string, Promise<string>>();
+function chunkText(url: string): Promise<string> {
+  let t = chunkTexts.get(url);
+  if (!t) {
+    t = fetch(url).then((r) => r.text());
+    chunkTexts.set(url, t);
+    t.catch(() => chunkTexts.delete(url));
+  }
+  return t;
+}
+setInterval(() => chunkTexts.clear(), 120000);
+
+/** Looks a class up now and again a few times until Steam's code has it; `got` is called when found. */
+export function learnSteamClass(id: string, use: RegExp, fallback: string, got: (c: string) => void) {
+  const delays = [0, 5000, 20000, 60000, 180000];
+  const attempt = (i: number) =>
+    void steamClassFromCode(id, use, fallback).then((c) => {
+      if (cache.has(id)) got(c);
+      else if (i + 1 < delays.length) setTimeout(() => attempt(i + 1), delays[i + 1]);
+    });
+  setTimeout(() => attempt(0), 0);
+}
+
+/** Steam's account menu "label: <blue name>" classes (row and name), from its "View my account" item. */
+export const LABEL_ROW_USE = /className:([\w$]+),children:[\w$]+\(`#Menu_ViewMyAccount`/;
+export const LABEL_NAME_USE = /#Menu_ViewMyAccount`,\(0,[\w$]+\.jsx\)\(`div`,\{className:([\w$]+)/;
+export const WALLET_BALANCE_USE = /\{bShowEmptyBalance:[\w$]+\}=[\w$]+,[\s\S]{0,400}?className:([\w$]+)/;
 
 /** The class Steam gives its wallet balance (the account pill and "View My Wallet"). */
 export function walletBalanceClass(): Promise<string> {

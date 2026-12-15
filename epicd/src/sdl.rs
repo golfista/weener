@@ -256,14 +256,14 @@ pub fn refresh(state: &State, cfg: &Path, app: &str, namespace: &str, catalog: &
         return;
     }
     static BUSY: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
-    if !BUSY.lock().unwrap().insert(app.to_string()) {
+    if !BUSY.lock().unwrap_or_else(|e| e.into_inner()).insert(app.to_string()) {
         return;
     }
     let (cfg, app, ns, cat, build) = (cfg.to_path_buf(), app.to_string(), namespace.to_string(), catalog.to_string(), build.to_string());
     let legendary = state.legendary.clone();
     std::thread::spawn(move || {
         let r = fetch(&legendary, &cfg, &app, &ns, &cat, &build);
-        BUSY.lock().unwrap().remove(&app);
+        BUSY.lock().unwrap_or_else(|e| e.into_inner()).remove(&app);
         match r {
             Ok(v) => {
                 let n = v["components"].as_array().map(|a| a.len()).unwrap_or(0);
@@ -291,7 +291,7 @@ fn fetch(legendary: &crate::legendary::Legendary, cfg: &Path, app: &str, ns: &st
         }
         let mut res = req.call().map_err(|e| e.to_string())?;
         let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut res.body_mut().as_reader(), &mut buf).map_err(|e| e.to_string())?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(res.body_mut().as_reader(), 64 * 1024 * 1024), &mut buf).map_err(|e| e.to_string())?;
         Ok(buf)
     };
     let url = format!("https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/public/assets/v2/platform/Windows/namespace/{ns}/catalogItem/{cat}/app/{app}/label/Live");

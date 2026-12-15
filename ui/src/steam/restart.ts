@@ -235,7 +235,8 @@ export function installRestartGuards() {
     apps[name] = w;
   }
   void loadPendingIds();
-  setInterval(() => void loadPendingIds(), 60000);
+  // every 5 minutes besides the events below (epicd re-reads shortcuts.vdf each time; performance review 2026-12-15)
+  setInterval(() => void loadPendingIds(), 300000);
   on('library.changed', () => setTimeout(loadPendingIds, 3000));
   on('shortcuts.changed', () => setTimeout(loadPendingIds, 3000));
 }
@@ -286,6 +287,12 @@ function RestartButton(p: { type: any; create: any; btnCls: string; iconCls: str
   });
 }
 
+/** Steam's tooltip component (the one around its announcements button), once Steam has drawn it. */
+let steamTooltipType: any = null;
+export function steamTooltip(): any {
+  return steamTooltipType;
+}
+
 /**
  * Steam's announcements button (`{ toolTipContent: "View Announcements", direction: "bottom" }`
  * around its megaphone) gets weener's Restart Steam button on its left: the same tooltip and button
@@ -297,6 +304,7 @@ export const restartButtonPatch: JsxPatch = {
     if (!props || props.direction !== 'bottom' || props.__weenerRestart) return;
     const tip = loc('ViewAnnouncements', '\u0000');
     if (props.toolTipContent !== tip) return;
+    steamTooltipType = type;
     const child = props.children;
     const cls = child && child.props && typeof child.props.className === 'string' ? child.props.className : '';
     const kids = child && child.props ? [].concat(child.props.children || []) : [];

@@ -55,7 +55,9 @@ pub fn open(state: &State, name: &str, url: &str) -> Result<String, String> {
         let found = state.cdp.call("Target.getTargets", json!({}), None).ok().and_then(|t| t["targetInfos"].as_array().cloned()).into_iter().flatten().find(|t| {
             t["type"].as_str() == Some("page")
                 && t["targetId"].as_str().is_some_and(|id| !before.contains(id))
-                && (t["url"].as_str().is_some_and(|u| site(&host_of(u)) == site(&want)) || started.elapsed() > Duration::from_secs(3))
+                // (on the wanted site; after a moment also a page still blank, as a slow line leaves the
+                // view: never some other new page, such as a toast or a chat pop-out that opened meanwhile)
+                && (t["url"].as_str().is_some_and(|u| site(&host_of(u)) == site(&want)) || (started.elapsed() > Duration::from_secs(3) && t["url"].as_str().is_none_or(|u| u.is_empty() || u == "about:blank")))
         });
         if let Some(id) = found.and_then(|t| t["targetId"].as_str().map(str::to_string)) {
             return Ok(id);

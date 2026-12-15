@@ -17,6 +17,7 @@
 
 import type { JsxPatch } from '../steam/jsxhook';
 import { steamModules } from '../steam/modules';
+import { withBoundary } from '../patches/boundary';
 import { useEffect, useState } from '../h';
 import { call } from '../ipc';
 import { openEpicAccountChooser } from './accountChooser';
@@ -36,8 +37,9 @@ import {
   refreshEpicBalance,
   switchEpicAccount,
 } from '../patches/epicAccount';
-import { steamClassFromCode } from '../steam/classes';
+import { learnSteamClass } from '../steam/classes';
 import { startEpicSignIn } from './login';
+import { epicBalanceShown, usePillPrefs } from './pillPrefs';
 import { settingsParts } from '../steam/settingsParts';
 
 const EPIC_STORE_URL = 'https://store.epicgames.com/';
@@ -77,8 +79,9 @@ function epicSelfPersona(): any {
 }
 
 
-/** Redraws when the accounts, the balance or the Epic presence change. */
+/** Redraws when the accounts, the balance, the Epic presence or the balance setting change. */
 function useEpicState() {
+  usePillPrefs();
   const [, bump] = useState(0);
   useEffect(() => {
     const cb = () => bump((n: number) => n + 1);
@@ -140,13 +143,22 @@ function EpicHeaderAvatar(p: { type: any; props: any }) {
   });
 }
 
+/** Big Picture's header pictures in the order weener's settings give; a hidden Epic one isn't drawn
+ * (nothing else lives in it there). */
+function HeaderRow(p: { epic: any; steam: any; create: any }) {
+  const { showEpic, epicAfterSteam } = usePillPrefs();
+  const children = !showEpic ? [p.steam] : epicAfterSteam ? [p.steam, p.epic] : [p.epic, p.steam];
+  return p.create(steamModules()!.jsxRuntime.Fragment, { children });
+}
+
 export const bigPictureEpicHeaderPatch: JsxPatch = {
   id: 'bp-epic-account-header',
   apply(type, props, key, create) {
     if (!props || props.id !== 'header_profile' || typeof props.onActivate !== 'function' || props.__weenerEpic) return;
     const steam = create(type, { ...props, __weenerEpic: true, onActivate: (e: any) => (setEpicMode(false), props.onActivate(e)) }, 'steam');
-    const epic = create(EpicHeaderAvatar, { type, props }, 'epic');
-    return create(steamModules()!.jsxRuntime.Fragment, { children: [epic, steam] }, key);
+    // a throw in weener's avatar leaves Steam's header as it is (review 2026-12-15)
+    const epic = withBoundary(create, 'bp-epic-account-header', create(EpicHeaderAvatar, { type, props }), () => null, 'epic');
+    return create(HeaderRow, { epic, steam, create }, key);
   },
 };
 
@@ -162,7 +174,7 @@ function openHiddenMenu(i: number) {
 let optionLabelType: any = null;
 let amountClass = '-hjN0N-oUHA-';
 setTimeout(() => {
-  steamClassFromCode('wallet-amount', /#UserManagement_WalletBalance`,\(0,[\w$]+\.jsx\)\(`span`,\{className:([\w$]+)/, amountClass).then((c) => (amountClass = c));
+  learnSteamClass('wallet-amount', /#UserManagement_WalletBalance`,\(0,[\w$]+\.jsx\)\(`span`,\{className:([\w$]+)/, amountClass, (c) => (amountClass = c));
 }, 0);
 
 /** The page: redrawn from scratch when the mode changes; Steam mode again when it closes. */
@@ -225,7 +237,7 @@ function epicRow(type: any, props: any, create: any): any {
       const b = epicBalance();
       const text = loc('UserManagement_WalletBalance') || 'Current Balance: %1$s';
       const [before, after = ''] = text.split('%1$s');
-      const details = b && b.total ? create('span', { children: [before, create('span', { className: amountClass, children: b.total }, 'b'), after] }) : props.details;
+      const details = b && b.total && epicBalanceShown() ? create('span', { children: [before, create('span', { className: amountClass, children: b.total }, 'b'), after] }) : props.details;
       return create(type, { ...props, details, onClick: () => openInBigPicture(EPIC_WALLET_URL) });
     }
     if (props.label === loc('UserManagement_Privacy')) {
@@ -287,7 +299,7 @@ export const bigPictureEpicAccountPatch: JsxPatch = {
     // The page's list: ten rows, one of them Steam's profile row with your equipped items (the
     // profile row's own label also holds an element with them, so the row count tells them apart).
     if (!props.__weenerAccountPage && Array.isArray(props.children) && props.children.length >= 6 && props.children.some((c: any) => c && c.props && 'equippedItems' in c.props)) {
-      return create(AccountPage, { type, props: { ...props, __weenerAccountPage: true } }, key);
+      return withBoundary(create, 'bp-epic-account-page', create(AccountPage, { type, props: { ...props, __weenerAccountPage: true } }), () => create(type, props), key);
     }
     if (!epicMode) return;
     const row = epicRow(type, props, create);

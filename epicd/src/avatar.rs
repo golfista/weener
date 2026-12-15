@@ -282,7 +282,7 @@ pub fn outfit_colors(data_dir: &Path, outfit: &str) -> Option<Value> {
     static CACHE: std::sync::Mutex<Option<(std::time::SystemTime, serde_json::Map<String, Value>)>> = std::sync::Mutex::new(None);
     let path = data_dir.join("outfit-colors.json");
     let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-    let mut c = CACHE.lock().unwrap();
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if c.as_ref().map(|x| x.0) != Some(modified) {
         let m = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         *c = Some((modified, m));
