@@ -12,7 +12,7 @@ pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut out = MAGIC.to_vec();
     out.extend(protect(data)?);
     let tmp = path.with_extension("tmp-secret");
-    std::fs::write(&tmp, &out)?;
+    crate::sys::write_atomic(&tmp, &out)?;
     restrict(&tmp);
     std::fs::rename(&tmp, path)
 }
@@ -125,7 +125,7 @@ pub fn restrict_folder(dir: &Path) {
         inside.push("\\*");
         let children = [inside, s("/reset"), s("/T"), s("/C"), s("/Q")];
         if run(&folder) && run(&children) {
-            let _ = std::fs::write(&marker, b"");
+            let _ = crate::sys::write_atomic(&marker, b"");
         }
     }
     #[cfg(unix)]

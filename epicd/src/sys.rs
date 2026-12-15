@@ -4,6 +4,56 @@
 use std::path::Path;
 use std::process::Command;
 
+/// Writes a file so a crash or power cut mid-save can't leave it empty or half-written (user,
+/// 2026-12-14: "data safety … fix these too", after settings.json was wiped on 2026-12-13): a
+/// temporary file beside it, flushed to disk, then renamed over the old one, which stays whole until
+/// that moment.
+pub fn write_atomic(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = path.as_ref();
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // (unique per save: two threads saving the same file at once must not share a temporary file)
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{name}.{}-{n}.tmp", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes.as_ref())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// The same, keeping the previous good copy as `<file>.bak` (for files people would miss: the
+/// library's shortcuts, per-game settings). Readers use `read_json_or_bak`.
+pub fn write_keep_bak(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let path = path.as_ref();
+    let current = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    if let Some(cur) = current {
+        // The current file becomes the backup, unless the new one lost most of its entries (a save
+        // that started from an empty or damaged read): then the older, fuller backup is kept.
+        let entries = |v: &serde_json::Value| v.as_object().map(|o| o.len()).unwrap_or(0);
+        let new_entries = serde_json::from_slice::<serde_json::Value>(bytes.as_ref()).ok().map(|v| entries(&v)).unwrap_or(0);
+        if new_entries * 2 >= entries(&cur) {
+            let _ = std::fs::copy(path, bak_of(path));
+        }
+    }
+    write_atomic(path, bytes)
+}
+
+fn bak_of(path: &Path) -> std::path::PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!("{name}.bak"))
+}
+
+/// A JSON file, or its `.bak` when the file is missing, unreadable or broken.
+pub fn read_json_or_bak(path: &Path) -> Option<serde_json::Value> {
+    let read = |p: &Path| std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    read(path).or_else(|| read(&bak_of(path)))
+}
+
 /// Child processes (legendary, helpers) run without a console window.
 pub fn hide_window(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -309,6 +359,28 @@ impl GameSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saves_never_leave_a_broken_file() {
+        let dir = std::env::temp_dir().join(format!("weener-atomic-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("shortcuts.json");
+        super::write_keep_bak(&f, r#"{"a":1}"#).unwrap();
+        super::write_keep_bak(&f, r#"{"a":2}"#).unwrap();
+        assert_eq!(super::read_json_or_bak(&f).unwrap()["a"], 2);
+        // a file cut off mid-save (the old way): the last good copy is used
+        std::fs::write(&f, "").unwrap();
+        assert_eq!(super::read_json_or_bak(&f).unwrap()["a"], 1);
+        // a save that lost most entries keeps the fuller backup
+        super::write_keep_bak(&f, r#"{"a":3,"b":1,"c":1,"d":1}"#).unwrap();
+        super::write_keep_bak(&f, r#"{"a":4,"b":1,"c":1,"d":1}"#).unwrap();
+        super::write_keep_bak(&f, r#"{"x":1}"#).unwrap();
+        std::fs::write(&f, "").unwrap();
+        assert_eq!(super::read_json_or_bak(&f).unwrap()["a"], 3);
+        // no temporary files left behind
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn disk_free_of_an_existing_folder() {
         assert!(super::disk_free(&std::env::temp_dir()) > 0);

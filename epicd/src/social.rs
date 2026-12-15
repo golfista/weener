@@ -60,6 +60,10 @@ struct Shared {
     eos_at: HashMap<String, Instant>,
     /// The account the EOS presence above belongs to (cleared when another account connects).
     eos_me: String,
+    /// friend id → when they were last online (unix seconds; Epic's last-online, then presence)
+    last_online: HashMap<String, u64>,
+    /// The account those times belong to (replaced, not merged, when another account loads them).
+    last_online_me: String,
 }
 
 /// Steam's offline mode (from the UI): Epic's connections stay down while it is on.
@@ -203,7 +207,7 @@ pub fn set_avatars(m: serde_json::Map<String, Value>) {
     log(&format!("social: {} friends' pictures", s.avatars.len()));
     // Kept on disk with the friends list: the outfits come with the Epic sign-in chain, which a
     // restart skips while its token lasts (friends showed "?" after a restart, 2026-12-09).
-    let _ = std::fs::write(data_dir().join("social-avatars.json"), serde_json::to_string(&s.avatars).unwrap_or_default());
+    let _ = crate::sys::write_atomic(data_dir().join("social-avatars.json"), serde_json::to_string(&s.avatars).unwrap_or_default());
 }
 
 /// The EOS connection is up or down. Friends' presence is kept through a drop, the way Steam and Epic's
@@ -221,6 +225,9 @@ pub fn set_eos_connected(on: bool, me: &str) {
             s.eos.clear();
             s.eos_at.clear();
             s.eos_me = me.to_string();
+            if s.last_online_me != me {
+                s.last_online.clear();
+            }
         }
         return;
     }
@@ -490,6 +497,10 @@ pub fn eos_presence(state: &State, id: &str, payload: &Value) {
         }
         return;
     }
+    // Going offline: "Last online just now", as Steam shows a friend who just left.
+    if payload["status"].as_str() == Some("offline") && s.eos.get(id).is_some_and(|p| p["status"].as_str() != Some("offline")) {
+        s.last_online.insert(id.to_string(), now());
+    }
     let merged = merge_presence(s.eos.get(id), payload);
     s.eos.insert(id.to_string(), merged);
     s.eos_at.insert(id.to_string(), Instant::now());
@@ -658,8 +669,12 @@ pub(crate) fn active_token(state: &State) -> Result<(String, String), String> {
         let act = a.active().ok_or("no Epic account")?;
         (act.id.clone(), a.config_dir(&act.id))
     };
-    let _ = state.legendary.run(&cfg, &["status", "--json"]);
-    let user: Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("no login")?;
+    // (legendary renews the login on any call: only when it's close to expiring, each run takes ~3 s)
+    let read_user = || -> Option<Value> { std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()) };
+    if !read_user().and_then(|u| u["expires_at"].as_str().and_then(crate::eos::chrono_left)).is_some_and(|left| left > 900) {
+        let _ = state.legendary.run(&cfg, &["status", "--json"]);
+    }
+    let user: Value = read_user().ok_or("no login")?;
     Ok((me, user["access_token"].as_str().ok_or("no token")?.to_string()))
 }
 
@@ -815,8 +830,8 @@ fn load_friends(state: &State, me: &str, token: &str) {
         }
         cache.lock().unwrap().clone()
     };
-    let _ = std::fs::write(&cache, serde_json::to_string(&names).unwrap_or_default());
-    let _ = std::fs::write(&links_cache, serde_json::to_string(&links).unwrap_or_default());
+    let _ = crate::sys::write_atomic(&cache, serde_json::to_string(&names).unwrap_or_default());
+    let _ = crate::sys::write_atomic(&links_cache, serde_json::to_string(&links).unwrap_or_default());
     let mut s = shared().lock().unwrap();
     s.links = links.clone();
     let unnamed = |i: &String| -> String {
@@ -849,7 +864,7 @@ fn load_friends(state: &State, me: &str, token: &str) {
     // (everyone offline until Epic's presence arrives) and never empties during a reconnect.
     let cache = json!({ "me": me, "names": s.names, "aliases": s.aliases, "originals": s.originals });
     drop(s);
-    let _ = std::fs::write(state.data_dir.join("social-friends.json"), cache.to_string());
+    let _ = crate::sys::write_atomic(state.data_dir.join("social-friends.json"), cache.to_string());
 }
 
 // ---- Chat log on this PC ---------------------------------------------------------------------
@@ -1085,11 +1100,107 @@ pub fn friendship_changed() {
 
 /// Reads the friends list (names, nicknames, requests, blocks) and tells the UI only if it changed.
 pub fn refresh_friends(state: &State, me: &str, token: &str) {
-    let snap = |s: &Shared| (s.names.clone(), s.aliases.clone(), s.blocked.clone(), s.incoming.clone(), s.sent_requests.clone());
+    let snap = |s: &Shared| (s.names.clone(), s.aliases.clone(), s.blocked.clone(), s.incoming.clone(), s.sent_requests.clone(), s.last_online.clone());
     let before = snap(&shared().lock().unwrap());
     load_friends(state, me, token);
+    load_last_online(me, token);
     if snap(&shared().lock().unwrap()) != before {
         list_changed(state);
+    }
+}
+
+/// When each friend was last online (Epic's own record, as its launcher shows it: user-approved
+/// 2026-12-14). One request; status code only in the log.
+fn load_last_online(me: &str, token: &str) {
+    let url = format!("https://api.epicgames.dev/epic/presence/internal/v1/_/{me}/last-online?circle=friends");
+    let Ok(v) = get_json(&url, token) else { return };
+    let Some(o) = v.as_object() else { return };
+    let mut got: HashMap<String, u64> = HashMap::new();
+    for (id, entries) in o {
+        let t = entries.as_array().into_iter().flatten().filter_map(|e| e["last_online"].as_str()).map(crate::news::parse_time).max().unwrap_or(0);
+        if t > 0 {
+            got.insert(id.clone(), t);
+        }
+    }
+    let mut s = shared().lock().unwrap();
+    if s.last_online_me != me {
+        s.last_online.clear();
+        s.last_online_me = me.to_string();
+    }
+    for (id, t) in got {
+        let e = s.last_online.entry(id).or_insert(0);
+        *e = (*e).max(t);
+    }
+}
+
+/// When each conversation may be fetched from Epic again: 5 minutes after a fetch, 30 s after a failed one.
+static HISTORY_FETCHED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+/// Messages from Epic's chat service merged into a conversation (user-approved 2026-12-14: "Epic chat
+/// history from Epic's servers"): messages sent or received on your other devices (phone, console,
+/// another PC) show up like in Steam's chat. A message weener already has (same id, or same sender and
+/// text within two minutes) isn't added twice.
+fn merge_server_history(id: &str) {
+    if id.starts_with("party:") || id.len() != 32 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return;
+    }
+    {
+        let mut f = HISTORY_FETCHED.lock().unwrap();
+        let m = f.get_or_insert_with(HashMap::new);
+        if m.get(id).is_some_and(|next| Instant::now() < *next) {
+            return;
+        }
+        m.insert(id.to_string(), Instant::now() + Duration::from_secs(300));
+    }
+    let Some(st) = STATE.get() else { return };
+    let Ok((me, token)) = active_token(st) else { return };
+    let since = now().saturating_sub(CHAT_DAYS * 86400);
+    // Opening a chat waits at most a couple of seconds (the newest page, 3 s per request; slow or
+    // high-ping lines), the older pages come in the background for the next time it's drawn.
+    match crate::eos::conversation_history(&token, &me, id, since, 1, Duration::from_secs(3)) {
+        Ok(m) => {
+            merge_history_messages(id, m);
+            let (id, me, token) = (id.to_string(), me.clone(), token.clone());
+            std::thread::spawn(move || {
+                if let Ok(m) = crate::eos::conversation_history(&token, &me, &id, since, 6, Duration::from_secs(10)) {
+                    merge_history_messages(&id, m);
+                }
+            });
+        }
+        Err(e) => {
+            // Asked again on the next open after 30 s (not 5 minutes).
+            if let Some(m) = HISTORY_FETCHED.lock().unwrap().as_mut() {
+                m.insert(id.to_string(), Instant::now() + Duration::from_secs(30));
+            }
+            log(&format!("social: chat history unavailable: {e}"));
+        }
+    }
+}
+
+/// Adds Epic's messages to a conversation. A message counts as known by its id; a local message
+/// without one (received live, or sent from here) by sender and text within two minutes. Messages
+/// added from Epic never match each other that way (two "ok"s are two messages).
+fn merge_history_messages(id: &str, msgs: Vec<(String, String, u64, String)>) {
+    let mut s = shared().lock().unwrap();
+    let h = s.history.entry(id.to_string()).or_default();
+    let local_without_id: Vec<(String, String, u64)> = h.iter().filter(|m| m["mid"].as_str().is_none()).map(|m| (m["from"].as_str().unwrap_or("").to_string(), m["text"].as_str().unwrap_or("").to_string(), m["at"].as_u64().unwrap_or(0))).collect();
+    let mut matched = vec![false; local_without_id.len()];
+    let mut added = 0;
+    for (mid, from, at, text) in msgs {
+        if h.iter().any(|m| m["mid"].as_str() == Some(mid.as_str())) {
+            continue;
+        }
+        // each local message stands in for one Epic message at most
+        if let Some(i) = local_without_id.iter().enumerate().position(|(i, (f, t, a))| !matched[i] && *f == from && *t == text && a.abs_diff(at) <= 120) {
+            matched[i] = true;
+            continue;
+        }
+        h.push(json!({ "from": from, "text": text, "at": at, "mid": mid, "via": "history" }));
+        added += 1;
+    }
+    h.sort_by_key(|m| m["at"].as_u64().unwrap_or(0));
+    if added > 0 {
+        log(&format!("social: chat history: {added} message(s) from Epic added"));
     }
 }
 
@@ -1111,7 +1222,7 @@ fn friend_json(s: &Shared, id: &str) -> Value {
         let steam_game = steam_game_of(&text);
         let game = if is_weener_text(&text) { None } else { game };
         return json!({
-            "id": id, "name": name, "alias": s.aliases.get(id), "original": s.originals.get(id), "avatar": s.avatars.get(id), "links": s.links.get(id), "avatarColors": s.avatars.get(id).and_then(|o| crate::avatar::outfit_colors(&data_dir(), o)), "online": online, "away": status == "away",
+            "id": id, "name": name, "alias": s.aliases.get(id), "original": s.originals.get(id), "avatar": s.avatars.get(id), "links": s.links.get(id), "lastOnline": s.last_online.get(id), "avatarColors": s.avatars.get(id).and_then(|o| crate::avatar::outfit_colors(&data_dir(), o)), "online": online, "away": status == "away",
             // weener's own "Online in Steam" / "Away in Steam" (published under Fortnite's product)
             // isn't playing anything.
             "playing": online && (steam_game.is_some() || (game.is_some() && !text.is_empty() && text != "In Steam" && text != "Online - In Steam" && !text.ends_with(" in Steam"))),
@@ -1142,7 +1253,7 @@ fn friend_json(s: &Shared, id: &str) -> Value {
     };
     // The resource names the platform: "V2:Fortnite:WIN::…".
     let platform = best.as_ref().and_then(|(k, _)| k.split(':').nth(2).map(str::to_string)).filter(|x| !x.is_empty());
-    json!({ "id": id, "name": name, "alias": s.aliases.get(id), "original": s.originals.get(id), "avatar": s.avatars.get(id), "links": s.links.get(id), "avatarColors": s.avatars.get(id).and_then(|o| crate::avatar::outfit_colors(&data_dir(), o)), "online": online, "away": away, "playing": playing, "product": product, "status": status, "platform": platform })
+    json!({ "id": id, "name": name, "alias": s.aliases.get(id), "original": s.originals.get(id), "avatar": s.avatars.get(id), "links": s.links.get(id), "lastOnline": s.last_online.get(id), "avatarColors": s.avatars.get(id).and_then(|o| crate::avatar::outfit_colors(&data_dir(), o)), "online": online, "away": away, "playing": playing, "product": product, "status": status, "platform": platform })
 }
 
 fn session(state: &State, rx: &Receiver<String>) -> Result<(), String> {
@@ -1256,9 +1367,10 @@ pub fn start(state: Arc<State>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(600));
         let Ok((me, token)) = active_token(&st) else { continue };
-        let snap = |s: &Shared| (s.names.clone(), s.aliases.clone(), s.blocked.clone());
+        let snap = |s: &Shared| (s.names.clone(), s.aliases.clone(), s.blocked.clone(), s.last_online.clone());
         let before = snap(&shared().lock().unwrap());
         load_friends(&st, &me, &token);
+        load_last_online(&me, &token);
         if snap(&shared().lock().unwrap()) != before {
             list_changed(&st);
         }
@@ -1337,6 +1449,7 @@ pub fn state_json() -> Value {
 /// invite: partyId }`): Steam's chat rebuilds a conversation from this history, so an invite
 /// added only to Steam's copy would vanish when Steam reloads it.
 pub fn history(id: &str) -> Value {
+    merge_server_history(id);
     let mut list: Vec<Value> = shared().lock().unwrap().history.get(id).cloned().unwrap_or_default();
     if let Some(invites) = crate::eos::pending_invites().as_array() {
         for inv in invites.iter().filter(|i| i["from"].as_str() == Some(id)) {

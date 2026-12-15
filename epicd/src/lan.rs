@@ -213,7 +213,7 @@ impl Lan {
     pub fn configure(&self, p: &Value) {
         self.apply_settings(p);
         if let Some(f) = &self.settings_file {
-            let _ = std::fs::write(f, p.to_string());
+            let _ = crate::sys::write_atomic(f, p.to_string());
         }
     }
 
@@ -662,7 +662,7 @@ fn local_state(lan: &Lan, state: &State) -> Value {
     let lib = crate::rpc::read_library(state);
     // Each game's Steam shortcut id on this PC: another PC's "Stream from <this PC>" asks Steam
     // to start that one (ids are equal everywhere only once preset ids are applied, §10).
-    let shortcuts: Value = std::fs::read_to_string(state.data_dir.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let shortcuts: Value = crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(Value::Null);
     let games: Vec<Value> = lib["games"]
         .as_array()
         .into_iter()

@@ -178,7 +178,10 @@ function AccountPage(p: { type: any; props: any }) {
   }, []);
   useEpicState();
   const create = steamModules()!.jsxRuntime.jsx;
-  return create(p.type, p.props, epicMode ? 'epic' : 'steam');
+  // Keyed to the active account: after an Epic account switch Steam's page draws again with the new
+  // one (its rows kept the old account until Big Picture was reopened).
+  const active = activeAccount();
+  return create(p.type, p.props, epicMode ? 'epic-' + (active ? active.id : '') : 'steam');
 }
 
 function epicRow(type: any, props: any, create: any): any {

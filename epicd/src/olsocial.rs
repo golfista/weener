@@ -253,6 +253,74 @@ pub fn listen_test(cfg: &std::path::Path, secs: u64, hybrid: bool) -> Result<(),
     Ok(())
 }
 
+/// Keys of a JSON object, for a probe log (never values).
+fn keys(v: &Value) -> String {
+    v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_else(|| match v {
+        Value::Array(a) => format!("[array {}]", a.len()),
+        Value::Null => "null".into(),
+        _ => "value".into(),
+    })
+}
+
+/// `epicd social-data-test <account folder> <friend id>` (user-approved 2026-12-14: chat history
+/// from Epic's servers, last online, interaction scores): one GET each, with that account's legendary
+/// login, the way Epic's launcher asks. Logs status codes, counts and field names only, never contents.
+pub fn data_test(cfg: &std::path::Path, friend: &str) -> Result<(), String> {
+    let user: Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("no login in that folder")?;
+    let me = user["account_id"].as_str().ok_or("no account id")?.to_string();
+    let token = user["access_token"].as_str().ok_or("no token")?.to_string();
+    if !friend.chars().all(|c| c.is_ascii_hexdigit()) || friend.len() != 32 {
+        return Err("not an Epic account id".into());
+    }
+    let a = crate::eos::agent();
+    let auth = format!("Bearer {token}");
+    let chat = "https://api.epicgames.dev/epic/chat/v1/public/_";
+    // the DM conversation (as weener's sending finds it)
+    let conv = crate::eos::read(
+        "data test: conversation",
+        a.post(&format!("{chat}/conversations?createIfExists=false")).header("Authorization", &auth).header("Content-Type", "application/json").send(serde_json::json!({ "title": "", "type": "dm", "members": [me, friend] }).to_string()),
+    )?;
+    log(&format!("social data test: conversation keys {}", keys(&conv)));
+    let id = conv["conversationId"].as_str().ok_or("no conversation id")?.to_string();
+    let h = crate::eos::read("data test: history", a.get(&format!("{chat}/conversations/{id}/messages?requestingAccountId={me}&limit=10")).header("Authorization", &auth).call())?;
+    let page = h["page"].as_array().cloned().unwrap_or_default();
+    log(&format!("social data test: history keys {}; page {} messages; hasNextPage {}", keys(&h), page.len(), h["hasNextPage"]));
+    if let Some(m) = page.iter().find(|m| m["type"].as_str() == Some("social.chat.v1.NEW_MESSAGE")).or(page.first()) {
+        log(&format!("social data test: message keys {}; metadata keys {}; sender is me {}", keys(m), keys(&m["metadata"]), m["senderId"].as_str() == Some(me.as_str())));
+        let p = &m["payload"];
+        log(&format!("social data test: type {:?} system {}; payload keys {}; payload.message keys {}; payload.message.metadata keys {}", m["type"].as_str(), m["system"], keys(p), keys(&p["message"]), keys(&p["message"]["metadata"])));
+        let kinds: Vec<String> = page.iter().map(|m| format!("{}{}", m["type"].as_str().unwrap_or("?"), if m["system"] == Value::Bool(true) { "(system)" } else { "" })).collect();
+        log(&format!("social data test: page types {kinds:?}"));
+        if let Some(body) = p["message"]["body"].as_str().or(p["body"].as_str()) {
+            use base64::Engine;
+            let decoded: Value = base64::engine::general_purpose::STANDARD.decode(body).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+            log(&format!("social data test: payload body decodes to keys {}", keys(&decoded)));
+            log(&format!("social data test: payload top-level fields (non-object) {:?}", p.as_object().map(|o| o.iter().filter(|(_, v)| !v.is_object()).map(|(k, v)| format!("{k}:{}", match v { Value::String(_) => "str", Value::Number(_) => "num", Value::Bool(_) => "bool", Value::Array(_) => "arr", _ => "?" })).collect::<Vec<_>>())));
+        }
+        if let Some(body) = m["body"].as_str() {
+            use base64::Engine;
+            let decoded: Value = base64::engine::general_purpose::STANDARD.decode(body).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+            log(&format!("social data test: decoded body keys {}", keys(&decoded)));
+        }
+        let times: Vec<String> = page.iter().filter_map(|m| m["sentAt"].as_str().or(m["createdAt"].as_str()).map(|t| t.chars().take(10).collect())).collect();
+        log(&format!("social data test: dates on the page {times:?}"));
+    }
+    let lo = crate::eos::read("data test: last online", a.get(&format!("https://api.epicgames.dev/epic/presence/internal/v1/_/{me}/last-online?circle=friends")).header("Authorization", &auth).call())?;
+    let first = lo.as_object().and_then(|o| o.values().next().cloned()).unwrap_or(Value::Null);
+    log(&format!("social data test: last online for {} friends; entry {} → {}", lo.as_object().map(|o| o.len()).unwrap_or(0), keys(&first), first.as_array().and_then(|x| x.first()).map(keys).unwrap_or_default()));
+    let it = crate::eos::read("data test: interactions", a.get(&format!("https://api.epicgames.dev/epic/interactions/v2/interactions/aggregated/_/{me}")).header("Authorization", &auth).call());
+    match it {
+        Ok(v) => {
+            let first = v.as_array().and_then(|x| x.first()).cloned().or_else(|| v.as_object().and_then(|o| o.values().next().cloned())).unwrap_or(Value::Null);
+            log(&format!("social data test: interactions top {}; first entry keys {}", keys(&v), keys(&first)));
+            let one = v["aggregatedInteractions"].as_array().and_then(|x| x.first()).cloned().unwrap_or(Value::Null);
+            log(&format!("social data test: one interaction keys {}", keys(&one)));
+        }
+        Err(e) => log(&format!("social data test: interactions {e}")),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

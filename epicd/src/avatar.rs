@@ -117,7 +117,7 @@ pub fn update(data_dir: &Path, accounts: &[(String, PathBuf)], use_epic_avatar: 
     let ids: Vec<String> = accounts.iter().map(|a| a.0.clone()).filter(|a| !done.contains(a)).collect();
     changed |= update_from_logs(data_dir, &mut index, &ids);
     if changed {
-        let _ = std::fs::write(&index_file, index.to_string());
+        let _ = crate::sys::write_atomic(&index_file, index.to_string());
     }
     changed
 }
@@ -130,7 +130,7 @@ fn store(data_dir: &Path, index: &mut Value, account: &str, cosmetic: &str, sour
     match fetch_icon(cosmetic) {
         Some((name, png, colors)) => {
             let _ = std::fs::create_dir_all(data_dir.join("avatars"));
-            if std::fs::write(data_dir.join("avatars").join(format!("{account}.png")), &png).is_err() {
+            if crate::sys::write_atomic(data_dir.join("avatars").join(format!("{account}.png")), &png).is_err() {
                 return false;
             }
             let checked = index[account]["epicChecked"].clone();
@@ -274,7 +274,7 @@ pub fn cache_outfit_colors(data_dir: &Path, outfits: &[String]) {
             }
         }
     }
-    let _ = std::fs::write(&path, Value::Object(cache).to_string());
+    let _ = crate::sys::write_atomic(&path, Value::Object(cache).to_string());
 }
 
 /// Cached background colours of an outfit.

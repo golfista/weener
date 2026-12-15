@@ -49,7 +49,7 @@ fn daily_id(state: &State) -> String {
     let mut b = [0u8; 16];
     let _ = getrandom::getrandom(&mut b);
     let id: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    let _ = std::fs::write(&file, json!({ "day": day, "id": id }).to_string());
+    let _ = crate::sys::write_atomic(&file, json!({ "day": day, "id": id }).to_string());
     id
 }
 
@@ -162,7 +162,7 @@ fn note_opt_out(state: &State, on: bool) {
     if was_on == on {
         return;
     }
-    let _ = std::fs::write(&file, json!({ "on": on }).to_string());
+    let _ = crate::sys::write_atomic(&file, json!({ "on": on }).to_string());
     if on || STATS_URL.is_empty() {
         return;
     }

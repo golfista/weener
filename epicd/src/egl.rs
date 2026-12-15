@@ -280,7 +280,7 @@ pub fn repoint(app: &str, from: &Path, to: &Path) {
                 }
             }
             if any {
-                match serde_json::to_string_pretty(&m).map(|t| std::fs::write(&path, t)) {
+                match serde_json::to_string_pretty(&m).map(|t| crate::sys::write_atomic(&path, t)) {
                     Ok(Ok(())) => changed += 1,
                     Ok(Err(e)) => crate::log(&format!("launcher: couldn't update {}: {e}", path.display())),
                     Err(_) => {}
@@ -301,7 +301,7 @@ pub fn repoint(app: &str, from: &Path, to: &Path) {
             }
         }
         if any {
-            match serde_json::to_string_pretty(&v).map(|t| std::fs::write(&list, t)) {
+            match serde_json::to_string_pretty(&v).map(|t| crate::sys::write_atomic(&list, t)) {
                 Ok(Ok(())) => changed += 1,
                 Ok(Err(e)) => crate::log(&format!("launcher: couldn't update its install list: {e}")),
                 Err(_) => {}
@@ -363,7 +363,7 @@ pub fn backup(data_dir: &Path) -> Result<Option<PathBuf>, String> {
     if list.is_empty() {
         return Ok(None);
     }
-    let _ = std::fs::write(dir.join("restore.json"), serde_json::to_string_pretty(&json!({ "files": list })).unwrap_or_default());
+    let _ = crate::sys::write_atomic(dir.join("restore.json"), serde_json::to_string_pretty(&json!({ "files": list })).unwrap_or_default());
     crate::log(&format!("launcher backup: {} file(s) in {}", list.len(), dir.display()));
     Ok(Some(dir))
 }
@@ -493,7 +493,7 @@ pub fn remove_from_startup() -> Option<String> {
         if let Some(mut v) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok()) {
             if v.get("startOnBoot").is_some_and(|b| b != &json!(false)) {
                 v["startOnBoot"] = json!(false);
-                match serde_json::to_string_pretty(&v).map(|t| std::fs::write(&file, t)) {
+                match serde_json::to_string_pretty(&v).map(|t| crate::sys::write_atomic(&file, t)) {
                     Ok(Ok(())) => crate::log("launcher: start with Windows turned off in its settings"),
                     _ => crate::log("launcher: couldn't change its start-with-Windows setting"),
                 }
@@ -517,7 +517,7 @@ pub fn restore_start_on_boot(backup: &Path) {
     let file = data.join("settings").join("app-settings.json");
     if let Some(mut v) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok()) {
         v["startOnBoot"] = value;
-        if serde_json::to_string_pretty(&v).map(|t| std::fs::write(&file, t)).is_ok() {
+        if serde_json::to_string_pretty(&v).map(|t| crate::sys::write_atomic(&file, t)).is_ok() {
             crate::log("launcher: start-with-Windows setting back as it was");
         }
     }

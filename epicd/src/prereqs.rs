@@ -53,7 +53,7 @@ pub fn mark_installed(cfg: &Path, app: &str) {
     let Some(info) = installed.get_mut(app).and_then(|g| g.get_mut("prereq_info")).and_then(|i| i.as_object_mut()) else { return };
     info.insert("installed".into(), Value::Bool(true));
     if let Ok(text) = serde_json::to_string_pretty(&installed) {
-        let _ = std::fs::write(cfg.join("installed.json"), text);
+        let _ = crate::sys::write_atomic(cfg.join("installed.json"), text);
     }
 }
 
@@ -151,9 +151,9 @@ mod eac_tests {
         let dir = std::env::temp_dir().join(format!("weener-eac-{}", std::process::id()));
         let eac = dir.join("Game").join("Binaries").join("Win64").join("EasyAntiCheat");
         std::fs::create_dir_all(&eac).unwrap();
-        std::fs::write(eac.join("EasyAntiCheat_EOS_Setup.exe"), b"").unwrap();
+        crate::sys::write_atomic(eac.join("EasyAntiCheat_EOS_Setup.exe"), b"").unwrap();
         // A product no PC has registered: the setup is due.
-        std::fs::write(eac.join("Settings.json"), "\u{feff}{\"productid\": \"weener-test-not-registered\"}").unwrap();
+        crate::sys::write_atomic(eac.join("Settings.json"), "\u{feff}{\"productid\": \"weener-test-not-registered\"}").unwrap();
         let p = super::eac_pending(&dir).expect("unregistered product: setup due");
         assert_eq!(p.args, "install weener-test-not-registered");
         assert!(!super::eac_registered("weener-test-not-registered"));

@@ -52,7 +52,7 @@ impl Accounts {
         let _ = std::fs::create_dir_all(self.file.parent().unwrap());
         let text = serde_json::to_string_pretty(&self.list).map_err(|e| e.to_string())?;
         let tmp = self.file.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        crate::sys::write_atomic(&tmp, text).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &self.file).map_err(|e| e.to_string())
     }
 

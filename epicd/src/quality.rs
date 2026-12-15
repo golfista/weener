@@ -152,7 +152,7 @@ pub fn score(state: &State, game: &Value) -> Value {
         "v": SCORE_VERSION,
     });
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(&file, v.to_string());
+    let _ = crate::sys::write_atomic(&file, v.to_string());
     v
 }
 
@@ -237,7 +237,7 @@ pub fn read_orders(state: &State, account: &str) -> Result<usize, String> {
     let dir = state.data_dir.join("orders");
     let _ = std::fs::create_dir_all(&dir);
     let n = v["orders"].as_u64().unwrap_or(0) as usize;
-    let _ = std::fs::write(dir.join(format!("{account}.json")), json!({ "freeNs": v["free"], "paidNs": v["paid"], "at": crate::accounts::now(), "orders": n }).to_string());
+    let _ = crate::sys::write_atomic(dir.join(format!("{account}.json")), json!({ "freeNs": v["free"], "paidNs": v["paid"], "at": crate::accounts::now(), "orders": n }).to_string());
     log(&format!("free games: order history read for {}…: {n} orders, {} pages", &account[..account.len().min(6)], v["pages"]));
     Ok(n)
 }
@@ -260,7 +260,7 @@ pub fn orders_due(state: &State, account: &str) -> bool {
 pub fn note_orders_failed(state: &State, account: &str) {
     let dir = state.data_dir.join("orders");
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join(format!("{account}.fail")), crate::accounts::now().to_string());
+    let _ = crate::sys::write_atomic(dir.join(format!("{account}.fail")), crate::accounts::now().to_string());
 }
 
 /// Signed-in accounts whose order history the hider still needs (none read in the last 3 days): their

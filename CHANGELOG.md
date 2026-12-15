@@ -5,6 +5,36 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.1-alpha, 15 december 2026
+
+### fewer restarts
+- restarting steam right after closing it no longer needs a second restart for new epic games to get their shared
+  ids: steam now waits a moment (at most 15 seconds) while weener finishes writing them.
+
+### big picture
+- switching epic accounts always brings the new account's friends: switching away from an account with no epic friends
+  and back left the list empty.
+- big picture's account page follows an epic account switch right away (it kept the old account until big picture
+  was reopened).
+- "signed in as golfista." no longer gets a second period after names that end in one.
+
+### bad connections
+- a download that can't reach epic (no internet, wi-fi dropped, epic unreachable) waits and tries again by itself,
+  like steam ("content servers unreachable"): after 15 seconds, then longer, at most every 10 minutes, and carries on
+  where it stopped. before, it failed and needed retry by hand. drops in the middle of a download were already ridden
+  out (tested with a 5-minute outage).
+
+### safer saves
+- every file weener keeps (your games' shortcuts, per-game settings, downloads, accounts list, caches) is now saved the
+  safe way: a crash or power cut mid-save leaves the previous version instead of an empty file. the shortcuts and
+  per-game settings also keep a backup copy that's used if the file is ever damaged.
+
+### epic friends
+- **epic chats show your whole conversation**, the messages you sent and got on your phone, console or another pc
+  too, loaded from epic when you open the chat, like steam's chat history.
+- **offline epic friends show "last online 3 hours ago"**, the way steam shows its offline friends, from epic's own
+  record.
+
 ## 0.12.0-alpha, 14 december 2026
 
 versions are written the usual way from now on: 0.12.0-alpha, then 0.12.1-alpha, … (it was alpha0.11.00).

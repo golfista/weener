@@ -50,7 +50,7 @@ pub fn read_results(state: &State) -> Value {
     std::fs::read_to_string(results_file(state)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))
 }
 fn write_results(state: &State, v: &Value) {
-    let _ = std::fs::write(results_file(state), serde_json::to_string_pretty(v).unwrap_or_default());
+    let _ = crate::sys::write_atomic(results_file(state), serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
 /// What the add-on found for one game and one account (`store` epic/steam, `who` an Epic account id or
@@ -513,7 +513,7 @@ pub fn account_session(state: &Arc<State>, id: &str) -> Result<AccountSession, S
     }
     // a marker while another account's session is in: if epicd stops before putting the active
     // account's back, the next start does (restore_after_interrupted_swap)
-    let _ = std::fs::write(swap_marker(state), id);
+    let _ = crate::sys::write_atomic(swap_marker(state), id);
     let s = AccountSession { swapped: Some(state.clone()), _swap: swap };
     if !matches!(login::restore_web_session(&state.cdp, &dir), Ok(true)) {
         return Err(SessionError::NoSession); // `s` puts the active account's session back
@@ -627,7 +627,7 @@ pub fn read_orders_now(state: &Arc<State>, id: &str) {
         let f = state.data_dir.join("orders").join(format!("{id}.json"));
         if let Some(mut v) = std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
             v["at"] = json!(0);
-            let _ = std::fs::write(&f, v.to_string());
+            let _ = crate::sys::write_atomic(&f, v.to_string());
         }
         read_orders_for(&state, &id);
         crate::quality::refresh(&state);
@@ -681,7 +681,7 @@ fn web_sign_in(state: &Arc<State>, id: &str) -> Result<(), String> {
     if let Some(ad) = &active_dir {
         let _ = login::save_web_session(&state.cdp, ad);
     }
-    let _ = std::fs::write(swap_marker(state), id);
+    let _ = crate::sys::write_atomic(swap_marker(state), id);
     let _back = SessionBack { state };
     login::clear_web_session(&state.cdp)?;
     let code = match login::exchange_code(&dir) {

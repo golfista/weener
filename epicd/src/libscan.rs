@@ -66,7 +66,7 @@ pub fn write_manifests(state: &State, lib: &Value) {
         let file = manifest_file(&epic, app);
         let text = m.to_string();
         if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
-            let _ = std::fs::write(&file, text);
+            let _ = crate::sys::write_atomic(&file, text);
         }
     }
     // Like Steam's appmanifest: a manifest whose game folder is gone (moved to another drive,

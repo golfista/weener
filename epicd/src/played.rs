@@ -22,7 +22,7 @@ fn load() -> Value {
 }
 
 fn save(v: &Value) {
-    let _ = std::fs::write(crate::social::data_dir().join(FILE), serde_json::to_vec(v).unwrap_or_default());
+    let _ = crate::sys::write_atomic(crate::social::data_dir().join(FILE), serde_json::to_vec(v).unwrap_or_default());
 }
 
 /// Adds a minute for every friend playing now.

@@ -55,7 +55,7 @@ fn read_records(state: &State) -> Value {
 fn write_records(state: &State, v: &Value) {
     let file = records_file(state);
     let tmp = file.with_extension("json.tmp");
-    if std::fs::write(&tmp, v.to_string()).is_ok() {
+    if crate::sys::write_atomic(&tmp, v.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &file);
     }
 }
@@ -74,7 +74,7 @@ static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// install still waiting for its import), with a Steam shortcut, and not an add-on with its own
 /// entry (Steam registers no DLC).
 fn registered_games(state: &State, lib: &Value) -> Vec<(Value, u64)> {
-    let shortcuts: Value = std::fs::read_to_string(state.data_dir.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let shortcuts: Value = crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(Value::Null);
     let map = if shortcuts["map"].is_object() { &shortcuts["map"] } else { &shortcuts };
     lib["games"]
         .as_array()
@@ -147,7 +147,7 @@ pub fn sync(state: &State, lib: &Value) {
 
 #[cfg(windows)]
 fn sync_windows(state: &State, lib: &Value) {
-    let shortcuts: Value = std::fs::read_to_string(state.data_dir.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let shortcuts: Value = crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(Value::Null);
     let links = |app: &str| -> Value { std::fs::read_to_string(state.data_dir.join("links").join(format!("{}.json", crate::launch::file_name(app)))).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null) };
     // A Steam game with the same name installed too (Among Us on both stores): the Epic copy reads
     // "<name> (Epic Games)", as its Start menu shortcut does.
@@ -223,7 +223,7 @@ fn sync_windows(state: &State, lib: &Value) {
                 if w.get("desktop").and_then(Value::as_bool) == Some(true) {
                     if let Some(desk) = desktop_dir() {
                         let file = free_name(&desk, title);
-                        if std::fs::write(&file, url_text(game_id, &icon_file, app)).is_ok() {
+                        if crate::sys::write_atomic(&file, url_text(game_id, &icon_file, app)).is_ok() {
                             crate::log(&format!("windows: desktop shortcut for {title}"));
                         }
                     }
@@ -235,13 +235,13 @@ fn sync_windows(state: &State, lib: &Value) {
                 // Made before: kept current (the shared id, the icon); left alone once deleted.
                 Some(file) => {
                     if file.is_file() && is_weeners(&file) && std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
-                        let _ = std::fs::write(&file, &text);
+                        let _ = crate::sys::write_atomic(&file, &text);
                     }
                 }
                 None if !off => {
                     let _ = std::fs::create_dir_all(&dir);
                     let file = free_name(&dir, title);
-                    if std::fs::write(&file, &text).is_ok() {
+                    if crate::sys::write_atomic(&file, &text).is_ok() {
                         rec["startMenu"][app] = json!(file.to_string_lossy());
                         crate::log(&format!("windows: Start menu shortcut for {title}"));
                     }

@@ -128,7 +128,7 @@ pub fn main(url: &str) -> i32 {
                 return 0;
             };
             let app_name = game["appName"].as_str().unwrap_or(&app).to_string();
-            let shortcuts: Value = std::fs::read_to_string(data.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+            let shortcuts: Value = crate::sys::read_json_or_bak(&data.join("shortcuts.json")).unwrap_or(Value::Null);
             let map = if shortcuts["map"].is_object() { &shortcuts["map"] } else { &shortcuts };
             let Some(app_id) = map[&app_name]["appId"].as_u64() else {
                 open_steam(&weener_dir, "steam://open/games");
@@ -139,7 +139,7 @@ pub fn main(url: &str) -> i32 {
                 // epicd, which runs with Steam; Steam's library opens on the game.
                 let dir = data.join("launch");
                 let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(dir.join("verify.txt"), &app_name);
+                let _ = crate::sys::write_atomic(dir.join("verify.txt"), &app_name);
                 log(&format!("epic link: checking {app_name}'s files"));
                 open_steam(&weener_dir, &format!("steam://nav/games/details/{app_id}"));
                 return 0;
@@ -150,7 +150,7 @@ pub fn main(url: &str) -> i32 {
                 if !game["installed"].is_null() {
                     let dir = data.join("launch");
                     let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::fs::write(dir.join("uninstall.txt"), &app_name);
+                    let _ = crate::sys::write_atomic(dir.join("uninstall.txt"), &app_name);
                     log(&format!("epic link: uninstall {app_name} asked for"));
                 }
                 open_steam(&weener_dir, "steam://open/main");
@@ -180,7 +180,7 @@ pub fn main(url: &str) -> i32 {
                 // Handed to the next launch of this game only (epicd launch reads and deletes it).
                 let dir = data.join("launch");
                 let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(dir.join(format!("{}.args", crate::launch::file_name(&app_name))), args.join("\n"));
+                let _ = crate::sys::write_atomic(dir.join(format!("{}.args", crate::launch::file_name(&app_name))), args.join("\n"));
             }
             let game_id = (app_id << 32) | 0x0200_0000;
             open_steam(&weener_dir, &format!("steam://rungameid/{game_id}"));
@@ -188,7 +188,7 @@ pub fn main(url: &str) -> i32 {
         Request::Store(page) => {
             // epicd (running with Steam) opens it in Steam's browser.
             let _ = std::fs::create_dir_all(data.join("launch"));
-            let _ = std::fs::write(data.join("launch").join("open-url.txt"), page);
+            let _ = crate::sys::write_atomic(data.join("launch").join("open-url.txt"), page);
             open_steam(&weener_dir, "steam://open/main");
         }
         Request::Library => open_steam(&weener_dir, "steam://nav/library"),

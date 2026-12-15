@@ -125,6 +125,7 @@ fn init(hinst: HMODULE) {
         log("weener\\disabled exists: standing down");
         return;
     }
+    wait_for_exit_step(&weener_dir);
     if let Some(why) = millennium_present(&steam_dir) {
         log(&format!("Millennium detected ({why}): sharing Steam's debugging pipe with it"));
         COEXIST.store(true, Ordering::SeqCst);
@@ -133,6 +134,52 @@ fn init(hinst: HMODULE) {
         Ok(()) => log("CreateProcessInternalW hook installed"),
         Err(e) => log(&format!("hook install failed: {e}")),
     }
+}
+
+/// Steam started again right after closing (CLAUDE.md §10; user, 2026-12-14: "make sure weener adds
+/// stuff properly for games so it needs less restarts"): the previous Steam's exit step may still be
+/// writing the games' shared ids into shortcuts.vdf, which this Steam reads as it starts (a restart
+/// within 2 s read the old ids, so a second restart was needed). Waits while that step's lock is held
+/// by a running process, at most 15 s; a stale lock (its process gone, or older than 5 minutes) is
+/// ignored. Nothing else is touched.
+fn wait_for_exit_step(weener_dir: &Path) {
+    let lock = weener_dir.join("data").join("presetids-exit.lock");
+    let fresh = std::fs::metadata(&lock).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age < std::time::Duration::from_secs(300));
+    if !fresh {
+        return;
+    }
+    let text = std::fs::read_to_string(&lock).unwrap_or_default();
+    let mut lines = text.lines();
+    let pid: u32 = lines.next().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+    // The Steam the step waits for: while it still runs (a web helper restart, a second steam.exe from
+    // a steam:// link), this one isn't the restart, so no wait.
+    let still_running = lines.next().unwrap_or("").split(',').filter_map(|p| p.trim().parse::<u32>().ok()).any(|p| {
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, p) };
+        if h.is_null() {
+            return false;
+        }
+        let alive = unsafe { WaitForSingleObject(h, 0) } != 0;
+        unsafe { CloseHandle(h) };
+        alive
+    });
+    if still_running {
+        return;
+    }
+    // The step's process, to wait on it directly (SYNCHRONIZE only).
+    let h = if pid != 0 { unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) } } else { std::ptr::null_mut() };
+    if h.is_null() {
+        return; // gone: a stale lock
+    }
+    let started = std::time::Instant::now();
+    log("waiting for weener's exit step (shared game ids) before Steam starts");
+    // done = the lock removed, or the process exited; at most 15 s either way
+    while lock.exists() && started.elapsed() < std::time::Duration::from_secs(15) {
+        if unsafe { WaitForSingleObject(h, 100) } == 0 {
+            break;
+        }
+    }
+    unsafe { CloseHandle(h) };
+    log(&format!("exit step done after {} ms", started.elapsed().as_millis()));
 }
 
 fn millennium_present(steam_dir: &Path) -> Option<&'static str> {

@@ -215,7 +215,7 @@ pub fn apply(acct: &Path, data: &Path, backup: &Path, plan: &[Change]) -> Result
                 }
             })
             .collect();
-        std::fs::write(&lc, out.join("\n")).map_err(|e| e.to_string())?;
+        crate::sys::write_atomic(&lc, out.join("\n")).map_err(|e| e.to_string())?;
     }
     // 4. screenshots (760\remote\<id>, 760\screenshots.vdf by gameid)
     let mut shots = 0;
@@ -230,13 +230,12 @@ pub fn apply(acct: &Path, data: &Path, backup: &Path, plan: &[Change]) -> Result
     if let Ok(text) = std::fs::read_to_string(&sv) {
         save(&sv, "screenshots.vdf")?;
         let t = moves.iter().fold(text, |t, (o, n)| replace_number(&t, &gameid(*o).to_string(), &gameid(*n).to_string()));
-        std::fs::write(&sv, t).map_err(|e| e.to_string())?;
+        crate::sys::write_atomic(&sv, t).map_err(|e| e.to_string())?;
     }
     // 5. weener's shortcuts.json
     let sj = data.join("shortcuts.json");
-    if let Ok(text) = std::fs::read_to_string(&sj) {
+    if let Some(mut v) = crate::sys::read_json_or_bak(&sj) {
         save(&sj, "shortcuts.json")?;
-        let mut v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         for (_, e) in v.as_object_mut().into_iter().flatten() {
             if let Some(id) = e["appId"].as_u64() {
                 if let Some(&(_, new)) = moves.iter().find(|m| m.0 as u64 == id) {
@@ -244,9 +243,9 @@ pub fn apply(acct: &Path, data: &Path, backup: &Path, plan: &[Change]) -> Result
                 }
             }
         }
-        std::fs::write(&sj, v.to_string()).map_err(|e| e.to_string())?;
+        crate::sys::write_keep_bak(&sj, v.to_string()).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&vdf, crate::shortcutsvdf::write(&top)).map_err(|e| e.to_string())?;
+    crate::sys::write_atomic(&vdf, crate::shortcutsvdf::write(&top)).map_err(|e| e.to_string())?;
     Ok(format!("{changed} shortcuts, {art} art files, {shots} screenshot folders moved"))
 }
 

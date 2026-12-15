@@ -277,7 +277,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
         : login?.state === 'done'
           ? login.already
             ? `${login.displayName} was already signed in.`
-            : `Signed in as ${login.displayName}.`
+            : `Signed in as ${login.displayName}${/[.!?]$/.test(login.displayName || '') ? '' : '.'}`
           : login?.state === 'error'
             ? login.message || 'Sign-in failed'
             : '';

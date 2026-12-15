@@ -138,7 +138,7 @@ fn steam_copy(state: &State, title: &str) -> Option<(u64, f64)> {
 }
 
 fn shortcut_id(state: &State, app: &str) -> Option<u64> {
-    let s: Value = std::fs::read_to_string(state.data_dir.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok())?;
+    let s: Value = crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json"))?;
     let map = if s["map"].is_object() { &s["map"] } else { &s };
     map[app]["appId"].as_u64()
 }

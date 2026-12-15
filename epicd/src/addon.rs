@@ -202,8 +202,8 @@ fn download(state: &State, bytes: &[u8], sig: &str, m: &Manifest) -> Result<(), 
     let tmp = d.join(format!("{EXE}.new"));
     std::fs::write(&tmp, &program).map_err(|e| format!("couldn't save the add-on: {e}"))?;
     std::fs::rename(&tmp, d.join(EXE)).map_err(|e| format!("couldn't save the add-on: {e}"))?;
-    std::fs::write(d.join(MANIFEST), bytes).map_err(|e| e.to_string())?;
-    std::fs::write(d.join(format!("{MANIFEST}.sig")), sig).map_err(|e| e.to_string())?;
+    crate::sys::write_atomic(d.join(MANIFEST), bytes).map_err(|e| e.to_string())?;
+    crate::sys::write_atomic(d.join(format!("{MANIFEST}.sig")), sig).map_err(|e| e.to_string())?;
     log(&format!("free games: claimer add-on {} downloaded and checked", m.version));
     Ok(())
 }

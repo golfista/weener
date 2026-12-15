@@ -424,7 +424,7 @@ fn refresh_avatars_now_and_then(state: &State) {
         let _done = scopeguard(|| RUNNING.store(false, std::sync::atomic::Ordering::SeqCst));
         let Some(st) = st else { return };
         let Ok((_, legendary)) = crate::social::active_token(&st) else { return };
-        let _ = std::fs::write(&stamp, crate::accounts::now().to_string());
+        let _ = crate::sys::write_atomic(&stamp, crate::accounts::now().to_string());
         let a = agent();
         let r = (|| {
             let code = read("exchange (pictures)", a.get(&format!("{ACCOUNT_API}/exchange")).header("Authorization", &format!("bearer {legendary}")).call())?["code"].as_str().ok_or("no code")?.to_string();
@@ -473,7 +473,8 @@ fn ol_publish(token: &str, me: &str, conn: &str, away: bool) -> Result<Value, St
 static SEND: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
 /// (signing key, jwt from Epic's public-key service).
 static KEY: std::sync::Mutex<Option<(ed25519_dalek::SigningKey, String)>> = std::sync::Mutex::new(None);
-/// friend id → DM conversation id.
+/// "<account>:<friend>" → DM conversation id (a conversation belongs to the pair: after an account
+/// switch the other account's id was used, and history and sending failed).
 static CONVS: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
 
 fn register_chat_key(a: &ureq::Agent, fnt: &str) {
@@ -559,7 +560,7 @@ pub fn send_dm(friend: &str, text: &str) -> Result<(), String> {
 
 /// A DM conversation's id (Epic's chat service; made by Epic if it doesn't exist), cached.
 fn dm_conversation(a: &ureq::Agent, token: &str, me: &str, friend: &str) -> Result<String, String> {
-    if let Some(c) = CONVS.lock().unwrap().as_ref().and_then(|m| m.get(friend).cloned()) {
+    if let Some(c) = CONVS.lock().unwrap().as_ref().and_then(|m| m.get(&format!("{me}:{friend}")).cloned()) {
         return Ok(c);
     }
     let v = read(
@@ -570,8 +571,72 @@ fn dm_conversation(a: &ureq::Agent, token: &str, me: &str, friend: &str) -> Resu
             .send(json!({ "title": "", "type": "dm", "members": [me, friend] }).to_string()),
     )?;
     let c = v["conversationId"].as_str().ok_or("no conversation id")?.to_string();
-    CONVS.lock().unwrap().get_or_insert_with(Default::default).insert(friend.to_string(), c.clone());
+    CONVS.lock().unwrap().get_or_insert_with(Default::default).insert(format!("{me}:{friend}"), c.clone());
     Ok(c)
+}
+
+/// A DM conversation's messages from Epic's chat service, newest pages first, back to `since` (unix
+/// seconds) or 6 pages of 30 (Epic refuses 50): (message id, sender, time, text). The launcher's request
+/// (`…/conversations/{id}/messages?requestingAccountId={me}`), with legendary's login; only real
+/// messages (no system notices), text decoded from Epic's signed body. Status codes only in the log.
+pub(crate) fn conversation_history(token: &str, me: &str, friend: &str, since: u64, pages: usize, per_request: Duration) -> Result<Vec<(String, String, u64, String)>, String> {
+    let a: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(per_request)).http_status_as_error(false).build().into();
+    // Looked up, never created (opening a chat shouldn't create anything on the account): the
+    // launcher's `…/users/{me}/conversations/dm/{friend}`; none yet = no history.
+    let cached = CONVS.lock().unwrap().as_ref().and_then(|m| m.get(&format!("{me}:{friend}")).cloned());
+    let conv = match cached {
+        Some(c) => c,
+        None => {
+            let url = format!("https://api.epicgames.dev/epic/chat/v1/public/_/users/{me}/conversations/dm/{friend}?includeLastMessage=false");
+            match read("chat conversation lookup", a.get(&url).header("Authorization", &format!("Bearer {token}")).call()) {
+                Ok(v) => match v["conversationId"].as_str() {
+                    Some(c) => {
+                        CONVS.lock().unwrap().get_or_insert_with(Default::default).insert(format!("{me}:{friend}"), c.to_string());
+                        c.to_string()
+                    }
+                    None => return Ok(Vec::new()),
+                },
+                Err(e) if e.contains("HTTP 404") => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let mut out = Vec::new();
+    let mut before: Option<String> = None;
+    for _ in 0..pages {
+        let mut url = format!("https://api.epicgames.dev/epic/chat/v1/public/_/conversations/{}/messages?requestingAccountId={me}&limit=30", url_encode(&conv));
+        if let Some(b) = &before {
+            url.push_str(&format!("&before={}", url_encode(b)));
+        }
+        let v = read("chat history", a.get(&url).header("Authorization", &format!("Bearer {token}")).call())?;
+        let page = v["page"].as_array().cloned().unwrap_or_default();
+        let mut oldest = u64::MAX;
+        for m in &page {
+            let at = m["createdAt"].as_str().map(crate::news::parse_time).unwrap_or(0);
+            oldest = oldest.min(at);
+            if m["type"].as_str() != Some("social.chat.v1.NEW_MESSAGE") || m["system"] == Value::Bool(true) {
+                continue;
+            }
+            let (Some(mid), Some(from)) = (m["msgId"].as_str(), m["senderId"].as_str()) else { continue };
+            let body = m["message"].as_str().or(m["message"]["body"].as_str()).unwrap_or("");
+            let Some(text) = chat_text(body) else { continue };
+            if at >= since {
+                out.push((mid.to_string(), from.to_string(), at, text));
+            }
+        }
+        before = page.last().and_then(|m| m["msgId"].as_str()).map(str::to_string);
+        if v["hasNextPage"] != Value::Bool(true) || before.is_none() || oldest < since {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The text of Epic's signed chat body (base64 JSON with `msg`), or None if it isn't one.
+fn chat_text(b64: &str) -> Option<String> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(&bytes).trim_end_matches('\0')).ok()?;
+    v["msg"].as_str().map(str::to_string)
 }
 
 /// Sends a message to your current Epic party's chat (conversation `ep-<party id>`, as Fortnite).
@@ -1214,6 +1279,21 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
     let mut last_status = Instant::now();
     log(if ol { "eos: connecting (Epic launcher's connection)" } else { "eos: connecting" });
     loop {
+        // Steam offline, or another Epic account active: checked on every turn, not only after a
+        // message (a quiet account's connection never noticed the switch back: 0 friends, 2026-12-14).
+        if crate::social::offline() || state.accounts.lock().unwrap().active().map(|a| a.id.as_str()) != Some(me.as_str()) {
+            // Going offline (or switching account): remove this connection's status first, or Epic
+            // keeps showing it after the connection closes. (The launcher's way: the status ends
+            // with the connection.)
+            if let Some(conn) = &connection {
+                if !ol {
+                    publish_offline(&token, &me, conn);
+                }
+            }
+            PLANNED_END.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = ws.close(None);
+            return Ok(());
+        }
         if started.elapsed().as_secs() + 120 > ttl {
             return Ok(()); // token about to expire: reconnect with a new one
         }
@@ -1433,7 +1513,7 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
                                     }
                                 }
                             }
-                            let _ = std::fs::write(&conn_file, json!({ "account": me, "conn": conn }).to_string());
+                            let _ = crate::sys::write_atomic(&conn_file, json!({ "account": me, "conn": conn }).to_string());
                             if !game_running(state) {
                                 publish(&token, &me, &conn, crate::social::away());
                             }
@@ -1504,18 +1584,6 @@ fn connected_session(state: &State, me: &str, token: String, started: Instant, t
             _ => {}
         }
         let _ = &connection;
-        if crate::social::offline() || state.accounts.lock().unwrap().active().map(|a| a.id.as_str()) != Some(me.as_str()) {
-            // Going offline (or switching account): remove this connection's status first, or Epic
-            // keeps showing it after the connection closes. (The launcher's way: the status ends
-            // with the connection.)
-            if let Some(conn) = &connection {
-                if !ol {
-                    publish_offline(&token, &me, conn);
-                }
-            }
-            let _ = ws.close(None);
-            return Ok(());
-        }
     }
 }
 
@@ -1634,7 +1702,7 @@ fn record_presence_shape(state: &crate::state::State, p: &Value, own: bool) {
             a.remove(0);
         }
     }
-    let _ = std::fs::write(&file, serde_json::to_string_pretty(&all).unwrap_or_default());
+    let _ = crate::sys::write_atomic(&file, serde_json::to_string_pretty(&all).unwrap_or_default());
 }
 
 // The EOS token is kept on disk (`data/eos-token.json`, like legendary keeps its login in the same

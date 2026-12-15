@@ -193,15 +193,30 @@ fn main() {
         let steam = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
         let data = steam.join("weener").join("data");
         let _ = LOG_PATH.set(steam.join("weener").join("logs").join("launch.log"));
-        // Wait for Steam to exit fully (it writes shortcuts.vdf as it closes).
-        let started = std::time::Instant::now();
-        while steam_running() && started.elapsed() < std::time::Duration::from_secs(180) {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        // While this step runs, a Steam started again waits for it (the loader reads this lock), so it
+        // reads the shared ids, not the old ones (a restart within 2 s needed a second restart).
+        let lock = data.join("presetids-exit.lock");
+        // Line 1: this step's process; line 2: the Steam it waits for. A new steam.exe waits only once
+        // that Steam has exited (not while it still runs: a web helper restart, a steam:// link).
+        let closing = steam_pids();
+        let _ = sys::write_atomic(&lock, format!("{}\n{}", std::process::id(), closing.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")));
+        struct Unlock(std::path::PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
         }
-        if steam_running() {
+        let unlock = Unlock(lock);
+        // Wait for this Steam to exit fully (it writes shortcuts.vdf as it closes): its own process,
+        // so a Steam started again meanwhile doesn't keep this step waiting.
+        let started = std::time::Instant::now();
+        while steam_pids().iter().any(|p| closing.contains(p)) && started.elapsed() < std::time::Duration::from_secs(180) {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        if steam_pids().iter().any(|p| closing.contains(p)) {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(std::time::Duration::from_millis(500));
         let lib: serde_json::Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         for dir in std::fs::read_dir(steam.join("userdata")).into_iter().flatten().flatten() {
             let Ok(b) = std::fs::read(dir.path().join("config").join("shortcuts.vdf")) else { continue };
@@ -218,6 +233,7 @@ fn main() {
             let r = presetid::apply(&dir.path(), &data, &backup, &plan);
             log(&format!("preset ids after Steam exit ({}): {}", dir.path().display(), r.unwrap_or_else(|e| e)));
         }
+        drop(unlock); // (before weener's own restart below: that Steam mustn't wait for it)
         // weener's Restart Steam (the button by Steam's announcements, or Restart Now in its prompt):
         // Steam was closed so the ids could be applied first; now it starts again. Only for a
         // restart asked for in the last 10 minutes: an ordinary exit stays an exit.
@@ -310,6 +326,17 @@ fn main() {
         }
         let r = eos::launcher_test(&cfg, argv.get(3).map(String::as_str));
         log(&format!("eos launcher test: {}", match &r { Ok(()) => "done".to_string(), Err(e) => format!("failed: {e}") }));
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
+    // `epicd social-data-test <account folder> <friend id>` (user-approved 2026-12-14): chat history,
+    // last online and interactions, read once; field names and counts to <weener>\logs\social-data-test.log.
+    if argv.get(1).map(String::as_str) == Some("social-data-test") {
+        let cfg = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
+        if let Some(logs) = cfg.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|w| w.join("logs").join("social-data-test.log")) {
+            let _ = LOG_PATH.set(logs);
+        }
+        let r = olsocial::data_test(&cfg, argv.get(3).map(String::as_str).unwrap_or(""));
+        log(&format!("social data test: {}", match &r { Ok(()) => "done".to_string(), Err(e) => format!("failed: {e}") }));
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
     // `epicd social-ol-test <account folder> [seconds] [hybrid]` (user-approved 2026-12-14): Epic's launcher's
@@ -478,7 +505,7 @@ fn main() {
         };
         *state.session.lock().unwrap() = Some(session.clone());
         update::mark_healthy(&update_paths(), VERSION);
-        let _ = std::fs::write(&session_file, &session);
+        let _ = crate::sys::write_atomic(&session_file, &session);
         let mut script_id = inject(&cdp, &session, &ui.source);
         // Bring the library up to date on every attach (owned games, installs, launcher installs).
         rpc::refresh_library_async(state.clone());
@@ -698,12 +725,20 @@ impl UiSource {
 }
 
 /// Steam is still running (steam.exe).
-fn steam_running() -> bool {
+/// The running steam.exe processes' ids.
+fn steam_pids() -> Vec<u32> {
     let mut cmd = std::process::Command::new("tasklist");
-    cmd.args(["/FI", "IMAGENAME eq steam.exe", "/NH"]);
+    cmd.args(["/FI", "IMAGENAME eq steam.exe", "/FO", "CSV", "/NH"]);
     sys::hide_window(&mut cmd);
-    cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("steam.exe")).unwrap_or(false)
+    let out = cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    // "steam.exe","12345","Console","1","123,456 K"
+    pids_from_tasklist(&out)
 }
+
+fn pids_from_tasklist(out: &str) -> Vec<u32> {
+    out.lines().filter(|l| l.to_lowercase().starts_with("\"steam.exe\"")).filter_map(|l| l.split("\",\"").nth(1).and_then(|p| p.parse().ok())).collect()
+}
+
 
 /// Starts the after-exit preset-id pass, detached so it outlives Steam (and this process).
 fn spawn_preset_ids_on_exit() {
@@ -734,7 +769,9 @@ fn spawn_preset_ids_on_exit() {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "0.12.0-alpha");
+        assert_eq!(super::version_label(), "0.12.1-alpha");
+        assert_eq!(super::pids_from_tasklist("\"steam.exe\",\"1234\",\"Console\",\"1\",\"300,000 K\"\r\n\"steam.exe\",\"88\",\"Console\",\"1\",\"1 K\""), vec![1234, 88]);
+        assert!(super::pids_from_tasklist("INFO: No tasks are running which match the specified criteria.").is_empty());
         assert_eq!(super::label_of("0.12.1-alpha"), "0.12.1-alpha");
         assert_eq!(super::label_of("1.0.0"), "1.0.0");
         assert_eq!(super::label_of("0.11.0-alpha"), "alpha0.11.00");

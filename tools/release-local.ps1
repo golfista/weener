@@ -25,7 +25,10 @@ Push-Location ui; bun run build; if ($LASTEXITCODE) { throw 'ui build' }; Pop-Lo
 cargo build --release -p weener-loader -p epicd -p weener-apps
 if ($LASTEXITCODE) { throw 'cargo build' }
 # Windows code signing (Azure Artifact Signing, tools\authenticode.ps1) before anything hashes the
-# files (update.json's SHA-256s) or embeds them (the full installer). -NoAuthenticode skips it.
+# files (update.json's SHA-256s) or embeds them (the full installer). -NoAuthenticode skips it. This
+# script is only for public releases: dev builds (dev-epicd.ps1, dev-ui.ps1, install.ps1 -Build) are
+# never signed (user, 2026-12-14: "unsigned dev builds but signed public releases"; one signing
+# identity and SmartScreen reputation is shared with the user's other apps).
 if (-not $NoAuthenticode) {
   . "$PSScriptRoot\authenticode.ps1"
   Invoke-Authenticode "$target\release\secur32.dll" "$target\release\epicd.exe" "$target\release\weener-apps.exe"

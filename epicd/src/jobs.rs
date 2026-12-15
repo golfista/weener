@@ -76,8 +76,36 @@ pub struct Job {
     /// The folder that holds the game's folder (where its space is checked and held).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space_dir: Option<String>,
+    /// Network failures in a row (the next retry waits longer), and when the next one starts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub net_retries: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub retry_at: u64,
+    /// Bytes downloaded when the last network failure happened (an attempt that got further resets
+    /// the backoff).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub net_progress: u64,
     #[serde(skip)]
     pid: Option<u32>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Steam's own "content servers unreachable" (EAppUpdateError 21): a download stopped by the network,
+/// waiting to try again by itself.
+pub const ERR_NO_CONNECTION: u32 = 21;
+/// Network failures in a row without any progress before a download counts as failed (~2.5 hours).
+const MAX_NET_RETRIES: u32 = 20;
+
+/// How long a download waits before trying again after `n` network failures in a row: 15 s doubling,
+/// at most 10 minutes (Steam retries for as long as it takes).
+pub fn net_retry_after(n: u32) -> u64 {
+    (15u64 << n.saturating_sub(1).min(6)).min(600)
 }
 
 #[derive(Default)]
@@ -156,6 +184,9 @@ pub fn new_job(app_name: &str, title: &str, app_id: u64, account: &str, kind: &s
         error_code: 0,
         space_needed: 0,
         space_dir: None,
+        net_retries: 0,
+        retry_at: 0,
+        net_progress: 0,
     }
 }
 
@@ -183,7 +214,7 @@ fn save_history(state: &State) {
     let done: Vec<Job> = state.jobs.lock().unwrap().jobs.iter().filter(|j| j.state == "done" || j.state == "error").cloned().collect();
     let keep = &done[done.len().saturating_sub(HISTORY_MAX)..];
     if let Ok(t) = serde_json::to_string(keep) {
-        let _ = std::fs::write(history_file(state), t);
+        let _ = crate::sys::write_atomic(history_file(state), t);
     }
 }
 fn load_history(state: &State) {
@@ -208,6 +239,7 @@ pub fn start_worker(state: Arc<State>) {
         if last_space_check.elapsed() >= Duration::from_secs(10) {
             last_space_check = std::time::Instant::now();
             retry_when_room(&state);
+            retry_when_due(&state);
         }
         let next = {
             let q = state.jobs.lock().unwrap();
@@ -504,6 +536,39 @@ fn run_job(state: &Arc<State>, id: u64) {
             }
         });
         log(&format!("job {id} finished: {}", if ok { "done" } else { "error" }));
+        // A download stopped by the network (no connection, a timeout, a dropped connection) waits and
+        // tries again by itself, like Steam ("content servers unreachable"), instead of failing.
+        // (Decided from how it ended: its last error, or its very last line. Network words earlier
+        // in its output are chunk retries legendary recovered from; a run that then failed for
+        // another reason is a real failure.)
+        let ending = if last_err.is_empty() { tail.back().cloned().unwrap_or_default() } else { last_err.clone() };
+        let net = !ok && matches!(job.kind.as_str(), "install" | "update" | "repair") && legendary::network_error(&ending);
+        if net {
+            with_job(state, id, |j| {
+                // An attempt that got further starts the backoff over (a flaky line that keeps
+                // dropping but keeps progressing never waits the full 10 minutes).
+                if j.downloaded_bytes > j.net_progress {
+                    j.net_retries = 0;
+                }
+                j.net_progress = j.net_progress.max(j.downloaded_bytes);
+                j.net_retries += 1;
+                if j.net_retries > MAX_NET_RETRIES {
+                    // 20 tries in a row without getting further: a real failure, shown as one.
+                    j.error = Some("Content servers unreachable".into());
+                    j.error_code = ERR_NO_CONNECTION;
+                    log(&format!("job {id}: still no connection after {MAX_NET_RETRIES} tries; stopped"));
+                    return;
+                }
+                let wait = net_retry_after(j.net_retries);
+                j.state = "paused".into();
+                j.error_code = ERR_NO_CONNECTION;
+                j.error = Some(format!("Content servers unreachable; trying again in {wait} s"));
+                j.retry_at = crate::accounts::now() + wait;
+                log(&format!("job {id}: network failure; trying again in {wait} s"));
+            });
+        } else if ok {
+            with_job(state, id, |j| (j.net_retries = 0, j.net_progress = 0));
+        }
         // Like Steam: playable the moment the download ends. legendary's local install list is
         // read now (under a second); the full library refresh (Epic calls) follows.
         // Like Steam: playable the moment the job ends; a failed update may still have changed the
@@ -519,7 +584,7 @@ fn run_job(state: &Arc<State>, id: u64) {
 /// (AppName, Steam app id, title).
 fn installed_addons(state: &State, app: &str, cfg: &std::path::Path) -> (Vec<String>, Vec<(String, u64, String)>) {
     let installed: Value = std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    let shortcuts: Value = std::fs::read_to_string(state.data_dir.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let shortcuts: Value = crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(Value::Null);
     let lib = crate::rpc::read_library(state);
     let Some(game) = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).cloned() else { return (Vec::new(), Vec::new()) };
     let (mut dlcs, mut standalone) = (Vec::new(), Vec::new());
@@ -551,6 +616,7 @@ fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::
     let child = crate::sys::hide_window(&mut Command::new(&state.legendary.exe))
         .args(args)
         .env("LEGENDARY_CONFIG_PATH", cfg)
+        .envs(crate::legendary::test_proxy(cfg))
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
         .env("PYTHONUNBUFFERED", "1")
@@ -670,6 +736,25 @@ fn out_of_space(state: &State, id: u64, need: u64, msg: String) {
     });
     log(&format!("job {id}: waiting for {} MB of free disk space", need / 1_000_000));
     publish(state);
+}
+
+/// Downloads stopped by the network start again when their wait is over (legendary resumes them).
+fn retry_when_due(state: &State) {
+    let now = crate::accounts::now();
+    let mut changed = false;
+    for j in state.jobs.lock().unwrap().jobs.iter_mut() {
+        if j.state == "paused" && j.error_code == ERR_NO_CONNECTION && j.retry_at <= now {
+            log(&format!("network: trying {} again (attempt {})", j.app_name, j.net_retries + 1));
+            j.state = "queued".into();
+            j.error = None;
+            j.error_code = 0;
+            j.retry_at = 0;
+            changed = true;
+        }
+    }
+    if changed {
+        publish(state);
+    }
 }
 
 /// Jobs waiting for disk space start again once their drive has the room.

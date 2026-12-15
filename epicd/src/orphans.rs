@@ -21,7 +21,7 @@ fn save(data: &Path, map: &Map<String, Value>) {
     if map.is_empty() {
         let _ = std::fs::remove_file(file(data));
     } else {
-        let _ = std::fs::write(file(data), Value::Object(map.clone()).to_string());
+        let _ = crate::sys::write_atomic(file(data), Value::Object(map.clone()).to_string());
     }
 }
 

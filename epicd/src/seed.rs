@@ -71,7 +71,7 @@ pub fn seed(steam: &Path) -> String {
     let mut seeded: Vec<(&str, u32)> = Vec::new();
     // A game the person removed from Steam stays removed: weener's map marks it (a reinstall over
     // an existing weener put Unreal Editor for Fortnite back, second-PC tester, 2026-12-10).
-    let known: Value = std::fs::read_to_string(data.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+    let known: Value = crate::sys::read_json_or_bak(&data.join("shortcuts.json")).unwrap_or(json!({}));
     for acct in std::fs::read_dir(steam.join("userdata")).into_iter().flatten().flatten() {
         let name = acct.file_name().to_string_lossy().to_string();
         let config = acct.path().join("config");
@@ -108,9 +108,9 @@ pub fn seed(steam: &Path) -> String {
         if let Some(b) = &original {
             let backup = data.join(format!("backup-seed-{stamp}"));
             let _ = std::fs::create_dir_all(&backup);
-            let _ = std::fs::write(backup.join(format!("{name}-shortcuts.vdf")), b);
+            let _ = crate::sys::write_atomic(backup.join(format!("{name}-shortcuts.vdf")), b);
         }
-        match std::fs::write(&vdf, shortcutsvdf::write(&top)) {
+        match crate::sys::write_atomic(&vdf, shortcutsvdf::write(&top)) {
             Ok(()) => report.push(format!("{name}: added {}", added.join(", "))),
             Err(e) => report.push(format!("{name}: couldn't write shortcuts.vdf ({e})")),
         }
@@ -118,13 +118,13 @@ pub fn seed(steam: &Path) -> String {
     // weener's own map, so its library sync uses these shortcuts instead of adding new ones.
     if !seeded.is_empty() {
         let file = data.join("shortcuts.json");
-        let mut map: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+        let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
         for (app, id) in &seeded {
             if !map[*app].is_object() {
                 map[*app] = json!({ "appId": id, "removed": false });
             }
         }
-        let _ = std::fs::write(&file, map.to_string());
+        let _ = crate::sys::write_keep_bak(&file, map.to_string());
     }
     if report.is_empty() { "nothing to add".into() } else { report.join("; ") }
 }

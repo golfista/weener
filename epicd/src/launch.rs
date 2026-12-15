@@ -63,7 +63,7 @@ impl Steps {
     /// A step with a detail Steam shows with it (the prerequisite being installed).
     fn set_detail(&self, phase: &str, detail: &str) {
         let v = json!({ "appName": self.app, "phase": phase, "detail": detail, "pid": std::process::id(), "at": now_ms() as u64 / 1000 });
-        let _ = std::fs::write(&self.file, v.to_string());
+        let _ = crate::sys::write_atomic(&self.file, v.to_string());
     }
     fn stop_requested(&self) -> bool {
         self.stop.exists()
@@ -211,7 +211,7 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
         steps.set("starting");
     }
     // The game's own settings from Steam's Properties (launch options, Steam Cloud toggle).
-    let settings: Value = std::fs::read_to_string(data.join("gamesettings.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|s| s[app].clone()).unwrap_or(Value::Null);
+    let settings: Value = crate::sys::read_json_or_bak(&data.join("gamesettings.json")).map(|s| s[app].clone()).unwrap_or(Value::Null);
     // Cloud saves, like Steam Cloud: newer saves come down before the game starts.
     let cloud = game["cloudSaves"].as_bool().unwrap_or(false) && settings["cloudSync"].as_bool() != Some(false);
     if cloud {
@@ -349,7 +349,7 @@ fn run(app: &str, weener_dir: &Path) -> Result<(), String> {
                 if asked.is_none() && stop.exists() {
                     asked = Some(std::time::Instant::now());
                     let v = json!({ "appName": app, "phase": "stopping", "pid": std::process::id(), "at": now_ms() as u64 / 1000 });
-                    let _ = std::fs::write(&file, v.to_string());
+                    let _ = crate::sys::write_atomic(&file, v.to_string());
                     log(&format!("stop requested: asked {} window(s) to close", closer.close_windows()));
                 }
                 std::thread::sleep(Duration::from_millis(500));
@@ -456,7 +456,7 @@ fn machine_id(data: &Path) -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     let id = format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]);
-    let _ = std::fs::write(&file, &id);
+    let _ = crate::sys::write_atomic(&file, &id);
     id
 }
 

@@ -564,7 +564,7 @@ export function epicChatsView(chats: any): any {
 }
 
 /** Puts an Epic friend's presence into its Steam player object (and Steam's groups). */
-export function updateEpicFriend(f: { id: string; name: string; partySize?: number | null; session?: string | null; platform?: string | null; productName?: string | null; alias?: string | null; original?: string | null; links?: Array<{ type: string; name: string }> | null; avatar?: string | null; avatarColors?: [string, string] | null; online: boolean; away: boolean; playing: boolean; product?: string | null; status?: string }) {
+export function updateEpicFriend(f: { id: string; name: string; lastOnline?: number | null; partySize?: number | null; session?: string | null; platform?: string | null; productName?: string | null; alias?: string | null; original?: string | null; links?: Array<{ type: string; name: string }> | null; avatar?: string | null; avatarColors?: [string, string] | null; online: boolean; away: boolean; playing: boolean; product?: string | null; status?: string }) {
   if (!store) return;
   const aid = fakeAccountId(f.id);
   let pl = players.get(f.id);
@@ -655,6 +655,9 @@ export function updateEpicFriend(f: { id: string; name: string; partySize?: numb
     });
   }
   ps.m_ePersonaState = !f.online ? 0 : f.away ? 3 : 1;
+  // Offline: Steam's own "Last online 3 hours ago" from Epic's record (user, 2026-12-14); 0 = "Offline".
+  const seen = !f.online && typeof f.lastOnline === 'number' && f.lastOnline > 0 ? f.lastOnline : 0;
+  if (ps.m_rtLastSeenOnline !== seen) ps.m_rtLastSeenOnline = seen;
   // In a game: the Epic game's Steam shortcut when it's in the library (Steam then names the
   // group and shows its icon, as for a friend playing a non-Steam game); the status (island,
   // mode) is the rich-presence line.

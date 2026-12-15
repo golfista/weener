@@ -150,7 +150,7 @@ impl Drop for Reserve {
             if let Ok(l) = std::fs::read_to_string(&self.list) {
                 let me = self.file.display().to_string();
                 let rest: String = l.lines().filter(|x| x.trim() != me).map(|x| format!("{x}\n")).collect();
-                let _ = if rest.is_empty() { std::fs::remove_file(&self.list) } else { std::fs::write(&self.list, rest) };
+                let _ = if rest.is_empty() { std::fs::remove_file(&self.list) } else { crate::sys::write_atomic(&self.list, rest) };
             }
         }
     }
@@ -169,7 +169,7 @@ fn run(stop: &AtomicBool, target: &AtomicU64, written: &AtomicU64, held: &Atomic
                     // listed first, so an epicd that stops now still removes it at its next start
                     let mut l = std::fs::read_to_string(list).unwrap_or_default();
                     l.push_str(&format!("{}\n", file.display()));
-                    let _ = std::fs::write(list, l);
+                    let _ = crate::sys::write_atomic(list, l);
                     match std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(file) {
                         Ok(h) => {
                             hide(file);

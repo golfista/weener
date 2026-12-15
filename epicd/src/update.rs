@@ -140,7 +140,7 @@ pub fn stage(paths: &Paths, m: &Manifest, fetch: &dyn Fn(&str) -> Result<Vec<u8>
             let _ = std::fs::remove_dir_all(&incoming);
             return Err(format!("{name}: size or SHA-256 doesn't match the signed manifest"));
         }
-        std::fs::write(incoming.join(name), bytes).map_err(|e| e.to_string())?;
+        crate::sys::write_atomic(incoming.join(name), bytes).map_err(|e| e.to_string())?;
     }
     // swap in: the old staged.json goes first, so a crash midway leaves nothing to apply (the next
     // check downloads again) rather than a manifest that doesn't match its files
@@ -148,7 +148,7 @@ pub fn stage(paths: &Paths, m: &Manifest, fetch: &dyn Fn(&str) -> Result<Vec<u8>
     let _ = std::fs::remove_file(paths.dir().join("staged.json"));
     let _ = std::fs::remove_dir_all(&staged);
     std::fs::rename(&incoming, &staged).map_err(|e| e.to_string())?;
-    std::fs::write(paths.dir().join("staged.json"), serde_json::to_vec(m).unwrap()).map_err(|e| e.to_string())
+    crate::sys::write_atomic(paths.dir().join("staged.json"), serde_json::to_vec(m).unwrap()).map_err(|e| e.to_string())
 }
 
 /// One file of a release zip (at its top level), whole. Never trusted on its own: the signed
@@ -219,7 +219,7 @@ pub fn apply_staged(paths: &Paths, current: &str) -> Result<Outcome, String> {
         restart |= name == "epicd.exe";
     }
     let applied = Applied { version: m.version.clone(), previous: current.to_string(), starts: 0, healthy: false };
-    let _ = std::fs::write(paths.dir().join("applied.json"), serde_json::to_vec(&applied).unwrap());
+    let _ = crate::sys::write_atomic(paths.dir().join("applied.json"), serde_json::to_vec(&applied).unwrap());
     clear();
     Ok(Outcome::Applied { version: m.version, restart })
 }
@@ -235,7 +235,7 @@ pub fn guard_start(paths: &Paths, current: &str) -> bool {
     }
     a.starts += 1;
     if a.starts <= MAX_UNHEALTHY_STARTS {
-        let _ = std::fs::write(&file, serde_json::to_vec(&a).unwrap());
+        let _ = crate::sys::write_atomic(&file, serde_json::to_vec(&a).unwrap());
         return false;
     }
     log(&format!("weener {current} never reached Steam's UI in {MAX_UNHEALTHY_STARTS} starts: rolling back to {}", a.previous));
@@ -250,7 +250,7 @@ pub fn guard_start(paths: &Paths, current: &str) -> bool {
     }
     let mut skip = skipped(paths);
     skip.push(current.to_string());
-    let _ = std::fs::write(paths.dir().join("skip.json"), serde_json::to_vec(&skip).unwrap());
+    let _ = crate::sys::write_atomic(paths.dir().join("skip.json"), serde_json::to_vec(&skip).unwrap());
     let _ = std::fs::remove_file(&file);
     true
 }
@@ -261,7 +261,7 @@ pub fn mark_healthy(paths: &Paths, current: &str) {
     if let Some(mut a) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Applied>(&b).ok()) {
         if a.version == current && !a.healthy {
             a.healthy = true;
-            let _ = std::fs::write(&file, serde_json::to_vec(&a).unwrap());
+            let _ = crate::sys::write_atomic(&file, serde_json::to_vec(&a).unwrap());
             log(&format!("weener updated to {current}"));
         }
     }
@@ -274,7 +274,7 @@ pub fn new_steam_session(paths: &Paths, webhelper_pid: u32) -> bool {
     let file = paths.dir().join("session.json");
     let last = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["webhelper"].as_u64());
     let _ = std::fs::create_dir_all(paths.dir());
-    let _ = std::fs::write(&file, serde_json::json!({ "webhelper": webhelper_pid }).to_string());
+    let _ = crate::sys::write_atomic(&file, serde_json::json!({ "webhelper": webhelper_pid }).to_string());
     last != Some(webhelper_pid as u64)
 }
 

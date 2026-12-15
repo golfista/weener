@@ -73,7 +73,7 @@ fn record_path(data: &Path, app: &str) -> PathBuf {
 pub fn record_sync(data: &Path, app: &str, direction: &str, ok: bool, message: &str, found: Found) {
     let _ = std::fs::create_dir_all(data.join("cloud"));
     let rec = json!({ "lastSync": now(), "direction": direction, "ok": ok, "message": message, "state": found.name() });
-    let _ = std::fs::write(record_path(data, app), rec.to_string());
+    let _ = crate::sys::write_atomic(record_path(data, app), rec.to_string());
 }
 
 /// Writes what a check found. A failure already recorded stays until both sides are equal.
@@ -94,7 +94,7 @@ fn record_check(data: &Path, app: &str, found: Found) -> bool {
         "message": "",
         "state": found.name(),
     });
-    let _ = std::fs::write(&path, rec.to_string());
+    let _ = crate::sys::write_atomic(&path, rec.to_string());
     true
 }
 

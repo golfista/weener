@@ -268,7 +268,7 @@ pub fn refresh(state: &State, cfg: &Path, app: &str, namespace: &str, catalog: &
             Ok(v) => {
                 let n = v["components"].as_array().map(|a| a.len()).unwrap_or(0);
                 let _ = std::fs::create_dir_all(data.join("sdl"));
-                if std::fs::write(file(&data, &app), v.to_string()).is_ok() {
+                if crate::sys::write_atomic(file(&data, &app), v.to_string()).is_ok() {
                     if n > 0 {
                         log(&format!("sdl: {app} has {n} install components"));
                     }

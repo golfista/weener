@@ -234,7 +234,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             if steam.is_empty() || seen == now {
                 return Ok(json!(false));
             }
-            let _ = std::fs::write(&marker, now.to_string());
+            let _ = crate::sys::write_atomic(&marker, now.to_string());
             let settings: Value = std::fs::read_to_string(state.data_dir.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
             let Some(id) = settings["steamLinks"][steam.as_str()].as_str().map(str::to_string) else { return Ok(json!(false)) };
             let usable = {
@@ -445,13 +445,13 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let app = p["appName"].as_str().ok_or("appName missing")?;
             let dir = state.data_dir.join("launch");
             let _ = std::fs::create_dir_all(&dir);
-            std::fs::write(dir.join(format!("{}.asked", crate::launch::file_name(app))), crate::accounts::now().to_string()).map_err(|e| e.to_string())?;
+            crate::sys::write_atomic(dir.join(format!("{}.asked", crate::launch::file_name(app))), crate::accounts::now().to_string()).map_err(|e| e.to_string())?;
             Ok(json!(true))
         }
         "launch.choice" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
             let choice = if p["choice"].as_str() == Some("retry") { "retry" } else { "continue" };
-            std::fs::write(state.data_dir.join("launch").join(format!("{}.choice", crate::launch::file_name(app))), choice).map_err(|e| e.to_string())?;
+            crate::sys::write_atomic(state.data_dir.join("launch").join(format!("{}.choice", crate::launch::file_name(app))), choice).map_err(|e| e.to_string())?;
             Ok(json!(true))
         }
         // Steam's STOP / CANCEL on an Epic game: the launch closes the game the normal way.
@@ -462,7 +462,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             if !dir.join(format!("{name}.json")).exists() {
                 return Ok(json!({ "running": false }));
             }
-            std::fs::write(dir.join(format!("{name}.stop")), b"").map_err(|e| e.to_string())?;
+            crate::sys::write_atomic(dir.join(format!("{name}.stop")), b"").map_err(|e| e.to_string())?;
             log(&format!("{app}: stop requested from Steam"));
             Ok(json!({ "running": true }))
         }
@@ -644,7 +644,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                     Err(e) => log(&format!("undo import: couldn't move {app} back: {e}")),
                 }
             }
-            let _ = std::fs::write(&file, serde_json::to_string_pretty(&j).unwrap_or_default());
+            let _ = crate::sys::write_atomic(&file, serde_json::to_string_pretty(&j).unwrap_or_default());
             log(&format!("undo import: {queued} move(s) back queued"));
             Ok(json!({ "moves": queued }))
         }
@@ -670,7 +670,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             // (every game needs an owner), so nothing is touched now; the import waits and the UI runs
             // it after the first sign-in (second-PC tester, 2026-12-13).
             if state.accounts.lock().unwrap().active().is_none() {
-                let _ = std::fs::write(state.data_dir.join("launcher-import-pending.json"), serde_json::to_string_pretty(&json!({ "games": p["games"], "removeStartup": startup })).unwrap_or_default());
+                let _ = crate::sys::write_atomic(state.data_dir.join("launcher-import-pending.json"), serde_json::to_string_pretty(&json!({ "games": p["games"], "removeStartup": startup })).unwrap_or_default());
                 log(&format!("launcher migrate: no Epic account yet; {} game(s) wait for the first sign-in", games.len()));
                 return Ok(json!({ "started": false, "waiting": true }));
             }
@@ -727,7 +727,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                         journal["games"].as_array_mut().unwrap().push(json!({ "appName": app, "appId": app_id, "from": path }));
                     }
                 }
-                let _ = std::fs::write(state.data_dir.join("launcher-import.json"), serde_json::to_string_pretty(&journal).unwrap_or_default());
+                let _ = crate::sys::write_atomic(state.data_dir.join("launcher-import.json"), serde_json::to_string_pretty(&journal).unwrap_or_default());
                 for (app, app_id, base) in &games {
                     let Some(g) = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app)) else { continue };
                     let Some(path) = g["installed"]["path"].as_str() else { continue };
@@ -753,7 +753,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "sac.current" => Ok(json!({ "creator": crate::sac::current(state)? })),
         "sac.apply" => {
             let creator = crate::sac::apply(state, p["code"].as_str().unwrap_or(""))?;
-            let _ = std::fs::write(state.data_dir.join("sac.json"), json!({ "at": crate::accounts::now() }).to_string());
+            let _ = crate::sys::write_atomic(state.data_dir.join("sac.json"), json!({ "at": crate::accounts::now() }).to_string());
             Ok(json!({ "creator": creator }))
         }
         "launcher.import" => {
@@ -767,11 +767,11 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             "epicd": state.weener_dir.join("epicd.exe"),
             "weenerDir": state.weener_dir,
         })),
-        "shortcuts.get" => Ok(std::fs::read_to_string(state.data_dir.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))),
+        "shortcuts.get" => Ok(crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(json!({}))),
         "shortcuts.remove" => {
             let file = state.data_dir.join("shortcuts.json");
             let _guard = state.library_lock.lock().unwrap();
-            let mut map: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+            let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
             let app = p["appName"].as_str().ok_or("appName missing")?;
             // The record of the art weener applied stays, so if the game comes back (same app
             // id) weener still recognises its own grid files and keeps them up to date.
@@ -781,13 +781,13 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 let by = map[app]["artAppliedBy"].take();
                 map[app] = json!({ "removed": true, "artApplied": art, "artAppliedBy": by });
             }
-            std::fs::write(&file, map.to_string()).map_err(|e| e.to_string())?;
+            crate::sys::write_keep_bak(&file, map.to_string()).map_err(|e| e.to_string())?;
             Ok(json!(removed))
         }
         "shortcuts.set" => {
             let file = state.data_dir.join("shortcuts.json");
             let _guard = state.library_lock.lock().unwrap();
-            let mut map: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+            let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
             let app = p["appName"].as_str().ok_or("appName missing")?;
             // Merge, so fields epicd keeps in the entry (artApplied) survive the UI's updates.
             if !map[app].is_object() {
@@ -796,7 +796,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             for (k, v) in p["entry"].as_object().into_iter().flatten() {
                 map[app][k.as_str()] = v.clone();
             }
-            std::fs::write(&file, map.to_string()).map_err(|e| e.to_string())?;
+            crate::sys::write_keep_bak(&file, map.to_string()).map_err(|e| e.to_string())?;
             Ok(json!(true))
         }
         // Art to apply now for one game: only what changed at the source, never the user's own.
@@ -809,7 +809,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).cloned().ok_or("unknown game")?;
             let art = art::resolve(&game, &state.data_dir.join("art"), sgdb_key(state).as_deref())?;
             let file = state.data_dir.join("shortcuts.json");
-            let mut map: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+            let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
             // Older weener versions applied art once and only noted `art: true`. Those files
             // are weener's: adopt them (as the current source) so they're kept up to date.
             if map[app]["art"] == json!(true) && !map[app]["artApplied"].is_object() && !map[app]["artAppliedBy"][acct].is_object() {
@@ -818,7 +818,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 let mut applied = Value::Null;
                 art::record_applied(&grid, app_id, &Value::Object(kinds), &mut applied, false);
                 map[app]["artAppliedBy"][acct] = applied;
-                let _ = std::fs::write(&file, map.to_string());
+                let _ = crate::sys::write_keep_bak(&file, map.to_string());
             }
             // Per Steam account: each has its own grid folder (art::applied_for).
             let mut applied = art::applied_for(&map[app], acct, &grid, app_id);
@@ -837,18 +837,18 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         // Per-game settings Steam's Properties pages edit for Epic games
         // (data\gamesettings.json: { AppName: { launchOptions, cloudSync, autoUpdate, … } }).
-        "gameSettings.get" => Ok(std::fs::read_to_string(state.data_dir.join("gamesettings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))),
+        "gameSettings.get" => Ok(crate::sys::read_json_or_bak(&state.data_dir.join("gamesettings.json")).unwrap_or(json!({}))),
         "gameSettings.set" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
             let key = p["key"].as_str().filter(|k| ["launchOptions", "cloudSync", "autoUpdate", "backgroundDownloads"].contains(k)).ok_or("unknown setting")?;
             let file = state.data_dir.join("gamesettings.json");
             let _guard = state.library_lock.lock().unwrap();
-            let mut all: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+            let mut all: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
             if !all[app].is_object() {
                 all[app] = json!({});
             }
             all[app][key] = p["value"].clone();
-            std::fs::write(&file, all.to_string()).map_err(|e| e.to_string())?;
+            crate::sys::write_keep_bak(&file, all.to_string()).map_err(|e| e.to_string())?;
             Ok(json!(true))
         }
         // A game's Epic achievements with the player's progress (`legendary achievements --json`),
@@ -935,7 +935,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let grid = grid_dir(state, &p)?;
             let file = state.data_dir.join("shortcuts.json");
             let _guard = state.library_lock.lock().unwrap();
-            let mut map: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+            let mut map: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
             if !map[app].is_object() {
                 map[app] = json!({ "appId": app_id });
             }
@@ -945,7 +945,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let mut applied = art::applied_for(&map[app], acct, &grid, app_id);
             art::record_applied(&grid, app_id, &p["kinds"], &mut applied, true);
             map[app]["artAppliedBy"][acct] = applied.clone();
-            std::fs::write(&file, map.to_string()).map_err(|e| e.to_string())?;
+            crate::sys::write_keep_bak(&file, map.to_string()).map_err(|e| e.to_string())?;
             Ok(applied)
         }
         "art.resolve" => {
@@ -1090,7 +1090,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // user's PCs from the UI; Steam's actions for another PC; Downloads' Stop Transfer.
         // weener's Restart Steam: the exit step applies the shared ids, then starts Steam again.
         "steam.restartRequested" => {
-            std::fs::write(state.data_dir.join("restart-steam.json"), json!({ "at": crate::accounts::now() }).to_string()).map_err(|e| e.to_string())?;
+            crate::sys::write_atomic(state.data_dir.join("restart-steam.json"), json!({ "at": crate::accounts::now() }).to_string()).map_err(|e| e.to_string())?;
             log("Restart Steam asked for");
             Ok(json!(true))
         }
@@ -1447,7 +1447,7 @@ fn fetch_achievements(state: &State, app: &str) -> Result<Value, String> {
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&file, v.to_string());
+    let _ = crate::sys::write_atomic(&file, v.to_string());
     Ok(v)
 }
 
@@ -1549,7 +1549,7 @@ fn fetch_install_info_as(state: &State, app: &str, account: Option<&str>) -> Res
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&file, out.to_string());
+    let _ = crate::sys::write_atomic(&file, out.to_string());
     Ok(out)
 }
 
@@ -1623,7 +1623,7 @@ fn launches(state: &State) -> Value {
 
 /// A game's Steam shortcut id (weener's shortcuts.json).
 fn app_id_of(state: &State, app: &str) -> u64 {
-    let v: Value = std::fs::read_to_string(state.data_dir.join("shortcuts.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let v: Value = crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(Value::Null);
     let map = if v["map"].is_object() { &v["map"] } else { &v };
     map[app]["appId"].as_u64().unwrap_or(0)
 }
@@ -1718,7 +1718,7 @@ pub fn mark_installs_now(state: &State) {
             changed = true;
         }
     }
-    if changed && std::fs::write(state.library_file(), lib.to_string()).is_ok() {
+    if changed && crate::sys::write_atomic(state.library_file(), lib.to_string()).is_ok() {
         state.emit("library.changed", lib);
     }
 }
@@ -1847,7 +1847,7 @@ fn update_disk_sizes(state: &State) -> bool {
         };
         sizes.insert(key, size);
     }
-    let _ = std::fs::write(&cache_file, cache.to_string());
+    let _ = crate::sys::write_atomic(&cache_file, cache.to_string());
     // ...then applied to the library as it is now, under its lock: a refresh that ran meanwhile
     // (e.g. after an uninstall) is never overwritten with the older copy.
     let _guard = state.library_lock.lock().unwrap();
@@ -1864,7 +1864,7 @@ fn update_disk_sizes(state: &State) -> bool {
         }
     }
     if changed {
-        let _ = std::fs::write(state.library_file(), lib.to_string());
+        let _ = crate::sys::write_atomic(state.library_file(), lib.to_string());
     }
     changed
 }
@@ -1902,7 +1902,7 @@ fn library_follow_active(state: &State) {
     }
     let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
     apply_active_playtime(&mut lib, active.as_deref());
-    if std::fs::write(state.library_file(), lib.to_string()).is_ok() {
+    if crate::sys::write_atomic(state.library_file(), lib.to_string()).is_ok() {
         state.emit("library.changed", lib);
     }
 }
@@ -2116,7 +2116,7 @@ fn refresh_library_inner(state: &State) -> Result<Value, String> {
     let active = state.accounts.lock().unwrap().active().map(|a| a.id.clone());
     apply_active_playtime(&mut lib, active.as_deref());
     let text = serde_json::to_string(&lib).map_err(|e| e.to_string())?;
-    std::fs::write(state.library_file(), text).map_err(|e| e.to_string())?;
+    crate::sys::write_atomic(state.library_file(), text).map_err(|e| e.to_string())?;
     log(&format!("library refreshed: {} games", lib["games"].as_array().map_or(0, |g| g.len())));
     Ok(lib)
 }
@@ -2406,7 +2406,7 @@ pub(crate) fn read_settings_file(file: &std::path::Path) -> Result<Value, String
 /// file whole; the file it replaces stays as `settings.json.bak`.
 pub(crate) fn write_settings_file(file: &std::path::Path, s: &Value) -> Result<(), String> {
     let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, s.to_string()).map_err(|e| e.to_string())?;
+    crate::sys::write_atomic(&tmp, s.to_string()).map_err(|e| e.to_string())?;
     if std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).is_some_and(|v| v.is_object()) {
         let _ = std::fs::copy(file, file.with_extension("json.bak"));
     }

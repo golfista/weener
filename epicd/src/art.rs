@@ -359,7 +359,7 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
                 if v["assets"]["icon"]["fp"].as_str() != Some(fingerprint(&b).as_str()) {
                     if let Some(assets) = v["assets"].as_object_mut() {
                         assets.insert("icon".into(), asset(b, "png", None));
-                        let _ = std::fs::write(&cache, v.to_string());
+                        let _ = crate::sys::write_atomic(&cache, v.to_string());
                     }
                 }
             }
@@ -498,12 +498,12 @@ pub fn resolve(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> Result
         };
         keep["retryAt"] = json!(now + RETRY_INCOMPLETE);
         if keep["assets"].as_object().is_some_and(|a| !a.is_empty()) {
-            let _ = std::fs::write(&cache, keep.to_string());
+            let _ = crate::sys::write_atomic(&cache, keep.to_string());
         }
         return Ok(keep);
     }
     if out["assets"].as_object().is_some_and(|a| !a.is_empty()) {
-        let _ = std::fs::write(&cache, out.to_string());
+        let _ = crate::sys::write_atomic(&cache, out.to_string());
     }
     Ok(out)
 }
@@ -547,13 +547,13 @@ pub fn save_icon(data_dir: &Path, app: &str, b64: &str) -> Result<std::path::Pat
     let dir = data_dir.join("icons");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{name}.png"));
-    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    crate::sys::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;
     // Steam copies a shortcut's icon path into the desktop shortcuts it makes (a .url file), and
     // Windows draws no PNG there: a blank page (user, 2026-12-12: "desktop shortcuts do not show the
     // icon?"). The same picture as an .ico serves both Steam's list and the desktop.
     let Some(ico) = png_to_ico(&bytes) else { return Ok(path) };
     let ico_path = dir.join(format!("{name}.ico"));
-    std::fs::write(&ico_path, ico).map_err(|e| e.to_string())?;
+    crate::sys::write_atomic(&ico_path, ico).map_err(|e| e.to_string())?;
     fix_desktop_shortcuts(data_dir);
     Ok(ico_path)
 }
@@ -618,7 +618,7 @@ pub fn fix_desktop_shortcuts(data_dir: &Path) {
                 })
                 .collect();
             if changed {
-                let _ = std::fs::write(&p, lines.join("\r\n") + "\r\n");
+                let _ = crate::sys::write_atomic(&p, lines.join("\r\n") + "\r\n");
             }
         }
     }

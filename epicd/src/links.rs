@@ -130,7 +130,7 @@ pub fn for_game(data: &Path, app: &str, namespace: &str, metadata: Option<&Value
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&file, out.to_string());
+    let _ = crate::sys::write_atomic(&file, out.to_string());
     out
 }
 

@@ -411,7 +411,7 @@ pub fn news(data_dir: &Path, app_name: &str, older: bool) -> Value {
     }
     if changed {
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(&file, serde_json::to_vec_pretty(&saved).unwrap_or_default());
+        let _ = crate::sys::write_atomic(&file, serde_json::to_vec_pretty(&saved).unwrap_or_default());
     }
     let more = saved["highlights"]["more"] == json!(true);
     json!({ "items": saved["items"].clone(), "more": more })

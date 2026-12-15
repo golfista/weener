@@ -199,7 +199,7 @@ pub fn apply_after_sign_in(state: Arc<State>) {
         }
         match apply(&state, &code) {
             Ok(_) => {
-                let _ = std::fs::write(&file, json!({ "at": now }).to_string());
+                let _ = crate::sys::write_atomic(&file, json!({ "at": now }).to_string());
             }
             Err(e) => crate::log(&format!("support-a-creator after sign-in: {e}")),
         }
@@ -222,7 +222,7 @@ pub fn start_daily(state: Arc<State>) {
                 if now.saturating_sub(last) >= 24 * 3600 {
                     match apply(&state, &code) {
                         Ok(_) => {
-                            let _ = std::fs::write(&file, json!({ "at": now }).to_string());
+                            let _ = crate::sys::write_atomic(&file, json!({ "at": now }).to_string());
                         }
                         Err(e) => crate::log(&format!("support-a-creator: daily apply skipped: {e}")),
                     }
