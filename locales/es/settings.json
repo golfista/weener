@@ -1,0 +1,214 @@
+{
+  "page": {
+    "free_games": "Juegos gratis",
+    "load_error": "No se pudo cargar esta página. Reinicia Steam e inténtalo de nuevo.",
+    "intro": "Tus cuentas de Epic Games, dentro de Steam. Los juegos de todas las cuentas con sesión iniciada están en tu biblioteca; para instalar y jugar se usa la cuenta activa.",
+    "backend_missing": "Falta el motor de Epic (legendary) en la carpeta de weener. Vuelve a instalar weener."
+  },
+  "accounts": {
+    "heading": "Cuentas de Epic",
+    "status_needs_sign_in": "Epic cerró la sesión de esta cuenta. Inicia sesión de nuevo para jugar, instalar y actualizar sus juegos.",
+    "status_active": "Activa · se usa para instalar y jugar",
+    "status_signed_in": "Sesión iniciada",
+    "counts_one": "{count} juego · instalados: {installed}",
+    "counts_other": "{count} juegos · instalados: {installed}",
+    "counts_loading": "Cargando biblioteca…",
+    "linked": "Vinculada a {names}",
+    "linked_fallback": "una cuenta de Steam",
+    "edit_nickname": "Editar apodo",
+    "save": "Guardar",
+    "sign_in_again": "Volver a iniciar sesión",
+    "switch": "Cambiar",
+    "link": "Vincular",
+    "unlink": "Desvincular",
+    "sign_out": "Cerrar sesión",
+    "adding": "Agregando una cuenta de Epic…",
+    "waiting_note": "Inicia sesión en Epic en el navegador de Steam. Si cancelas o sales del inicio de sesión, vuelves a {name}.",
+    "waiting_fallback": "tu cuenta",
+    "add_another": "Agregar otra cuenta de Epic",
+    "none_yet": "Aún no hay cuentas de Epic",
+    "add_note": "El inicio de sesión de Epic se abre en el navegador de Steam.",
+    "add_button": "Agregar cuenta de Epic",
+    "sign_in_button": "Iniciar sesión con Epic Games",
+    "launcher_label": "Usar la cuenta del Launcher de Epic Games",
+    "launcher_note": "Tendrás que volver a iniciar sesión en el Launcher de Epic Games.",
+    "launcher_button": "Usar su cuenta"
+  },
+  "login": {
+    "waiting": "Inicia sesión en Epic en el navegador de Steam…",
+    "signing_in": "Iniciando sesión…",
+    "already": "{name} ya tenía la sesión iniciada.",
+    "done": "Sesión iniciada como {name}.",
+    "failed": "No se pudo iniciar sesión"
+  },
+  "link": {
+    "title": "Vincular {name}",
+    "subtitle": "Elige una cuenta de Steam. Cada vez que inicies Steam con esa cuenta, weener cambiará a {name}.",
+    "this_account": "esta cuenta de Steam"
+  },
+  "pills": {
+    "group": "Insignias de cuenta",
+    "label": "Orden y visibilidad",
+    "note": "Arrastra para cambiar el orden. Desmarca para ocultar.",
+    "left": "Izquierda",
+    "middle": "Centro",
+    "right": "Derecha",
+    "show": "Mostrar",
+    "drag": "Arrastra para reordenar",
+    "move_left": "Mover a la izquierda",
+    "move_right": "Mover a la derecha"
+  },
+  "balance": {
+    "label": "Mostrar el saldo de la cartera de Epic",
+    "note": "Se muestra junto a tu cuenta de Epic."
+  },
+  "playing": {
+    "group": "Jugando",
+    "ask_account": {
+      "label": "Preguntar qué cuenta de Epic usar al iniciar",
+      "note": "Si varias de tus cuentas de Epic tienen el juego."
+    },
+    "cloud": {
+      "label": "Activar las partidas guardadas en la nube de Epic en los juegos compatibles",
+      "note": "Puedes desactivarlo para un solo juego en sus Propiedades."
+    }
+  },
+  "friends": {
+    "group": "Amigos y estado",
+    "spacewar": {
+      "label": "Mostrar a mis amigos de Steam que estoy en un juego",
+      "note": "Tus amigos de Steam ven que estás en un juego cuando juegas uno de Epic (aparece como Spacewar)."
+    },
+    "in_steam": {
+      "label": "Mostrar \"En Steam\" en mi estado de Epic",
+      "note": "Tus amigos de Epic ven \"En línea - En Steam\" mientras Steam está abierto."
+    },
+    "steam_game": {
+      "label": "Mostrar mi juego de Steam en Epic",
+      "note": "Tus amigos de Epic ven el juego de Steam que estás jugando."
+    },
+    "avatar": {
+      "label": "Usar el avatar de mi cuenta de Epic",
+      "note": "Muestra tu avatar de Epic en lugar de tu último atuendo de Fortnite. weener inicia sesión un momento como la aplicación de Fortnite para leerlo, algo que Epic no permite a otras aplicaciones."
+    }
+  },
+  "artwork": {
+    "group": "Imágenes",
+    "own_key": {
+      "label": "Usar mi propia clave de SteamGridDB",
+      "note": "weener usa su propia clave de SteamGridDB. Activa esto para usar la tuya."
+    },
+    "signing_in": "Iniciando sesión en SteamGridDB con Steam…",
+    "set_up": "SteamGridDB está configurado con tu propia clave.",
+    "get_key_note": "Inicia sesión en SteamGridDB con Steam para obtener tu clave.",
+    "get_key_button": "Obtener mi clave",
+    "username_label": "Elige un nombre de usuario de SteamGridDB",
+    "username_note": "Elige un nombre de usuario para tu nueva cuenta de SteamGridDB.",
+    "username_placeholder": "Nombre de usuario",
+    "create_account": "Crear cuenta",
+    "api_key_label": "Clave de API de SteamGridDB",
+    "api_key_note": "O pega una clave de steamgriddb.com → Preferences → API.",
+    "api_key_placeholder": "Clave de API",
+    "saved": "Guardado. Las imágenes se actualizan con la próxima sincronización de la biblioteca."
+  },
+  "creator": {
+    "group": "Apoyar a un creador",
+    "intro": "Las compras en la Tienda de objetos de Fortnite y en la Epic Games Store pueden apoyar a un creador. weener puede ingresar el código por ti y evitar que caduque.",
+    "code_label": "Código de creador",
+    "code_placeholder": "Código de creador",
+    "apply": "Aplicar",
+    "support_weener": "Apoyar a weener",
+    "stop": "Dejar de aplicar",
+    "applying": "Aplicando…",
+    "applied_to": "Apoyando a {creator} en la Tienda de objetos y al pagar en Epic.",
+    "applied_auto": "Se aplica automáticamente: {code}",
+    "not_auto": "No se aplica automáticamente.",
+    "ad": "¡El código \"golfista\" apoya directamente a weener! #ad",
+    "other_ways": "Otras formas de apoyar a weener",
+    "kofi": "Ko-fi",
+    "support_page": "Página de apoyo"
+  },
+  "privacy": {
+    "group": "Privacidad",
+    "stats": {
+      "label": "Compartir estadísticas de uso",
+      "note": "Cuenta los jugadores de weener y los juegos de Epic que juegan, en stats.cantv.us, y envía informes de errores. El nombre y el ID de tu cuenta de Epic nunca se guardan."
+    }
+  },
+  "downloads": {
+    "note": "Los juegos de Epic siguen el horario de descargas de Steam y aparecen en Descargas."
+  },
+  "library": {
+    "hide_non_steam": {
+      "label": "Ocultar los juegos de Epic de la pestaña Juegos que no son de Steam",
+      "note": "Tienen su propia pestaña Epic Games en Big Picture."
+    },
+    "restart_only": {
+      "label": "Mostrar el botón Reiniciar Steam solo cuando haga falta",
+      "note": "Se pone naranja cuando Steam necesita reiniciarse para terminar de agregar juegos."
+    },
+    "updating": "Actualizando tu biblioteca de Epic…",
+    "counts_one": "{count} juego de Epic · instalados: {installed}",
+    "counts_other": "{count} juegos de Epic · instalados: {installed}",
+    "refresh": "Actualizar",
+    "guide_label": "Guía de configuración",
+    "guide_note": "Importa juegos del Launcher de Epic Games, agrega cuentas y más."
+  },
+  "advanced": {
+    "note": "Opciones que casi nunca hacen falta.",
+    "show": "Mostrar",
+    "undo_label": "Deshacer la importación del Launcher de Epic Games",
+    "undo_info_one": "Importado {when}: {count} juego sigue en las carpetas de Steam. Lo regresa a su lugar y le devuelve al launcher sus juegos y su inicio con Windows.",
+    "undo_info_other": "Importado {when}: {count} juegos siguen en las carpetas de Steam. Los regresa a su lugar y le devuelve al launcher sus juegos y su inicio con Windows.",
+    "undo_none": "Nada que deshacer: no hay ninguna importación del Launcher de Epic Games en este equipo.",
+    "undo_button": "Deshacer importación…",
+    "undo_dialog": "Los juegos importados vuelven a las carpetas donde estaban (síguelos en Descargas), y el Launcher de Epic Games sigue cada juego a medida que llega y recupera su inicio con Windows. Mantén el launcher cerrado hasta que terminen los traslados. Los juegos siguen en tu biblioteca de Steam.",
+    "undo_ok": "Deshacer importación",
+    "undo_moving_one": "Regresando {count} juego: síguelo en Descargas.",
+    "undo_moving_other": "Regresando {count} juegos: síguelos en Descargas.",
+    "undo_done": "Listo: el Launcher de Epic Games recuperó sus archivos.",
+    "everyone_label": "Instalar para todos los usuarios de este equipo",
+    "everyone_done": "weener está instalado para todos los usuarios de este equipo.",
+    "everyone_unavailable": "Ejecuta el instalador de weener y elige “todos en este equipo”.",
+    "everyone_note": "Muestra weener y tus juegos de Epic en Aplicaciones instaladas para todos los usuarios de este equipo. Requiere permisos de administrador.",
+    "everyone_asking": "Windows está pidiendo permisos de administrador…",
+    "everyone_failed": "Sigue instalado solo para ti: Windows no dio permisos de administrador. Inténtalo de nuevo.",
+    "everyone_button": "Instalar para todos…",
+    "uninstall_label": "Desinstalar weener",
+    "uninstall_note": "Quita weener de Steam. Steam se cierra y se vuelve a abrir sin él.",
+    "uninstall_missing": "El desinstalador de weener no está en esta instalación: usa Aplicaciones instaladas de Windows.",
+    "uninstall_button": "Desinstalar…",
+    "uninstall_title": "¿Desinstalar weener?",
+    "uninstall_dialog": "Esto elimina weener de Steam. Tus juegos de Epic y los demás juegos que weener agregó se quedan en tu biblioteca de Steam, pero ya no se instalan, actualizan ni inician desde Steam, y los amigos de Epic, el chat y las partidas guardadas en la nube también dejan de funcionar. El desinstalador te pregunta si quieres conservar tu configuración y tus inicios de sesión de Epic para una reinstalación, y luego cierra Steam, quita weener y vuelve a abrir Steam.",
+    "uninstall_open": "El desinstalador de weener está abierto: elige ahí qué conservar."
+  },
+  "updates": {
+    "steam_title": "Actualizaciones de weener",
+    "off": "Las actualizaciones propias de weener están desactivadas en esta versión.",
+    "checking": "Buscando actualizaciones…",
+    "just_now": "hace un momento",
+    "dev_available": "Ya salió weener {label}. Esta es una instalación de desarrollo: actualízala reinstalando.",
+    "dev_up_to_date": "weener está al día (revisado {when}). Instalación de desarrollo.",
+    "dev_up_to_date_steam": "{status}. Instalación de desarrollo.",
+    "dev_error": "No se pudo buscar. Instalación de desarrollo: no se actualiza sola.",
+    "dev_idle": "Esta es una instalación de desarrollo: weener no se actualiza solo.",
+    "ready": "weener {label} está listo",
+    "ready_note": "Reinicia Steam para actualizar. Nada se reinicia hasta que lo hagas.",
+    "steam_error": "No se pudo buscar. weener lo intentará de nuevo por su cuenta.",
+    "error": "No se pudo buscar ({error}). weener lo intentará de nuevo por su cuenta.",
+    "up_to_date": "weener está al día (revisado {when}).",
+    "idle": "weener busca actualizaciones al iniciar Steam, cada 6 horas y cuando Steam busca las suyas.",
+    "first_note": "weener busca actualizaciones al iniciar Steam y cada 6 horas. Se instalan la próxima vez que inicies Steam.",
+    "check_button": "Buscar actualizaciones"
+  },
+  "about": {
+    "heading": "Acerca de weener",
+    "by": "weener por {url}",
+    "version": "Versión {version}",
+    "visit": "Visitar",
+    "licence_label": "Licencia",
+    "licence_note": "Software libre bajo la Licencia Pública General de GNU versión 3 (GPL-3.0-only), con un término adicional que mantiene este crédito. Puedes compartirlo y modificarlo bajo esa licencia; se ofrece SIN NINGUNA GARANTÍA. No es de Valve ni de Epic Games, ni cuenta con su respaldo o soporte. Las descargas usan legendary (GPL-3.0), que se ejecuta como un programa aparte. que se joda tim sweeney",
+    "licence_button": "Licencia",
+    "source": "Código fuente"
+  }
+}

@@ -1,0 +1,345 @@
+// One Epic game across the person's PCs, the way Steam shows a Steam game (user, 2026-12-16: "if you
+// can make it act as a steam game with sync on collections, favorites and such with that, then sure").
+//
+// Steam keeps non-Steam shortcut ids unique across every PC signed in to one Steam account, so each
+// PC's shortcut for a game has its own id (agents/preset-ids.md), and Steam lists another PC's
+// shortcut as a separate game ("Stream from <PC>"). weener keeps them together:
+//  - each PC's id per Epic game (AppName) is kept in Steam's cloud storage (namespace 1, where Steam
+//    syncs collections), so every PC knows the others' ids even while they're off;
+//  - another PC's copy of a game this PC has is left out of Steam's lists (one row per game; the
+//    other PC stays reachable from the Play button's device menu, lan.ts);
+//  - a game's ids are in a collection all together or not at all (user collections, Favorites,
+//    Hidden): adding or removing any of them on any PC does the same for the others.
+
+import { call } from '../ipc';
+import { beforeAppOverviewChanges, onAppOverviewChanges } from '../steam/clienthooks';
+import { isLocalApp } from '../steam/localApp';
+
+declare const appStore: any;
+declare const collectionStore: any;
+
+const CLOUD_KEY = 'weener-shortcut-ids';
+const SHORTCUT = 1073741824;
+
+/** A random id for this PC's entry (Steam's localStorage is per PC). */
+function pcId(): string {
+  const ls = (window as any).localStorage;
+  let id = '';
+  try {
+    id = ls.getItem('weener.pcId') || '';
+    if (!/^[0-9a-f]{16}$/.test(id)) {
+      const b = new Uint8Array(8);
+      crypto.getRandomValues(b);
+      id = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+      ls.setItem('weener.pcId', id);
+    }
+  } catch {}
+  return id;
+}
+
+let cloudNs: any = null;
+async function openCloud(): Promise<any> {
+  if (cloudNs) return cloudNs;
+  try {
+    const f = (window as any).cloudStorage;
+    cloudNs = typeof f === 'function' ? await f(1) : null;
+  } catch {
+    cloudNs = null;
+  }
+  return cloudNs;
+}
+type Stored = { v: 1; pcs: Record<string, { t: number; ids: Record<string, number> }> };
+function stored(): Stored {
+  try {
+    const raw = cloudNs && cloudNs.Get(CLOUD_KEY);
+    const v = raw ? JSON.parse(raw) : null;
+    if (v && v.pcs && typeof v.pcs === 'object') return v;
+  } catch {}
+  return { v: 1, pcs: {} };
+}
+
+/** This PC's shortcut per AppName (weener's record, which the library sync keeps to this PC's ids). */
+let localIds = new Map<string, number>();
+/** Every id of a game on any of the person's PCs, by AppName; and the reverse. */
+let groups = new Map<string, Set<number>>();
+let appOf = new Map<number, string>();
+/** Other PCs' copies of games this PC has: left out of Steam's lists. */
+let twins = new Set<number>();
+/** When a pending removal was first seen (key collection|AppName). */
+const pendingSince = new Map<string, number>();
+
+function overview(id: number): any {
+  try {
+    return appStore.GetAppOverviewByAppID(id);
+  } catch {
+    return null;
+  }
+}
+
+async function loadLocal() {
+  const map: Record<string, any> = await call('shortcuts.get').catch(() => ({}));
+  const next = new Map<string, number>();
+  for (const [app, e] of Object.entries(map || {})) {
+    if (!e || e.removed || typeof e.appId !== 'number') continue;
+    if (isLocalApp(overview(e.appId))) next.set(app, e.appId);
+  }
+  localIds = next;
+}
+
+/** This PC's ids into the cloud list (when they changed, or once a week); keeps the 16 newest PCs. */
+async function publish() {
+  const c = await openCloud();
+  const me = pcId();
+  if (!c || !me || !localIds.size) return;
+  const all = stored();
+  const mine = Object.fromEntries([...localIds.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+  const now = Math.floor(Date.now() / 1000);
+  const had = all.pcs[me];
+  if (had && JSON.stringify(had.ids) === JSON.stringify(mine) && now - had.t < 7 * 86400) return;
+  all.pcs[me] = { t: now, ids: mine };
+  all.pcs = Object.fromEntries(Object.entries(all.pcs).sort((a, b) => b[1].t - a[1].t).slice(0, 16));
+  try {
+    await c.StoreObject(CLOUD_KEY, all);
+  } catch (e) {
+    console.warn("[weener] couldn't save this PC's game ids in Steam's cloud storage", e);
+  }
+}
+
+/** Groups from the cloud list, this PC, and (for PCs not in the list yet) other PCs' shortcuts named like this PC's games. */
+function rebuild() {
+  const g = new Map<string, Set<number>>();
+  const add = (app: string, id: number) => {
+    if (!(id > 0)) return;
+    if (!g.has(app)) g.set(app, new Set());
+    g.get(app)!.add(id);
+  };
+  for (const [app, id] of localIds) add(app, id);
+  for (const pc of Object.values(stored().pcs)) for (const [app, id] of Object.entries(pc.ids || {})) if (typeof id === 'number') add(app, id);
+  // Groups (collections, art) come only from the cloud list and this PC: a name alone is no proof
+  // that another PC's shortcut is weener's (review 2026-12-16: a person's own shortcut of the same
+  // name would have been mirrored into collections and given this PC's art).
+  groups = g;
+  appOf = new Map();
+  for (const [app, ids] of g) for (const id of ids) appOf.set(id, app);
+  const t = new Set<number>();
+  for (const [app, ids] of g) {
+    if (!localIds.has(app)) continue;
+    for (const id of ids) if (id !== localIds.get(app)) t.add(id);
+  }
+  // Only hidden by name: another PC's shortcut named like one of this PC's weener games (an older
+  // weener there that keeps no list), so the library still shows one row per game.
+  const byTitle = new Set<string>();
+  for (const [, id] of localIds) {
+    const o = overview(id);
+    if (o && o.display_name) byTitle.add(o.display_name);
+  }
+  for (const o of appStore.allApps || []) {
+    if (!o || o.app_type !== SHORTCUT || isLocalApp(o) || appOf.has(o.appid)) continue;
+    if (byTitle.has(o.display_name)) t.add(o.appid);
+  }
+  twins = t;
+}
+
+/** Steam's flag that keeps a game out of its lists, for other PCs' copies (set again on each update: Steam replaces overviews). */
+function markTwins(apps: any[]): any[] {
+  const changed: any[] = [];
+  for (const o of apps) {
+    if (!o || o.app_type !== SHORTCUT || isLocalApp(o)) continue;
+    const hide = twins.has(o.appid);
+    if (hide && o.visible_in_game_list !== false) {
+      o.__weenerTwin = true;
+      o.visible_in_game_list = false;
+      changed.push(o);
+    } else if (!hide && o.__weenerTwin) {
+      o.__weenerTwin = false;
+      o.visible_in_game_list = true;
+      changed.push(o);
+    }
+  }
+  return changed;
+}
+function markAll() {
+  const changed = markTwins(appStore.allApps || []);
+  // Steam's lists recompute on its own overview-change call
+  if (changed.length) {
+    try {
+      collectionStore.OnAppOverviewChange(changed, []);
+    } catch {}
+  }
+}
+
+/**
+ * Other PCs' copies get this PC's pictures under their ids, so Steam's stream screen for one shows the
+ * game (user, 2026-12-15: the stream showed no picture). Once per copy and session; epicd copies only
+ * where that id has no picture of that kind.
+ */
+const mirroredArt = new Set<number>();
+/** Pairs epicd had nothing to copy for (no art here yet): tried again after 5 minutes. */
+const artTried = new Map<number, number>();
+async function mirrorArt() {
+  let acct = '';
+  try {
+    acct = String(BigInt((window as any).App.m_CurrentUser.strSteamID) - 76561197960265728n);
+  } catch {}
+  if (!acct) return;
+  const pairs: [number, number][] = [];
+  for (const [app, ids] of groups) {
+    const mine = localIds.get(app);
+    if (mine === undefined) continue;
+    for (const id of ids) if (id !== mine && !mirroredArt.has(id) && Date.now() - (artTried.get(id) || 0) > 5 * 60 * 1000) pairs.push([mine, id]);
+  }
+  if (!pairs.length) return;
+  const r: any = await call('art.mirror', { steamAccount: acct, pairs }).catch(() => null);
+  // done: ids that now have every kind this PC has (epicd says which); the rest wait and are tried again
+  const done = new Set<number>(r && Array.isArray(r.complete) ? r.complete : []);
+  for (const [, id] of pairs) {
+    if (done.has(id)) mirroredArt.add(id);
+    else artTried.set(id, Date.now());
+  }
+  if (r && r.copied) acrossPcsStatus.artCopied = (acrossPcsStatus.artCopied || 0) + r.copied;
+}
+
+// ---- Collections ---------------------------------------------------------------------------------
+
+/** Each collection's ids of weener games last time, to tell a removal from an id not added yet. */
+const SNAP_KEY = 'weener.collectionGroups';
+function readSnap(): Record<string, number[]> {
+  try {
+    return JSON.parse((window as any).localStorage.getItem(SNAP_KEY) || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+/** Removals seen once wait for a second look (a collection still syncing from the cloud isn't a removal). */
+let pendingRemovals = new Set<string>();
+
+function members(c: any): Set<number> | null {
+  const s = c && (c.apps || c.m_setApps);
+  if (s && typeof s.has === 'function') return s as Set<number>;
+  const a = c && c.allApps;
+  return Array.isArray(a) ? new Set(a.map((o: any) => o.appid)) : null;
+}
+
+function collections(): any[] {
+  const out: any[] = [];
+  try {
+    for (const c of collectionStore.collectionsFromStorage.values()) if (String(c.id).startsWith('uc-') && !c.bIsDynamic) out.push(c);
+    for (const id of ['favorite', 'hidden']) {
+      const c = collectionStore.GetCollection(id);
+      if (c) out.push(c);
+    }
+  } catch {}
+  return out;
+}
+
+function apply(c: any, ids: number[], add: boolean) {
+  const known = ids.filter((id) => !!overview(id));
+  if (!known.length) return;
+  if (c.id === 'favorite') collectionStore.SetAppsAsFavorite(known, add);
+  else if (c.id === 'hidden') collectionStore.SetAppsAsHidden(known, add);
+  else {
+    collectionStore.AddOrRemoveApp(known, add, c.id);
+    void Promise.resolve(c.Save && c.Save()).catch(() => {});
+  }
+}
+
+export const acrossPcsStatus: any = { groups: 0, twins: 0, added: 0, removed: 0, last: 0 };
+
+function mirror() {
+  const snap = readSnap();
+  const next: Record<string, number[]> = {};
+  const seen = new Set<string>();
+  for (const c of collections()) {
+    const m = members(c);
+    if (!m) continue;
+    const before = new Set(snap[c.id] || []);
+    const kept: number[] = [];
+    for (const [app, ids] of groups) {
+      if (ids.size < 2) {
+        for (const id of ids) if (m.has(id)) kept.push(id);
+        continue;
+      }
+      const list = [...ids];
+      const inNow = list.filter((id) => m.has(id));
+      // Gone only if Steam still has the game: an id whose game is missing here (that PC off, its
+      // shortcut re-made, loading late) says nothing about the collection (review 2026-12-16: that
+      // removed this PC's own copy from Favorites).
+      const unknown = list.filter((id) => before.has(id) && !m.has(id) && !overview(id));
+      const gone = list.filter((id) => before.has(id) && !m.has(id) && !!overview(id));
+      const key = c.id + '|' + app;
+      if (gone.length && inNow.length) {
+        // removed on some PC: removed everywhere, once still so 10 s or more after it was first seen
+        seen.add(key);
+        const since = pendingSince.get(key);
+        if (since === undefined) pendingSince.set(key, Date.now());
+        if (pendingRemovals.has(key) && since !== undefined && Date.now() - since >= 10000) {
+          apply(c, inNow, false);
+          acrossPcsStatus.removed++;
+          pendingSince.delete(key);
+          continue;
+        }
+        kept.push(...inNow, ...gone, ...unknown); // (the snapshot keeps them until it's sure)
+        continue;
+      }
+      kept.push(...unknown);
+      if (inNow.length && inNow.length < list.length) {
+        const missing = list.filter((id) => !m.has(id) && overview(id));
+        if (missing.length) {
+          apply(c, missing, true);
+          acrossPcsStatus.added++;
+          kept.push(...missing);
+        }
+      }
+      kept.push(...inNow);
+    }
+    next[c.id] = [...new Set(kept)];
+  }
+  pendingRemovals = seen;
+  for (const k of [...pendingSince.keys()]) if (!seen.has(k)) pendingSince.delete(k);
+  try {
+    (window as any).localStorage.setItem(SNAP_KEY, JSON.stringify(next));
+  } catch {}
+}
+
+let running = false;
+async function pass() {
+  if (running) return;
+  running = true;
+  try {
+    await loadLocal();
+    await publish();
+    rebuild();
+    markAll();
+    await mirrorArt();
+    // collections only once Steam has them (from its cloud) and this PC's games are known
+    if (localIds.size && collectionStore.collectionsFromStorage && collectionStore.collectionsFromStorage.size) mirror();
+    acrossPcsStatus.groups = [...groups.values()].filter((s) => s.size > 1).length;
+    acrossPcsStatus.twins = twins.size;
+    acrossPcsStatus.last = Date.now();
+  } catch (e) {
+    console.warn('[weener] across PCs', e);
+  } finally {
+    running = false;
+  }
+}
+
+let started = false;
+export function startAcrossPcs() {
+  if (started) return;
+  started = true;
+  beforeAppOverviewChanges((apps) => markTwins(apps));
+  let t: any = null;
+  const soon = () => {
+    clearTimeout(t);
+    t = setTimeout(() => void pass(), 2000);
+  };
+  onAppOverviewChanges(soon);
+  void openCloud().then((c) => {
+    try {
+      c && typeof c.RegisterForChangeNotifications === 'function' && c.RegisterForChangeNotifications(soon);
+    } catch {}
+  });
+  // the first pass after Steam's start has settled (collections from the cloud), then every 15 s
+  setTimeout(() => void pass(), 20000);
+  setInterval(() => void pass(), 15000);
+}

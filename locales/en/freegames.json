@@ -1,0 +1,142 @@
+{
+  "claimer": {
+    "label": "Claim free games automatically (add-on)",
+    "description": "An optional add-on adds Epic's free games to every signed-in Epic account, and Steam's free-to-keep games to your Steam account, as soon as they're out. It isn't part of weener's open source: turning this on downloads it from weener's server, and weener runs it only with weener's signature. It waits while you play or the PC is busy, and leaves a captcha or an age check to you. Only free orders are completed; payment details are never touched."
+  },
+  "claim": {
+    "now": "Claim now",
+    "claiming": "Claiming…"
+  },
+  "headline": {
+    "off": "The free games claimer is off",
+    "getting": "Getting the free games claimer…",
+    "error": "The free games claimer isn't working: {error}",
+    "unknownError": "unknown error",
+    "starting": "Starting the free games claimer…",
+    "claiming": "Claiming…",
+    "waiting": "Waiting: {reason}",
+    "checking": "Checking…",
+    "toGo_one": "{count} claim to go",
+    "toGo_other": "{count} claims to go",
+    "needYou_one": "{count} needs you",
+    "needYou_other": "{count} need you",
+    "join": "{first}, {second}",
+    "needYouBelow_one": "{count} claim needs you (below)",
+    "needYouBelow_other": "{count} claims need you (below)",
+    "allClaimed": "Every free game is claimed",
+    "nothing": "Nothing to claim right now"
+  },
+  "status": {
+    "lastChecked": "Last checked {time}",
+    "nextCheck": "next check {time}",
+    "waiting": "weener claims once you stop playing and the PC is idle, or now with Claim now.",
+    "oneAtATime": "Accounts are claimed one at a time, a few minutes apart.",
+    "addonVersion": "Claimer add-on {version}."
+  },
+  "time": {
+    "justNow": "just now",
+    "lessThanMinute": "under a minute",
+    "in": "in {time}",
+    "ago": "{time} ago",
+    "minutes": "{count} min",
+    "hours": "{count} h",
+    "days_one": "{count} day",
+    "days_other": "{count} days",
+    "left": "{time} left",
+    "leftNormally": "{time} left · normally {price}"
+  },
+  "state": {
+    "notClaimedYet": "Not claimed yet",
+    "offForAccount": "Off for this account",
+    "claimed": "Claimed",
+    "inLibrary": "In library",
+    "unavailable": "Not available for this account",
+    "needsSignIn": "Needs a store sign-in",
+    "needsYou": "Needs you: {detail}",
+    "needsYouOpen": "Needs you: open it to finish",
+    "failed": "Didn’t work, weener tries again later"
+  },
+  "now": {
+    "heading": "Free now",
+    "loading": "Loading the giveaways…",
+    "nothing": "Nothing is free right now",
+    "nextStarts": "The next giveaway starts {time}.",
+    "freeUntil": "Free until {date}",
+    "finishFor": "Finish for {name}"
+  },
+  "steam": {
+    "freeToKeep": "Steam · free to keep",
+    "freeToKeepNormally": "Steam · free to keep · normally {price}",
+    "off": "Off for Steam"
+  },
+  "upcoming": {
+    "heading": "Coming up",
+    "range": "Free from {from} ({relative}) to {to}",
+    "willClaim": "weener claims it once it starts."
+  },
+  "finishing": {
+    "label": "Finishing {game} as {account}",
+    "description": "When you're done in Steam's browser, weener checks the game again.",
+    "descriptionBack": "When you're done in Steam's browser, switch back to {name}; weener checks the game again.",
+    "switchBack": "Switch back to {name}"
+  },
+  "storeSignIn": {
+    "label": "{name} needs one sign-in to the Epic Games Store",
+    "description": "weener switches to this account, opens Epic's store sign-in, and switches back once you're signed in. After that it claims for this account by itself.",
+    "button": "Sign in for {name}",
+    "waiting": "Waiting for the sign-in…"
+  },
+  "accounts": {
+    "heading": "Accounts",
+    "claimFor": "Claim for {name}",
+    "needsStore": "Epic account · needs one sign-in to the Epic Games Store first (above)",
+    "active": "Epic account · active",
+    "background": "Epic account · claimed in the background with this account's own store sign-in",
+    "noneLabel": "No Epic account is signed in",
+    "noneDescription": "Add one on weener's page; its free games are claimed from then on.",
+    "steamLabel": "Claim Steam's free-to-keep games",
+    "steamDescription": "For the Steam account you're signed in to. Never free weekends or free-to-play games."
+  },
+  "hide": {
+    "heading": "Hiding free games",
+    "slopLabel": "Hide low-quality free games",
+    "slopDescription": "Free Epic games you never installed or played are hidden in Steam's library when their score is low: Steam's reviews, critics (OpenCritic), Epic's player rating, whether the game is on Steam, and its normal price. Games you bought are never hidden. Hidden games go into Steam's {hidden} collection; turning this off shows them again.",
+    "unplayedLabel": "Hide free games you've never played",
+    "unplayedDescription": "Free Epic games (claimed or $0, bought by none of your accounts) with no play time that aren't installed go into Steam's {hidden} collection, whatever their score. A game comes back once you install or play it, and one you unhide stays shown. Turning this off shows them all again.",
+    "unplayedCount_one": "{count} never-played free game hidden",
+    "unplayedCount_other": "{count} never-played free games hidden",
+    "unplayedCountDescription": "In Steam's {hidden} collection (Library → {hidden}). Show them all again by turning the switch off.",
+    "showList": "Show list",
+    "hideList": "Hide list",
+    "neverPlayed": "Never played · hidden by weener",
+    "unhide": "Unhide",
+    "needsLabel": "Some games wait for an account's order history",
+    "needsDescription": "weener hides only games no signed-in account bought, so a game waits until the order history of every account that owns it is read. Still missing: {names} (the sign-in above reads it).",
+    "needsDescriptionSignIn": "weener hides only games no signed-in account bought, so a game waits until the order history of every account that owns it is read. Still missing: {names} (one sign-in to the Epic Games Store for that account).",
+    "scored_one": "{count} free game scored",
+    "scored_other": "{count} free games scored",
+    "scoredSummary": "{hide} below the line (60 of 100) · {keep} kept · {unknown} without enough to go on (never hidden)",
+    "showScores": "Show scores",
+    "hideScores": "Hide scores",
+    "hiddenBy": "Hidden by weener",
+    "score": "score {score}",
+    "tagLow": "Low score, not hidden (you unhid it, or it waits for an order history)",
+    "tagKept": "Kept",
+    "tagUnknown": "Not enough to go on"
+  },
+  "signal": {
+    "steam": "Steam {what}",
+    "epic": "Epic rating {what}",
+    "price": "normally {what}"
+  },
+  "art": {
+    "open": "Open in your library"
+  },
+  "notes": {
+    "label": "Free game claimed",
+    "untitled": "A free game",
+    "epic": "Added to {account} on the Epic Games Store",
+    "epicAnon": "Added to your Epic account on the Epic Games Store",
+    "steam": "Added to your Steam library"
+  }
+}

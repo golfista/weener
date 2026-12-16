@@ -1,0 +1,13 @@
+{
+  "valve": "Valve's rating of this game's Steam version. The Epic version itself has not been tested by Valve.",
+  "protondb": "Rated {tier} by ProtonDB players, not by Valve.",
+  "protondb_tweaks": "Rated {tier} by ProtonDB players, not by Valve. It runs, but may need tweaks.",
+  "protondb_borked": "Rated {tier} by ProtonDB players, not by Valve. It does not run.",
+  "tier": {
+    "platinum": "Platinum",
+    "gold": "Gold",
+    "silver": "Silver",
+    "bronze": "Bronze",
+    "borked": "Borked"
+  }
+}

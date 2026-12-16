@@ -270,7 +270,7 @@ fn publisher_start(state: Arc<State>) {
 fn publisher_session(state: &State) -> Result<(), String> {
     let (me, cfg) = {
         let a = state.accounts.lock().unwrap();
-        let act = a.active().ok_or("no Epic account")?;
+        let act = a.active().ok_or_else(|| crate::msg::err("noAccount", json!({}), "no Epic account"))?;
         (act.id.clone(), a.config_dir(&act.id))
     };
     if CACHE.lock().unwrap().is_none() {
@@ -587,7 +587,7 @@ fn now_ms() -> u128 {
 
 /// Sends a DM to an Epic friend through Epic's chat service.
 pub fn send_dm(friend: &str, text: &str) -> Result<(), String> {
-    let (me, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
+    let (me, token) = SEND.lock().unwrap().clone().ok_or_else(|| crate::msg::err("notConnected", json!({}), "Not connected to Epic yet"))?;
     let (key, jwt) = chat_key_for(&me)?;
     let a = agent();
     let conv = dm_conversation(&a, &token, &me, friend)?;
@@ -677,7 +677,7 @@ fn chat_text(b64: &str) -> Option<String> {
 
 /// Sends a message to your current Epic party's chat (conversation `ep-<party id>`, as Fortnite).
 pub fn send_party(party: &str, members: &[String], text: &str) -> Result<(), String> {
-    let (me, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
+    let (me, token) = SEND.lock().unwrap().clone().ok_or_else(|| crate::msg::err("notConnected", json!({}), "Not connected to Epic yet"))?;
     let (key, jwt) = chat_key_for(&me)?;
     let mut to: Vec<String> = members.iter().filter(|m| **m != me).cloned().collect();
     to.push(me.clone());
@@ -842,7 +842,7 @@ static PARTY_CONNS: std::sync::Mutex<Option<(String, String)>> = std::sync::Mute
 /// An Epic account's display name (EOS account service, EOS token): for people who aren't your
 /// Epic friends (e.g. a message from your own other account).
 pub fn display_name(id: &str) -> Result<String, String> {
-    let (_, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
+    let (_, token) = SEND.lock().unwrap().clone().ok_or_else(|| crate::msg::err("notConnected", json!({}), "Not connected to Epic yet"))?;
     let v = read("display name", agent().get(&format!("https://api.epicgames.dev/epic/id/v2/accounts?accountId={id}")).header("Authorization", &format!("Bearer {token}")).call())?;
     v.as_array()
         .and_then(|a| a.first())
@@ -865,8 +865,8 @@ pub fn invite_to_party(friend: &str) -> Result<(), String> {
 
 /// Creates a party for you (EOS party service, EOS token): create, then connect.
 fn create_party() -> Result<String, String> {
-    let (me, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
-    let (public, private) = PARTY_CONNS.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
+    let (me, token) = SEND.lock().unwrap().clone().ok_or_else(|| crate::msg::err("notConnected", json!({}), "Not connected to Epic yet"))?;
+    let (public, private) = PARTY_CONNS.lock().unwrap().clone().ok_or_else(|| crate::msg::err("notConnected", json!({}), "Not connected to Epic yet"))?;
     let a = agent();
     let v = read(
         "party create",
@@ -891,7 +891,7 @@ fn create_party() -> Result<String, String> {
 }
 
 fn send_party_invite(friend: &str) -> Result<(), String> {
-    let (me, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
+    let (me, token) = SEND.lock().unwrap().clone().ok_or_else(|| crate::msg::err("notConnected", json!({}), "Not connected to Epic yet"))?;
     read(
         "party invite",
         agent()
@@ -905,7 +905,7 @@ fn send_party_invite(friend: &str) -> Result<(), String> {
 
 /// Asks to join an Epic friend's party (EOS party service, EOS token; Fortnite's "Ask to join party").
 pub fn request_to_join(friend: &str) -> Result<(), String> {
-    let (me, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
+    let (me, token) = SEND.lock().unwrap().clone().ok_or_else(|| crate::msg::err("notConnected", json!({}), "Not connected to Epic yet"))?;
     read(
         "party join request",
         agent()
@@ -934,8 +934,8 @@ pub fn join_party(party: &str) -> Result<(), String> {
         return Err("not an Epic party id".into());
     }
     INVITES.lock().unwrap().retain(|x| x["partyId"].as_str() != Some(party));
-    let (me, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
-    let (public, private) = PARTY_CONNS.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
+    let (me, token) = SEND.lock().unwrap().clone().ok_or_else(|| crate::msg::err("notConnected", json!({}), "Not connected to Epic yet"))?;
+    let (public, private) = PARTY_CONNS.lock().unwrap().clone().ok_or_else(|| crate::msg::err("notConnected", json!({}), "Not connected to Epic yet"))?;
     let a = agent();
     read(
         "party join",
@@ -960,8 +960,8 @@ pub fn join_party(party: &str) -> Result<(), String> {
 /// which needs a Fortnite sign-in; weener doesn't (CLAUDE.md 1.5): a running Fortnite follows the EOS
 /// party. A party already gone counts as left.
 pub fn leave_party() -> Result<(), String> {
-    let party = crate::social::current_party_id().ok_or("You're not in a party")?;
-    let (me, token) = SEND.lock().unwrap().clone().ok_or("Not connected to Epic yet")?;
+    let party = crate::social::current_party_id().ok_or_else(|| crate::msg::err("notInParty", json!({}), "You're not in a party"))?;
+    let (me, token) = SEND.lock().unwrap().clone().ok_or_else(|| crate::msg::err("notConnected", json!({}), "Not connected to Epic yet"))?;
     let r = read("party leave", agent().delete(&format!("https://api.epicgames.dev/epic/party/internal/v2/parties/{party}/members/{me}")).header("Authorization", &format!("Bearer {token}")).call());
     if let Err(e) = r {
         if !e.contains("party_not_found") && !e.contains("member_not_found") {
@@ -1218,7 +1218,7 @@ fn decode_chat_body(b64: &str) -> String {
 fn session(state: &State) -> Result<(), String> {
     let (me, cfg) = {
         let a = state.accounts.lock().unwrap();
-        let act = a.active().ok_or("no Epic account")?;
+        let act = a.active().ok_or_else(|| crate::msg::err("noAccount", json!({}), "no Epic account"))?;
         (act.id.clone(), a.config_dir(&act.id))
     };
     // legendary renews its login on any call; only needed when it's close to expiring (running it on

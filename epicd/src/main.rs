@@ -28,6 +28,7 @@ mod launch;
 mod legendary;
 mod libscan;
 mod links;
+mod msg;
 mod news;
 mod orphans;
 mod played;
@@ -100,6 +101,14 @@ const IPC_BINDING: &str = "__weener_ipc";
 const SHARED_JS_CONTEXT: &str = "SharedJSContext";
 
 pub static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// When this epicd started: the start-up lines say how many ms after it they happened (the log's
+/// whole seconds can't show what weener adds to Steam's start).
+static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// Milliseconds since this epicd started.
+fn since_start() -> u128 {
+    STARTED.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
+}
 /// weener's UI said hello since the last injection.
 pub static UI_HELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -254,7 +263,8 @@ fn main() {
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
         let lib: serde_json::Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        for dir in std::fs::read_dir(steam.join("userdata")).into_iter().flatten().flatten() {
+        // (no preset ids any more: Steam's own, presetid::ENABLED)
+        for dir in std::fs::read_dir(steam.join("userdata")).into_iter().flatten().flatten().filter(|_| presetid::ENABLED) {
             let Ok(b) = std::fs::read(dir.path().join("config").join("shortcuts.vdf")) else { continue };
             let Ok(top) = shortcutsvdf::parse(&b) else { continue };
             let ids: Vec<u32> = shortcutsvdf::entries(&top).iter().map(|e| e.0).collect();
@@ -450,6 +460,7 @@ fn main() {
     let weener_dir = args.steam_dir.join("weener");
     let _ = std::fs::create_dir_all(weener_dir.join("logs"));
     let _ = LOG_PATH.set(weener_dir.join("logs").join("epicd.log"));
+    let _ = STARTED.set(std::time::Instant::now());
     log(&format!("epicd {} ({VERSION}) started (pid {}, webhelper pid {})", version_label(), std::process::id(), args.webhelper_pid));
 
     // Self-update (update.rs): roll back a new version that keeps failing, put a downloaded
@@ -497,14 +508,8 @@ fn main() {
         log("relaying Millennium's CDP client");
     }
 
-    update::start_checker(update_paths(), VERSION, dev_mode);
-    if dev_mode {
-        dev::serve(cdp.clone());
-        log("dev control pipe enabled: \\\\.\\pipe\\weener-dev");
-    }
     let mut ui = UiSource::new(&weener_dir, dev_mode);
-    let state = Arc::new(state::State::new(cdp.clone(), weener_dir.clone(), args.webhelper_pid));
-    egl::init(&state.data_dir);
+    log(&format!("UI bundle read (+{} ms)", since_start()));
     // The pipe outlives epicd (steam.exe holds it), so a previous epicd's session is still
     // attached on this connection, with its injected script. Detach it first.
     let session_file = weener_dir.join("data").join("cdp-session.txt");
@@ -513,6 +518,27 @@ fn main() {
             let _ = cdp.call("Target.detachFromTarget", json!({ "sessionId": s }), None);
         }
     }
+    // Steam's UI first, everything else after (user, 2026-12-16: "do everything to make boot faster"):
+    // the sooner the bundle is in, the likelier it runs before Steam's own code, so regular Steam
+    // (webpack) needn't be reloaded once (~0.6 s on the second PC's desktop start). The rest of
+    // epicd's start (network, Epic sign-ins, files) used to come before this and took up to a second.
+    // The UI document is attached the moment Steam's browser announces it (attach_on_create);
+    // with Millennium sharing the pipe, or when that doesn't work out, the usual attach.
+    let early = if args.guest.is_none() { attach_on_create(&cdp, &events, &ui.source) } else { None };
+    let mut first = early.or_else(|| {
+        attach_shared_js_context(&cdp).map(|s| {
+            let id = inject(&cdp, &s, &ui.source);
+            (s, id)
+        })
+    });
+
+    update::start_checker(update_paths(), VERSION, dev_mode);
+    if dev_mode {
+        dev::serve(cdp.clone());
+        log("dev control pipe enabled: \\\\.\\pipe\\weener-dev");
+    }
+    let state = Arc::new(state::State::new(cdp.clone(), weener_dir.clone(), args.webhelper_pid));
+    egl::init(&state.data_dir);
     log(&format!("legendary {}", if state.legendary.available() { "found" } else { "missing" }));
     // weener can't work without writing its data folder (settings, launch steps, art); say so loudly
     {
@@ -546,15 +572,21 @@ fn main() {
     eos::start(state.clone());
 
     loop {
-        let Some(session) = attach_shared_js_context(&cdp) else {
-            log("CDP pipe closed; exiting");
-            spawn_preset_ids_on_exit();
-            return;
+        let (session, mut script_id) = match first.take() {
+            Some(f) => f,
+            None => {
+                let Some(session) = attach_shared_js_context(&cdp) else {
+                    log("CDP pipe closed; exiting");
+                    spawn_preset_ids_on_exit();
+                    return;
+                };
+                let id = inject(&cdp, &session, &ui.source);
+                (session, id)
+            }
         };
         *state.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
         update::mark_healthy(&update_paths(), VERSION);
         let _ = crate::sys::write_atomic(&session_file, &session);
-        let mut script_id = inject(&cdp, &session, &ui.source);
         // Bring the library up to date on every attach (owned games, installs, launcher installs).
         rpc::refresh_library_async(state.clone());
         rpc::start_refresh_timer(state.clone());
@@ -640,14 +672,14 @@ fn attach_shared_js_context(cdp: &Cdp) -> Option<String> {
                     match cdp.call("Target.attachToTarget", json!({ "targetId": id, "flatten": true }), None) {
                         Ok(r) => {
                             if let Some(s) = r["sessionId"].as_str() {
-                                log(&format!("attached to SharedJSContext (session {s})"));
+                                log(&format!("attached to SharedJSContext (session {s}, +{} ms)", since_start()));
                                 return Some(s.to_string());
                             }
                         }
                         Err(e) => log(&format!("attach failed: {e}")),
                     }
                 } else if !announced {
-                    log("waiting for SharedJSContext");
+                    log(&format!("waiting for SharedJSContext (+{} ms)", since_start()));
                     announced = true;
                 }
             }
@@ -676,23 +708,40 @@ fn inject(cdp: &Cdp, session: &str, bundle: &str) -> Option<String> {
     } else {
         bundle
     };
-    for (method, params) in [("Runtime.enable", json!({})), ("Page.enable", json!({})), ("Runtime.addBinding", json!({ "name": IPC_BINDING }))] {
-        if let Err(e) = cdp.call(method, params, Some(session)) {
-            log(&format!("{method} failed: {e}"));
-        }
+    // In one go: at a fresh start they have to be in before Steam's UI document commits (second PC:
+    // one request at a time missed it by 70–200 ms, 2026-12-16). Runtime.enable before the binding: a
+    // binding added before it, while the target was still its first blank page, was missing in
+    // Steam's document once (second PC, 2026-12-16: the UI had no way to epicd for that start).
+    let r = cdp.call_batch(
+        &[
+            ("Runtime.enable", json!({})),
+            ("Runtime.addBinding", json!({ "name": IPC_BINDING })),
+            ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": bundle })),
+            ("Page.enable", json!({})),
+        ],
+        session,
+        Duration::from_secs(15),
+    );
+    for e in r.iter().filter_map(|x| x.as_ref().err()) {
+        log(e);
     }
-    let script_id = match cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": bundle }), Some(session)) {
-        Ok(r) => r["identifier"].as_str().map(str::to_string),
-        Err(e) => {
-            log(&format!("addScriptToEvaluateOnNewDocument failed: {e}"));
-            None
-        }
-    };
+    let mut script_id = r.get(2).and_then(|x| x.as_ref().ok()).and_then(|v| v["identifier"].as_str()).map(str::to_string);
+    if script_id.is_none() {
+        // (e.g. a Page domain that wants enabling first: Page.enable came after it)
+        script_id = match cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": bundle }), Some(session)) {
+            Ok(r) => r["identifier"].as_str().map(str::to_string),
+            Err(e) => {
+                log(&format!("addScriptToEvaluateOnNewDocument failed: {e}"));
+                None
+            }
+        };
+    }
+    log(&format!("binding and UI bundle registered (+{} ms)", since_start()));
 
     // `webpack`: Steam's stable client (a webpack build) has already run its runtime in this document.
     // weener has to see its modules being run (ui/src/steam/modules.ts), so like a late attach the UI
     // is reloaded once and the bundle runs at document start (stable Steam, second PC, 2026-12-12).
-    let probe = "JSON.stringify({ ui: !!(window.__weener && window.__weener.readyAt), main: !!(window.g_PopupManager && g_PopupManager.GetExistingPopup('SP Desktop_uid0')), webpack: !!(window.webpackChunksteamui && window.webpackChunksteamui.push !== Array.prototype.push) })";
+    let probe = "JSON.stringify({ ui: !!(window.__weener && window.__weener.bootedAt), main: !!(window.g_PopupManager && g_PopupManager.GetExistingPopup('SP Desktop_uid0')), webpack: !!(window.webpackChunksteamui && window.webpackChunksteamui.push !== Array.prototype.push) })";
     let state = cdp
         .call("Runtime.evaluate", json!({ "expression": probe, "returnByValue": true }), Some(session))
         .ok()
@@ -701,13 +750,17 @@ fn inject(cdp: &Cdp, session: &str, bundle: &str) -> Option<String> {
     let (ui_loaded, main_window, webpack_ran) = (state["ui"] == json!(true), state["main"] == json!(true), state["webpack"] == json!(true));
 
     if ui_loaded {
-        log("UI bundle already running in this document");
+        log(&format!("UI bundle already running in this document (+{} ms)", since_start()));
     } else if main_window || webpack_ran {
-        log(if main_window {
-            "Steam's main window already exists: reloading Steam's UI once so weener loads first"
-        } else {
-            "Steam's webpack UI already started: reloading Steam's UI once so weener loads first"
-        });
+        log(&format!(
+            "{} (+{} ms)",
+            if main_window {
+                "Steam's main window already exists: reloading Steam's UI once so weener loads first"
+            } else {
+                "Steam's webpack UI already started: reloading Steam's UI once so weener loads first"
+            },
+            since_start()
+        ));
         if let Err(e) = cdp.call("Page.reload", json!({}), Some(session)) {
             log(&format!("Page.reload failed: {e}"));
         }
@@ -715,21 +768,131 @@ fn inject(cdp: &Cdp, session: &str, bundle: &str) -> Option<String> {
         match cdp.call("Runtime.evaluate", json!({ "expression": bundle }), Some(session)) {
             Ok(r) if r.get("exceptionDetails").is_some() => log(&format!("UI bundle threw: {}", r["exceptionDetails"])),
             Ok(_) => {
-                log("UI bundle injected before Steam's main window");
-                // A UI that never says hello (0.10.05 on a friend's PC, 2026-12-12): said in the log.
-                UI_HELLO.store(false, std::sync::atomic::Ordering::SeqCst);
-                std::thread::spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_secs(75));
-                    if !UI_HELLO.load(std::sync::atomic::Ordering::SeqCst) {
-                        log("PROBLEM: weener's UI didn't start within 75 s (no hello); see \"UI error\" lines above");
-                        crash::ask_and_report("ui-no-start", "weener's UI didn't start within 75 s (no hello)");
-                    }
-                });
+                log(&format!("UI bundle injected before Steam's main window (+{} ms)", since_start()));
+                watch_hello();
             }
             Err(e) => log(&format!("Runtime.evaluate failed: {e}")),
         }
     }
+    // The binding has to be in the document Steam runs (see above): added again when it isn't.
+    let has_binding = cdp
+        .call("Runtime.evaluate", json!({ "expression": format!("typeof window.{IPC_BINDING}"), "returnByValue": true }), Some(session))
+        .ok()
+        .map(|r| r["result"]["value"] == json!("function"));
+    if has_binding == Some(false) {
+        log("the UI's way to epicd was missing in Steam's document; adding it again");
+        let _ = cdp.call("Runtime.addBinding", json!({ "name": IPC_BINDING }), Some(session));
+    }
     script_id
+}
+
+/// A UI that never says hello (0.10.05 on a friend's PC, 2026-12-12): said in the log.
+fn watch_hello() {
+    UI_HELLO.store(false, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(75));
+        if !UI_HELLO.load(std::sync::atomic::Ordering::SeqCst) {
+            log("PROBLEM: weener's UI didn't start within 75 s (no hello); see \"UI error\" lines above");
+            crash::ask_and_report("ui-no-start", "weener's UI didn't start within 75 s (no hello)");
+        }
+    });
+}
+
+/// Could this new target be Steam's UI document (SharedJSContext)? It is a page of its own (no
+/// opener: Steam's windows are about:blank pages opened by it) on steamloopback.host, or not yet
+/// navigated. Checked again by its title once it runs (attach_on_create).
+fn ui_candidate(info: &Value) -> bool {
+    if info["title"] == SHARED_JS_CONTEXT {
+        return true;
+    }
+    let url = info["url"].as_str().unwrap_or("");
+    info["type"] == "page" && info["openerId"].as_str().unwrap_or("").is_empty() && (url.is_empty() || url == "about:blank" || url.starts_with("https://steamloopback.host/"))
+}
+
+/// Fresh Steam start (user, 2026-12-16: "do everything to make boot faster"). Steam's UI document is
+/// created ~0.2 s after the web helper starts and on regular Steam (webpack) has run Steam's code by
+/// ~0.3 s; polling every 500 ms attached at 0.6–0.8 s, so Steam's UI was reloaded once (second PC:
+/// ~0.6 s more to the desktop library). Steam's browser announces each new target
+/// (Target.setDiscoverTargets, which holds nothing back) and epicd attaches and injects the moment the
+/// UI document appears; inject() still reloads once when Steam's code got there first.
+/// Holding new targets at their start (Target.setAutoAttach with waitForDebuggerOnStart) was tried
+/// first: it froze regular Steam's start on the second PC every time (no login window, 2026-12-16),
+/// so it is not used. None: nothing found within 20 s, or not the UI document (the usual attach follows).
+fn attach_on_create(cdp: &Cdp, events: &std::sync::mpsc::Receiver<Value>, bundle: &str) -> Option<(String, Option<String>)> {
+    if LOG_PATH.get().and_then(|p| p.parent()).and_then(|p| p.parent()).is_some_and(|w| w.join("dev-noattach").exists() || w.join("dev-nowatch").exists()) {
+        return None;
+    }
+    if let Err(e) = cdp.call("Target.setDiscoverTargets", json!({ "discover": true }), None) {
+        log(&format!("watching for Steam's UI document isn't possible ({e}); attaching the usual way"));
+        return None;
+    }
+    log(&format!("watching for SharedJSContext (+{} ms)", since_start()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut found: Option<(String, String)> = None;
+    // Also looked for every 250 ms, in case the announcements don't come.
+    let mut next_look = std::time::Instant::now() + Duration::from_millis(250);
+    while found.is_none() && std::time::Instant::now() < deadline && !cdp.is_closed() {
+        let info = match events.recv_timeout(Duration::from_millis(50)) {
+            Ok(ev) if ev["method"] == "Target.targetCreated" || ev["method"] == "Target.targetInfoChanged" => ev["params"]["targetInfo"].clone(),
+            _ if std::time::Instant::now() >= next_look => {
+                next_look = std::time::Instant::now() + Duration::from_millis(250);
+                match cdp.call("Target.getTargets", json!({}), None) {
+                    Ok(t) => t["targetInfos"].as_array().and_then(|ts| ts.iter().find(|t| t["title"] == SHARED_JS_CONTEXT)).cloned().unwrap_or(Value::Null),
+                    Err(_) => Value::Null,
+                }
+            }
+            _ => continue,
+        };
+        let info = &info;
+        if !ui_candidate(info) {
+            continue;
+        }
+        let Some(id) = info["targetId"].as_str() else { continue };
+        match cdp.call("Target.attachToTarget", json!({ "targetId": id, "flatten": true }), None) {
+            Ok(r) => {
+                if let Some(s) = r["sessionId"].as_str() {
+                    log(&format!("attached to SharedJSContext as it appeared ({}, session {s}, +{} ms)", info["url"].as_str().filter(|u| !u.is_empty()).unwrap_or("no address yet"), since_start()));
+                    found = Some((s.to_string(), id.to_string()));
+                }
+            }
+            Err(e) => log(&format!("attach failed: {e}")),
+        }
+    }
+    let _ = cdp.call("Target.setDiscoverTargets", json!({ "discover": false }), None);
+    let Some((session, target_id)) = found else {
+        log("SharedJSContext wasn't announced within 20 s; attaching the usual way");
+        return None;
+    };
+    let script_id = inject(cdp, &session, bundle);
+    // Make sure it was Steam's UI document: its title says so once its page has loaded. Looked for
+    // up to 40 s (a slow first start after a Steam update); only if it never shows is the page
+    // attached first kept (review 2026-12-16: kept after 10 s, a wrong page was never left).
+    let until = std::time::Instant::now() + Duration::from_secs(40);
+    while std::time::Instant::now() < until && !cdp.is_closed() {
+        if let Ok(t) = cdp.call("Target.getTargets", json!({}), None) {
+            if let Some(ui) = t["targetInfos"].as_array().and_then(|ts| ts.iter().find(|t| t["title"] == SHARED_JS_CONTEXT)) {
+                if ui["targetId"].as_str() == Some(target_id.as_str()) {
+                    // The binding was added while this was still its first blank page: checked again
+                    // in Steam's own document now that it has loaded (review 2026-12-16).
+                    let ok = cdp
+                        .call("Runtime.evaluate", json!({ "expression": format!("typeof window.{IPC_BINDING}"), "returnByValue": true }), Some(&session))
+                        .ok()
+                        .map(|r| r["result"]["value"] == json!("function"));
+                    if ok == Some(false) {
+                        log("the UI's way to epicd was missing in Steam's document; adding it again");
+                        let _ = cdp.call("Runtime.addBinding", json!({ "name": IPC_BINDING }), Some(&session));
+                    }
+                    return Some((session, script_id));
+                }
+                log("the page attached first wasn't SharedJSContext; attaching the usual way");
+                let _ = cdp.call("Target.detachFromTarget", json!({ "sessionId": session }), None);
+                return None;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(if std::time::Instant::now() + Duration::from_secs(30) < until { 25 } else { 250 }));
+    }
+    log("no SharedJSContext title within 40 s; keeping the page attached first");
+    Some((session, script_id))
 }
 
 /// The UI bundle: embedded at build time, or in dev mode `weener\ui\weener.js` when present
@@ -845,7 +1008,7 @@ mod log_tests {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "0.12.3-alpha");
+        assert_eq!(super::version_label(), "0.12.4-alpha");
         assert_eq!(super::pids_from_tasklist("\"steam.exe\",\"1234\",\"Console\",\"1\",\"300,000 K\"\r\n\"steam.exe\",\"88\",\"Console\",\"1\",\"1 K\""), vec![1234, 88]);
         assert!(super::pids_from_tasklist("INFO: No tasks are running which match the specified criteria.").is_empty());
         assert_eq!(super::label_of("0.12.1-alpha"), "0.12.1-alpha");

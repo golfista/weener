@@ -5,6 +5,46 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.4-alpha, 16 december 2026
+
+### your epic games on all your pcs, like steam games
+- **steam's own game ids**: each pc keeps the id steam gives a game, so new games no longer wait for a steam restart
+  ("restart steam to finish syncing your game libraries" is gone). steam doesn't allow the same non-steam id on two pcs
+  of one steam account and kept renumbering one pc's games at every start, which lost their icons, play button and
+  the picture when streaming; a pc that had that keeps the ids steam gave it from now on.
+- **one row per game**: another pc's copy of a game you also have here is left out of the library; that pc stays in
+  the play button's device menu.
+- **collections, favorites and hidden stay in step** across your pcs: adding or removing a game on any pc does it for
+  every pc's copy.
+- **stream from another pc** shows the game's picture on steam's loading screen, and asks which epic account to play
+  with on the pc you're streaming to (if "choose the epic account when launching" is on).
+
+### icons
+- list icons show right away, without restarting steam.
+- games no source has an icon for (some steam games, some steamgriddb ones) get one from the middle of their cover
+  instead of windows' generic program icon.
+
+### faster start
+- on regular (non-beta) steam, weener no longer reloads steam's interface once at start; weener's part is up in about
+  half a second.
+
+### languages and setup
+- weener's texts follow steam's language: english and latin american spanish (both of steam's spanish options).
+- the setup guide works in big picture with a controller, and signing in to epic from big picture no longer leaves
+  epic's page over the screen.
+- after adding an epic account, the account switcher opens with the new account.
+
+### fixes (from a full code review)
+- the store's sign-in "!" clears as soon as you sign in.
+- steam's own change account window stays steam's (it could come back as weener's after an epic sign-in).
+- local network: your other pc is trusted from the first second after a start; switching steam accounts drops the last
+  account's pcs and friends.
+- the setup guide's creator code check shows the code you typed.
+- desktop shortcuts made when installing keep working when a game's id changes.
+- your own game status ends when the game closes.
+
+---
+
 ## 0.12.3-alpha, 15 december 2026
 
 ### steam's library knows more about epic games

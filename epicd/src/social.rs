@@ -461,53 +461,19 @@ pub fn eos_presence(state: &State, id: &str, payload: &Value) {
         // Our own account: a session that isn't weener's (Fortnite on a phone, a console, another
         // PC) playing → "playing elsewhere" (the Epic pill goes green).
         let own = OWN_CONN.lock().unwrap().clone();
-        log(&format!("social: own presence update ({} products)", payload["perNs"].as_array().map(|a| a.len()).unwrap_or(0)));
         // Merged with what came before the way a friend's is: an update that carries only weener's
         // own entry (the echo of its status) must not make a phone's game disappear.
         let me_id = s.me.clone();
         let prev = s.me_presence.take().filter(|(who, _)| *who == me_id).map(|(_, p)| p);
         let merged = merge_presence(prev.as_ref(), payload);
+        log(&format!("social: own presence update ({} products, {} kept)", payload["perNs"].as_array().map(|a| a.len()).unwrap_or(0), merged["perNs"].as_array().map(|a| a.len()).unwrap_or(0)));
         s.me_presence = Some((me_id, merged.clone()));
         let payload = &merged;
-        let mut found = Value::Null;
+        let found;
         // Every live session of this account that isn't weener's (the party check counts a party
         // connection as another device only when it's one of these; 2026-12-10).
-        let live: Vec<String> = payload["perNs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            // In a game only (an entry with a product, not Epic's general namespace, not offline):
-            // the same rule as the presence answer below, so the two can't disagree.
-            .filter(|e| e["productId"].as_str().is_some() && e["ns"].as_str() != Some("_") && e["status"].as_str() != Some("offline") && !is_weener_text(e["activity"]["value"].as_str().unwrap_or("")))
-            .flat_map(|e| e["conns"].as_array().cloned().unwrap_or_default())
-            .filter(|c| c["props"][crate::eos::WEENER_CONN_PROP].as_str().is_none())
-            .filter_map(|c| c["id"].as_str().map(|x| x.split('#').next().unwrap_or(x).to_string()))
-            .filter(|x| own.is_empty() || !x.starts_with(own.split('#').next().unwrap_or(&own)))
-            .collect();
-        *LIVE_OTHER_CONNS.lock().unwrap() = live;
-        for e in payload["perNs"].as_array().into_iter().flatten() {
-            // One entry per product: its connections are all of our sessions (weener's and, say, a
-            // phone's). Another session than weener's in it = playing elsewhere.
-            // Another weener PC signed in to this account (its session's tag, else its "In Steam"
-            // / "… on Steam" text) isn't playing elsewhere either (user, 2026-12-09).
-            let weener_session = |c: &Value| c["props"][crate::eos::WEENER_CONN_PROP].as_str().is_some();
-            let other = e["conns"].as_array().into_iter().flatten().any(|c| (own.is_empty() || !c["id"].as_str().is_some_and(|x| x.starts_with(&own))) && !weener_session(c));
-            let text = e["activity"]["value"].as_str().unwrap_or("");
-            if is_weener_text(text) {
-                continue;
-            }
-            // Only a game counts (an entry with a product). Epic's general namespace `_` holds the
-            // account-level status, weener's own internal one included: counting it made weener remove and
-            // republish its status in a loop (2026-12-09).
-            if e["productId"].as_str().is_none() || e["ns"].as_str() == Some("_") {
-                continue;
-            }
-            if !other || e["status"].as_str() == Some("offline") {
-                continue;
-            }
-            found = json!({ "product": e["props"]["EOS_ProductName"].as_str().or(e["productId"].as_str()), "status": e["activity"]["value"], "platform": e["props"]["EOS_Platform"] });
-            break;
-        }
+        *LIVE_OTHER_CONNS.lock().unwrap() = live_other_conns(payload, &own);
+        found = own_game_elsewhere(payload, &own);
         let before = elsewhere(&s);
         s.me_elsewhere = found.clone();
         let now_v = elsewhere(&s);
@@ -541,6 +507,87 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// The game our account plays in a session that isn't weener's (Null if none), from our merged presence.
+fn own_game_elsewhere(payload: &Value, own: &str) -> Value {
+    for e in payload["perNs"].as_array().into_iter().flatten() {
+        // One entry per product: its connections are all of our sessions (weener's and, say, a
+        // phone's). Another session than weener's in it = playing elsewhere.
+        // Another weener PC signed in to this account (its session's tag, else its "In Steam"
+        // / "… on Steam" text) isn't playing elsewhere either (user, 2026-12-09).
+        let weener_session = |c: &Value| c["props"][crate::eos::WEENER_CONN_PROP].as_str().is_some();
+        let other = e["conns"].as_array().into_iter().flatten().any(|c| (own.is_empty() || !c["id"].as_str().is_some_and(|x| x.starts_with(own))) && !weener_session(c));
+        let text = e["activity"]["value"].as_str().unwrap_or("");
+        if is_weener_text(text) {
+            continue;
+        }
+        // Only a game counts (an entry with a product). Epic's general namespace `_` holds the
+        // account-level status, weener's own internal one included: counting it made weener remove and
+        // republish its status in a loop (2026-12-09).
+        if e["productId"].as_str().is_none() || e["ns"].as_str() == Some("_") {
+            continue;
+        }
+        if !other || e["status"].as_str() == Some("offline") {
+            continue;
+        }
+        return json!({ "product": e["props"]["EOS_ProductName"].as_str().or(e["productId"].as_str()), "status": e["activity"]["value"], "platform": e["props"]["EOS_Platform"] });
+    }
+    Value::Null
+}
+
+/// A game weener started on this PC closed: our own presence entries for it go now. Epic can end
+/// them in an order the merge misses, and our account can't be in the same game on another device
+/// at the same time (Fortnite stayed in the friends window header after it closed, 2026-12-15). The
+/// entry of weener's own status (same product, weener's connection) stays.
+/// Every live session of this account that isn't weener's (the party check counts a party connection
+/// as another device only when it's one of these; 2026-12-10). In a game only (an entry with a
+/// product, not Epic's general namespace, not offline): the same rule as the presence answer, so the
+/// two can't disagree.
+fn live_other_conns(payload: &Value, own: &str) -> Vec<String> {
+    payload["perNs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["productId"].as_str().is_some() && e["ns"].as_str() != Some("_") && e["status"].as_str() != Some("offline") && !is_weener_text(e["activity"]["value"].as_str().unwrap_or("")))
+        .flat_map(|e| e["conns"].as_array().cloned().unwrap_or_default())
+        .filter(|c| c["props"][crate::eos::WEENER_CONN_PROP].as_str().is_none())
+        .filter_map(|c| c["id"].as_str().map(|x| x.split('#').next().unwrap_or(x).to_string()))
+        .filter(|x| own.is_empty() || !x.starts_with(own.split('#').next().unwrap_or(own)))
+        .collect()
+}
+
+pub fn own_game_closed(state: &State, title: &str) {
+    let key = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let want = key(title);
+    if want.is_empty() {
+        return;
+    }
+    let mut s = shared().lock().unwrap();
+    let me = s.me.clone();
+    let Some((who, p)) = s.me_presence.as_mut() else { return };
+    if *who != me {
+        return;
+    }
+    let Some(entries) = p["perNs"].as_array_mut() else { return };
+    let weeners = |e: &Value| e["conns"].as_array().into_iter().flatten().any(|c| c["props"][crate::eos::WEENER_CONN_PROP].as_str().is_some());
+    let before = entries.len();
+    entries.retain(|e| weeners(e) || e["props"]["EOS_ProductName"].as_str().is_none_or(|n| key(n) != want));
+    if entries.len() == before {
+        return;
+    }
+    let own = OWN_CONN.lock().unwrap().clone();
+    let found = own_game_elsewhere(p, &own);
+    // the closed game's connections leave the party check's list too (review 2026-12-16)
+    *LIVE_OTHER_CONNS.lock().unwrap() = live_other_conns(p, &own);
+    let was = elsewhere(&s);
+    s.me_elsewhere = found;
+    let now_v = elsewhere(&s);
+    drop(s);
+    if was != now_v {
+        log(&format!("social: {title} closed here; own account elsewhere: {now_v}"));
+        state.emit("social.me", now_v);
+    }
+}
+
 fn merge_presence(prev: Option<&Value>, update: &Value) -> Value {
     if update["status"].as_str() == Some("offline") {
         return update.clone();
@@ -561,17 +608,23 @@ fn merge_presence(prev: Option<&Value>, update: &Value) -> Value {
     let norm = |id: &str| id.split('#').next().unwrap_or(id).to_string();
     let conns_in = |e: &Value| -> Option<Vec<String>> { e["conns"].as_array().map(|a| a.iter().filter_map(|c| c["id"].as_str().map(norm)).collect()) };
     let general_conns = |p: Option<&Value>| -> Option<Vec<String>> { p.and_then(|p| p["perNs"].as_array()).and_then(|a| a.iter().find(|e| e["ns"].as_str() == Some("_"))).and_then(conns_in) };
-    if let (Some(before), Some(after)) = (general_conns(prev), general_conns(Some(update))) {
-        let removed: Vec<String> = before.into_iter().filter(|c| !after.contains(c)).collect();
-        if !removed.is_empty() {
-            let listed: Vec<String> = update["perNs"].as_array().into_iter().flatten().map(key).collect();
-            let weeners = |e: &Value| e["conns"].as_array().into_iter().flatten().any(|c| c["props"][crate::eos::WEENER_CONN_PROP].as_str().is_some());
-            let ended = |e: &Value| conns_in(e).is_some_and(|c| !c.is_empty() && c.iter().all(|x| removed.contains(x)));
-            entries.retain(|x| x["ns"].as_str() == Some("_") || listed.contains(&key(x)) || weeners(x) || !ended(x));
-        }
+    // A game entry whose connections "_" once listed is marked `_linked`: Epic can take the connection out
+    // of "_"'s list one update before it drops the game's entry (Fortnite closing here, 2026-12-15: the
+    // entry was still listed when its connection left, then an update with only "_" came), so the entry
+    // ends at any later "_" update that still doesn't list its connections, not only in the one that
+    // removed them.
+    if let Some(after) = general_conns(Some(update)) {
+        let before = general_conns(prev).unwrap_or_default();
+        let listed: Vec<String> = update["perNs"].as_array().into_iter().flatten().map(key).collect();
+        let weeners = |e: &Value| e["conns"].as_array().into_iter().flatten().any(|c| c["props"][crate::eos::WEENER_CONN_PROP].as_str().is_some());
+        let ended = |e: &Value| {
+            conns_in(e).is_some_and(|c| !c.is_empty() && c.iter().all(|x| !after.contains(x)) && (e["_linked"].as_bool() == Some(true) || c.iter().all(|x| before.contains(x))))
+        };
+        entries.retain(|x| x["ns"].as_str() == Some("_") || listed.contains(&key(x)) || weeners(x) || !ended(x));
     }
     for e in update["perNs"].as_array().into_iter().flatten() {
         let k = key(e);
+        let was_linked = entries.iter().any(|x| key(x) == k && x["_linked"].as_bool() == Some(true));
         let old_conns = entries.iter().find(|x| key(x) == k).map(|x| x["conns"].clone());
         entries.retain(|x| key(x) != k);
         let gone = e["status"].as_str() == Some("offline") || e["conns"].as_array().is_some_and(|c| c.is_empty());
@@ -586,7 +639,17 @@ fn merge_presence(prev: Option<&Value>, update: &Value) -> Value {
                 }
             }
             e["_weenerAt"] = json!(now_ms());
+            if was_linked {
+                e["_linked"] = json!(true);
+            }
             entries.push(e);
+        }
+    }
+    if let Some(general) = entries.iter().find(|e| e["ns"].as_str() == Some("_")).and_then(conns_in) {
+        for e in entries.iter_mut().filter(|e| e["ns"].as_str() != Some("_")) {
+            if conns_in(e).is_some_and(|c| !c.is_empty() && c.iter().all(|x| general.contains(x))) {
+                e["_linked"] = json!(true);
+            }
         }
     }
     // (at most 16 parts per friend: Epic sends them, but a friend's presence can't grow without end)
@@ -635,7 +698,7 @@ pub fn party_message(state: &State, from: &str, party: &str, text: &str) {
 pub fn send_party_message(text: &str) -> Result<Value, String> {
     let (party, members, me) = {
         let s = shared().lock().unwrap();
-        let id = s.party["id"].as_str().ok_or("You're not in a party")?.to_string();
+        let id = s.party["id"].as_str().ok_or_else(|| crate::msg::err("notInParty", json!({}), "You're not in a party"))?.to_string();
         let members: Vec<String> = s.party["members"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
         (id, members, s.me.clone())
     };
@@ -750,7 +813,7 @@ fn agent() -> ureq::Agent {
 pub(crate) fn active_token(state: &State) -> Result<(String, String), String> {
     let (me, cfg) = {
         let a = state.accounts.lock().unwrap();
-        let act = a.active().ok_or("no Epic account")?;
+        let act = a.active().ok_or_else(|| crate::msg::err("noAccount", json!({}), "no Epic account"))?;
         (act.id.clone(), a.config_dir(&act.id))
     };
     // (legendary renews the login on any call: only when it's close to expiring, each run takes ~3 s)
@@ -806,7 +869,7 @@ pub fn set_nickname(state: &State, id: &str, name: &str) -> Result<Value, String
     } else {
         let n = name.chars().count();
         if !(3..=16).contains(&n) {
-            return Err("Epic nicknames are 3 to 16 characters".into());
+            return Err(crate::msg::err("nicknameLength", json!({}), "Epic nicknames are 3 to 16 characters"));
         }
         a.put(&url).header("Authorization", &auth).header("Content-Type", "text/plain").send(name.to_string())
     };
@@ -840,7 +903,7 @@ pub fn block(state: &State, id: &str, on: bool) -> Result<Value, String> {
 pub fn add_by_name(state: &State, name: &str) -> Result<Value, String> {
     let (_, token) = active_token(state)?;
     let v = get_json(&format!("{ACCOUNTS}/displayName/{}", name.replace(' ', "%20")), &token)?;
-    let id = v["id"].as_str().ok_or("No Epic account has that name")?.to_string();
+    let id = v["id"].as_str().ok_or_else(|| crate::msg::err("noAccountWithName", json!({}), "No Epic account has that name"))?.to_string();
     add_friend(state, &id)
 }
 
@@ -1354,7 +1417,7 @@ fn friend_json(s: &Shared, id: &str) -> Value {
 fn session(state: &State, rx: &Receiver<String>) -> Result<(), String> {
     let (me, cfg) = {
         let a = state.accounts.lock().unwrap();
-        let act = a.active().ok_or("no Epic account")?;
+        let act = a.active().ok_or_else(|| crate::msg::err("noAccount", json!({}), "no Epic account"))?;
         (act.id.clone(), a.config_dir(&act.id))
     };
     // A current login: legendary renews it on any call (only when it's close to expiring).
@@ -1639,6 +1702,26 @@ mod tests {
         // Fortnite's own connection leaving ends it
         let d = merge_presence(Some(&c), &json!({ "status": "online", "perNs": [general(&[])] }));
         assert!(!ns(&d).contains(&"62a9".to_string()), "{:?}", ns(&d));
+    }
+
+    #[test]
+    fn a_game_whose_connection_left_an_update_earlier_has_ended() {
+        // Fortnite closing (2026-12-15): first "_" loses Fortnite's connection while Fortnite's entry is
+        // still in the same update, then an update with only "_" (same connections) comes
+        let ns = |p: &Value| p["perNs"].as_array().unwrap().iter().map(|e| e["ns"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let fortnite = json!({ "ns": "fn", "status": "online", "productId": "prod-fn", "activity": { "value": "1v1" }, "props": { "EOS_ProductName": "Fortnite" }, "conns": [{ "id": "f#sub", "props": {} }] });
+        let general = |ids: &[&str]| json!({ "ns": "_", "status": "online", "conns": ids.iter().map(|i| json!({ "id": i, "props": {} })).collect::<Vec<_>>() });
+        let a = merge_presence(None, &json!({ "status": "online", "perNs": [general(&["f", "l"]), fortnite.clone()] }));
+        assert_eq!(ns(&a), ["_", "fn"]);
+        let b = merge_presence(Some(&a), &json!({ "status": "online", "perNs": [general(&["l"]), fortnite] }));
+        assert_eq!(ns(&b), ["_", "fn"]);
+        let c = merge_presence(Some(&b), &json!({ "status": "online", "perNs": [general(&["l"])] }));
+        assert_eq!(ns(&c), ["_"]);
+        // a game whose connection "_" never listed stays (left to the resync)
+        let phone = json!({ "ns": "rl", "status": "online", "productId": "e6bc", "conns": [{ "id": "p", "props": {} }] });
+        let d = merge_presence(Some(&c), &json!({ "status": "online", "perNs": [phone] }));
+        let e = merge_presence(Some(&d), &json!({ "status": "online", "perNs": [general(&["l"])] }));
+        assert_eq!(ns(&e), ["rl", "_"]);
     }
 
     #[test]

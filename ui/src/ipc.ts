@@ -1,6 +1,13 @@
 // Bridge to epicd.
 // UI → epicd: the `__weener_ipc` CDP binding (Runtime.addBinding) with a JSON request.
-// epicd → UI: epicd evaluates `__weener.ipc.reply(id, ok, payload)` or `__weener.ipc.emit(event, payload)`.
+// epicd → UI: epicd evaluates `__weener.ipc.reply(id, ok, payload[, { code, params }])` or `__weener.ipc.emit(event, payload)`.
+//
+// A failed call rejects with an Error whose message is epicd's message in Steam's language when epicd gave it a code
+// (`errors.<code>` in locales/, epicdText.ts), else epicd's English text. The original stays on the Error:
+// `err.english` (always epicd's English text), `err.code` and `err.params` (when it has a code). Test those, never the
+// shown message, to tell failures apart (e.code === 'noOwner').
+
+import { epicdText } from './epicdText';
 
 type Pending = { resolve: (v: any) => void; reject: (e: any) => void; timer: number };
 
@@ -41,12 +48,17 @@ export function on(event: string, fn: (payload: any) => void): () => void {
 }
 
 export const ipcEndpoint = {
-  reply(id: number, ok: boolean, payload: any) {
+  reply(id: number, ok: boolean, payload: any, extra?: { code?: string; params?: any }) {
     const p = pending.get(id);
     if (!p) return;
     pending.delete(id);
     clearTimeout(p.timer);
-    ok ? p.resolve(payload) : p.reject(new Error(String(payload)));
+    if (ok) return p.resolve(payload);
+    const english = String(payload);
+    const err: any = new Error(epicdText(extra && extra.code, extra && extra.params, english));
+    err.english = english;
+    if (extra && extra.code) (err.code = extra.code), (err.params = extra.params);
+    p.reject(err);
   },
   emit(event: string, payload: any) {
     listeners.get(event)?.forEach((fn) => {

@@ -40,10 +40,18 @@ export function registerPatch(p: JsxPatch) {
 /** Time spent in each patch (ms) while profiling is on (__weener.profilePatches(true)); debugging only. */
 const spent: Record<string, number> = {};
 let profiling = false;
+/** Time each patch on its own too (the timing itself then costs more than many patches do). */
+let perPatch = true;
 export function profilePatches(on: boolean) {
   profiling = on;
   if (on) for (const k of Object.keys(spent)) delete spent[k];
   return { ...spent };
+}
+
+/** What weener's patches cost in Steam's first 20 s, when localStorage weener.profileBoot is set (debugging). */
+let bootSpent: Record<string, number> | null = null;
+export function bootProfile() {
+  return bootSpent;
 }
 
 export function patchStats() {
@@ -58,21 +66,30 @@ export function installJsxHook(rt: JsxRuntime) {
     function weenerJsx(this: any, type: any, props: any, key: any) {
       const create = (t: any, p: any, k?: any) => orig.call(this, t, p, k);
       const host = typeof type === 'string';
-      for (const patch of patches) {
-        if (host && !patch.hosts) continue;
-        if (disabled.has(patch.id)) continue;
-        try {
-          const t0 = profiling ? performance.now() : 0;
-          const out = patch.apply(type, props, key, create);
-          if (profiling) spent[patch.id] = (spent[patch.id] || 0) + performance.now() - t0;
-          if (out !== undefined) {
-            hits[patch.id] = (hits[patch.id] || 0) + 1;
-            return out;
+      const all0 = profiling ? performance.now() : 0;
+      try {
+        for (const patch of patches) {
+          if (host && !patch.hosts) continue;
+          if (disabled.has(patch.id)) continue;
+          try {
+            const timed = profiling && perPatch;
+            const t0 = timed ? performance.now() : 0;
+            const out = patch.apply(type, props, key, create);
+            if (timed) spent[patch.id] = (spent[patch.id] || 0) + performance.now() - t0;
+            if (out !== undefined) {
+              hits[patch.id] = (hits[patch.id] || 0) + 1;
+              return out;
+            }
+          } catch (e) {
+            disabled.add(patch.id);
+            errors[patch.id] = String((e as any)?.stack || e).slice(0, 500);
+            console.error(`[weener] patch ${patch.id} disabled after error`, e);
           }
-        } catch (e) {
-          disabled.add(patch.id);
-          errors[patch.id] = String((e as any)?.stack || e).slice(0, 500);
-          console.error(`[weener] patch ${patch.id} disabled after error`, e);
+        }
+      } finally {
+        if (profiling) {
+          spent['(all patches)'] = (spent['(all patches)'] || 0) + performance.now() - all0;
+          spent['(elements)'] = (spent['(elements)'] || 0) + 1;
         }
       }
       return orig.call(this, type, props, key);
@@ -81,6 +98,20 @@ export function installJsxHook(rt: JsxRuntime) {
   rt.jsxs = make(origJsxs) as any;
   (rt as any).__weenerHooked = { jsx: origJsx, jsxs: origJsxs };
   installed = true;
+  // "patches": each patch timed too; anything else: only all patches together (the real cost).
+  let boot = '';
+  try {
+    boot = (window as any).localStorage.getItem('weener.profileBoot') || '';
+  } catch {}
+  if (boot) {
+    profiling = true;
+    perPatch = boot === 'patches';
+    setTimeout(() => {
+      bootSpent = { ...spent };
+      profiling = false;
+      perPatch = true;
+    }, 20000);
+  }
 }
 
 /** Debugging: turns patches off or back on at runtime (__weener.setPatchesOff([...ids] | 'all', on)). */

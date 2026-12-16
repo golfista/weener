@@ -12,6 +12,7 @@
 import { h, useEffect, useState } from '../h';
 import { VERSION_LABEL } from '../version';
 import { call, on } from '../ipc';
+import { epicdMessage } from '../epicdText';
 import { loginStatus, onLoginStatus, startEpicSignIn, windowToFront } from '../epic/login';
 import { Spinner } from '../epic/spinner';
 import { EpicAvatar } from '../epic/avatars';
@@ -19,6 +20,16 @@ import { allEpicGames } from '../epic/state';
 import { mainWindow, openInSteamBrowser } from '../steam/router';
 import { steamChunkExports } from '../steam/modules';
 import { showMoveContent } from '../epic/moveDialog';
+import { inBigPicture } from '../epic/accountChooser';
+import { settingsParts } from '../steam/settingsParts';
+import { Group, TextInput } from '../steam/controls';
+import { t, tn, steamText, formatNumber } from '../i18n';
+
+/** Steam's own text (translated by Steam), or weener's English when Steam's table isn't there. */
+function steamOr(token: string, fallback: string): string {
+  const s = steamText(token);
+  return s && s !== token ? s : fallback;
+}
 
 /** The creator code offered by default (the author's; anyone can change or skip it). */
 export const DEFAULT_CREATOR_CODE = 'golfista';
@@ -82,7 +93,7 @@ interface Folder {
   isDefault: boolean;
 }
 
-const PAGES = 7;
+// (PAGES is META.length, below: a fixed 7 outlived the SteamGridDB page, and Finish went to a page that no longer existed; 2026-12-15)
 let page = 0;
 let open: { Close: () => void } | null = null;
 let opening = false;
@@ -131,13 +142,37 @@ function Pick(props: { value: string; options: Array<{ data: string; label: stri
   );
 }
 
+/**
+ * Steam's own DialogButton component (a controller reaches it in Big Picture; a plain <button> it
+ * never does), sized to its text. Plain button with Steam's classes when the part isn't found.
+ */
+function Btn(props: { primary?: boolean; disabled?: boolean; onClick: () => void; style?: any; children?: any }) {
+  const P = settingsParts();
+  const B = props.primary ? P.Primary : P.Button;
+  const style = { width: 'auto', minWidth: 0, flex: 'none', whiteSpace: 'nowrap', ...(guideInBigPicture ? {} : { padding: '0 14px' }), ...props.style };
+  if (B) return h(B, { type: 'button', onClick: props.onClick, disabled: props.disabled, style, children: props.children });
+  return (
+    <button type="button" className={props.primary ? btnPrimary : btn} style={style} disabled={props.disabled} onClick={props.onClick}>
+      {props.children}
+    </button>
+  );
+}
+
 function size(n?: number): string {
   if (!n) return '';
   const gb = n / 1024 ** 3;
-  return gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1024 ** 2))} MB`;
+  return gb >= 1 ? `${formatNumber(gb, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} GB` : `${formatNumber(Math.max(1, Math.round(n / 1024 ** 2)))} MB`;
 }
 const drive = (p: string) => (p || '').slice(0, 2).toUpperCase();
-const steamOpen = (url: string) => (closeGuide(false), openInSteamBrowser(url));
+/** A page in Big Picture's own browser (the desktop window can't be seen there). */
+function openInBigPictureWeb(url: string) {
+  try {
+    (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance.Navigator.SteamWeb(url);
+  } catch (e) {
+    console.warn('[weener] guide: Big Picture browser', e);
+  }
+}
+const steamOpen = (url: string) => (closeGuide(false), guideInBigPicture ? openInBigPictureWeb(url) : openInSteamBrowser(url));
 
 async function libraryFolders(): Promise<Folder[]> {
   try {
@@ -171,12 +206,12 @@ function Welcome() {
   }, []);
   return (
     <div style={{ ...txt, fontSize: 16 }}>
-      <p style={{ marginTop: 4 }}>An EGS alternative directly built into steam with features that Tim Sweeney wont add under any circumstances because he hates his consumers and just cares about $$$!</p>
-      <p style={{ color: '#8b929a' }}>...and its faster too, thanks claude</p>
+      <p style={{ marginTop: 4 }}>{t('onboarding.welcome.intro')}</p>
+      <p style={{ color: '#8b929a' }}>{t('onboarding.welcome.aside')}</p>
       {/* What it looks like (user, 2026-12-09: "can these show screenshots"). */}
       <div style={{ display: 'flex', gap: 14, marginTop: 14 }}>
-        <Shot src={imgs ? imgs.fortnite : undefined} caption="Fortnite in Steam, with its news, your play time and friends who play" />
-        <Shot src={imgs ? imgs.game : undefined} caption="Every Epic game installs and plays through Steam" />
+        <Shot src={imgs ? imgs.fortnite : undefined} caption={t('onboarding.welcome.captionFortnite')} />
+        <Shot src={imgs ? imgs.game : undefined} caption={t('onboarding.welcome.captionGame')} />
       </div>
     </div>
   );
@@ -193,7 +228,7 @@ function LauncherStatus(props: { launcher: any; games: number; onChanged: () => 
   const pick = async () => {
     try {
       const sc = (window as any).SteamClient;
-      const dir: string = await sc.System.OpenFileDialog({ strTitle: 'Find the Epic Games Launcher folder', strInitialFile: l.path || '', bChooseDirectory: true });
+      const dir: string = await sc.System.OpenFileDialog({ strTitle: t('onboarding.launcher.pickTitle'), strInitialFile: l.path || '', bChooseDirectory: true });
       if (!dir) return;
       setBusy(true);
       await call('launcher.setPath', { path: dir });
@@ -210,7 +245,7 @@ function LauncherStatus(props: { launcher: any; games: number; onChanged: () => 
     setBusy(false);
     props.onChanged();
   };
-  const status = !l.found ? 'Not found' : props.games ? 'Found!' : 'Found! No finished games in it yet';
+  const status = !l.found ? t('onboarding.launcher.notFound') : props.games ? t('onboarding.launcher.found') : t('onboarding.launcher.foundEmpty');
   const color = l.found ? '#59bf40' : '#8b929a';
   return (
     <div style={{ ...row, alignItems: 'flex-start', background: 'rgba(0,0,0,0.18)', borderRadius: 3, padding: '10px 12px', margin: '6px 0 8px' }}>
@@ -219,18 +254,23 @@ function LauncherStatus(props: { launcher: any; games: number; onChanged: () => 
           Epic Games Launcher <span style={{ color, fontSize: 13, marginLeft: 6 }}>{status}</span>
         </div>
         <div style={{ fontSize: 12, color: '#8b929a', wordBreak: 'break-all' }}>
-          {l.path || 'Not in its usual places. If it is installed somewhere else, find it manually.'}
-          {l.manual ? ' · chosen by you' : ''}
+          {l.path || t('onboarding.launcher.notInUsualPlaces')}
+          {l.manual ? ' · ' + t('onboarding.launcher.chosenByYou') : ''}
         </div>
       </div>
-      <button type="button" className={btn} style={{ width: 'auto', padding: '0 14px', flexShrink: 0 }} disabled={busy} onClick={pick}>
-        Find manually…
-      </button>
-      {l.manual ? (
-        <button type="button" className={btn} style={{ width: 'auto', padding: '0 14px', flexShrink: 0 }} disabled={busy} onClick={auto}>
-          Find automatically
-        </button>
-      ) : null}
+      {/* Windows' folder picker can't be used with a controller or seen on a TV: not in Big Picture. */}
+      {guideInBigPicture ? null : (
+        <Group row style={{ flex: 'none' }}>
+          <Btn disabled={busy} onClick={pick}>
+            {t('onboarding.launcher.findManually')}
+          </Btn>
+          {l.manual ? (
+            <Btn disabled={busy} onClick={auto}>
+              {t('onboarding.launcher.findAutomatically')}
+            </Btn>
+          ) : null}
+        </Group>
+      )}
     </div>
   );
 }
@@ -260,13 +300,13 @@ function LauncherImport() {
     }
     bump((n) => n + 1);
   }, [games, folders]);
-  if (!games) return <div style={txt}>Looking for the Epic Games Launcher…</div>;
+  if (!games) return <div style={txt}>{t('onboarding.launcher.looking')}</div>;
   const status = <LauncherStatus launcher={launcher} games={games.length} onChanged={() => void scan()} />;
   if (!games.length)
     return (
       <div style={txt}>
         {status}
-        <div>{launcher && launcher.found ? 'No finished games in the Epic Games Launcher yet. Nothing to import.' : 'Nothing to import.'}</div>
+        <div>{launcher && launcher.found ? t('onboarding.launcher.noneFinished') : t('onboarding.launcher.nothing')}</div>
       </div>
     );
   const inSteam = (g: LauncherGame) => /[\\/]steamapps[\\/]epic[\\/]/i.test(g.installLocation);
@@ -274,34 +314,77 @@ function LauncherImport() {
     return (
       <div style={txt}>
         {status}
-        <div>Your Epic Games Launcher games are already in Steam's library folders. Nothing to import.</div>
+        <div>{t('onboarding.launcher.allInSteam')}</div>
       </div>
     );
   const set = (app: string, v: string) => ((choices.launcherTouched = true), choices.importGames.set(app, v), bump((n) => n + 1));
   return (
     <div style={txt}>
       {status}
-      <div style={{ maxHeight: 220, overflowY: 'auto', margin: '6px 0 10px' }}>
+      <Group style={{ maxHeight: guideInBigPicture ? 'none' : 220, overflowY: guideInBigPicture ? 'visible' : 'auto', margin: '6px 0 10px' }}>
         {games.map((g) => (
-          <div key={g.appName} style={row}>
+          <Group row key={g.appName} style={{ ...row, gap: 12 }}>
             <Tick checked={!!choices.importGames.get(g.appName)} disabled={g.imported && inSteam(g)} label="" onChange={(v) => set(g.appName, v ? (folders.find((f) => drive(f.path) === drive(g.installLocation)) || folders[0]).path : '')} />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ color: '#ffffff', fontSize: 15 }}>{g.title}</div>
               <div style={{ fontSize: 12, color: '#8b929a' }}>
-                {g.imported ? <span style={{ color: '#a1cd44' }}>{inSteam(g) ? 'Already in Steam' : 'Already in Steam · tick to move it to a Steam library'} · </span> : null}
+                {g.imported ? <span style={{ color: '#a1cd44' }}>{inSteam(g) ? t('onboarding.launcher.alreadyInSteam') : t('onboarding.launcher.alreadyInSteamMove')} · </span> : null}
                 {g.installLocation} {size(g.installSize) && `· ${size(g.installSize)}`}
               </div>
             </div>
-            <div style={{ width: 300 }}>
-              <Pick disabled={!choices.importGames.get(g.appName)} value={choices.importGames.get(g.appName) || ''} options={folders.map((f) => ({ data: f.path, label: `${f.label} (${drive(f.path)}) · ${size(f.free)} free${f.isDefault ? ' ★' : ''}` }))} onChange={(v) => set(g.appName, v)} />
+            <div style={{ width: 300, flex: 'none' }}>
+              <Pick disabled={!choices.importGames.get(g.appName)} value={choices.importGames.get(g.appName) || (folders.find((f) => drive(f.path) === drive(g.installLocation)) || folders[0] || { path: '' }).path} options={folders.map((f) => ({ data: f.path, label: t('onboarding.launcher.folder', { label: f.label, drive: drive(f.path), size: size(f.free) }) + (f.isDefault ? ' ★' : '') }))} onChange={(v) => set(g.appName, v)} />
             </div>
-          </div>
+          </Group>
         ))}
-      </div>
-      <Tick checked={choices.closeLauncher} label="Remove the Epic Games Launcher from Windows startup" onChange={(v) => ((choices.closeLauncher = v), bump((n) => n + 1))} />
-      <div style={{ fontSize: 12, color: '#8b929a' }}>The Epic Games Launcher is closed while your games are imported. It stays installed, its files are backed up first and then updated to the new folders, so it still works if you ever need it.</div>
+      </Group>
+      <Tick checked={choices.closeLauncher} label={t('onboarding.launcher.removeStartup')} onChange={(v) => ((choices.closeLauncher = v), bump((n) => n + 1))} />
+      <div style={{ fontSize: 12, color: '#8b929a' }}>{t('onboarding.launcher.closedNote')}</div>
     </div>
   );
+}
+
+/** The guide shows in Big Picture's window (set when it opens). */
+let guideInBigPicture = false;
+function bigPictureWindow(): Window | undefined {
+  try {
+    return (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance.BrowserWindow || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A sign-in started from the guide in Big Picture (the guide closed for it). */
+let bigPictureSignIn = false;
+let signInWatched = false;
+/** Once the Big Picture sign-in ends (Epic's code in, an error, or the person left Epic's page),
+ *  the guide opens again on the page it was on (its choices are kept while it's closed). */
+function watchGuideSignIn() {
+  if (signInWatched) return;
+  signInWatched = true;
+  on('accounts.login', (st: any) => {
+    if (!bigPictureSignIn || !st || !['signing-in', 'done', 'error', 'left'].includes(st.state)) return;
+    bigPictureSignIn = false;
+    // after login.ts has taken Big Picture back from Epic's page
+    setTimeout(() => openGuide(), 800);
+  });
+}
+
+/**
+ * Where the guide opens: Big Picture when it's in front, and also when it's on screen while Steam's
+ * desktop window isn't (Steam started in Big Picture with another app focused: the guide went to a
+ * desktop window nobody could see; 2026-12-15).
+ */
+function guideGoesToBigPicture(): boolean {
+  if (inBigPicture()) return true;
+  try {
+    const bpw = bigPictureWindow();
+    const desk = mainWindow();
+    const shown = (w: Window | undefined) => !!w && w.document.visibilityState === 'visible';
+    return shown(bpw) && !shown(desk);
+  } catch {
+    return false;
+  }
 }
 
 /** The guide's own window, and whether a sign-in it started is under way. */
@@ -331,45 +414,45 @@ function Accounts() {
   const ls = loginStatus();
   const pending = !!ls && (ls.state === 'waiting' || ls.state === 'signing-in');
   const signIn = (add: boolean) => {
+    // Big Picture: Epic's page opens in Big Picture's browser, under the guide's modal; the guide
+    // steps aside and comes back on this page when the sign-in ends (watchGuideSignIn).
+    if (guideInBigPicture) {
+      bigPictureSignIn = true;
+      closeGuide(false);
+      startEpicSignIn(add, openInBigPictureWeb, { guide: true });
+      return;
+    }
     signInFromGuide = true;
-    startEpicSignIn(add);
+    startEpicSignIn(add, undefined, { guide: true });
     const w = (window as any).SteamUIStore && (window as any).SteamUIStore.WindowStore.MainWindowInstance;
     windowToFront(w && w.BrowserWindow);
   };
   return (
     <div style={txt} ref={(el: any) => el && (guideWindow = el.ownerDocument.defaultView)}>
       {accounts.map((a) => (
-        <div key={a.id} style={row}>
+        <Group row key={a.id} style={{ ...row, gap: 12 }}>
           <EpicAvatar account={a} size={40} dim={a.needsSignIn} />
           <div style={{ flex: 1, color: '#ffffff', fontSize: 15 }}>
             {a.displayName}
-            {a.active ? <span style={{ color: '#8b929a', fontSize: 12 }}> · active</span> : null}
+            {a.active ? <span style={{ color: '#8b929a', fontSize: 12 }}> · {t('onboarding.accounts.active')}</span> : null}
           </div>
-          {a.needsSignIn ? (
-            <button type="button" className={btn} style={{ width: 'auto', padding: '0 14px' }} onClick={() => signIn(false)}>
-              Sign in again…
-            </button>
-          ) : null}
-        </div>
+          {a.needsSignIn ? <Btn onClick={() => signIn(false)}>{t('onboarding.accounts.signInAgain')}</Btn> : null}
+        </Group>
       ))}
       {pending ? (
-        <div style={{ ...row, marginTop: 8, gap: 10 }}>
+        <Group row style={{ ...row, marginTop: 8, gap: 10 }}>
           <Spinner size={18} />
-          <span style={{ flex: 1, color: '#dcdedf' }}>{ls!.state === 'signing-in' ? 'Signing in…' : "Waiting for Epic's sign-in in Steam's window…"}</span>
-          {ls!.state === 'waiting' ? (
-            <button type="button" className={btn} style={{ width: 'auto', padding: '0 14px' }} onClick={() => void call('accounts.loginCancel')}>
-              Cancel
-            </button>
-          ) : null}
-        </div>
+          <span style={{ flex: 1, color: '#dcdedf' }}>{ls!.state === 'signing-in' ? t('onboarding.accounts.signingIn') : t('onboarding.accounts.waiting')}</span>
+          {ls!.state === 'waiting' ? <Btn onClick={() => void call('accounts.loginCancel')}>{steamOr('#Button_Cancel', 'Cancel')}</Btn> : null}
+        </Group>
       ) : (
-        <div style={{ ...row, marginTop: 8 }}>
-          <button type="button" className={btnPrimary} style={{ width: 'auto', padding: '0 18px' }} onClick={() => signIn(accounts.length > 0)}>
-            + {accounts.length ? 'Add another Epic account' : 'Sign in to Epic Games'}
-          </button>
-        </div>
+        <Group row style={{ ...row, marginTop: 8 }}>
+          <Btn primary style={guideInBigPicture ? {} : { padding: '0 18px' }} onClick={() => signIn(accounts.length > 0)}>
+            + {accounts.length ? t('onboarding.accounts.addAnother') : t('onboarding.accounts.signIn')}
+          </Btn>
+        </Group>
       )}
-      <div style={{ fontSize: 12, color: '#8b929a' }}>Sign-in happens in Steam's browser; your password never passes through weener.</div>
+      <div style={{ fontSize: 12, color: '#8b929a' }}>{t('onboarding.accounts.note')}</div>
     </div>
   );
 }
@@ -398,11 +481,11 @@ function SteamStatus() {
   const [shown, setShown] = useState(0);
   const [visible, setVisible] = useState(true);
   useEffect(() => {
-    const t = setInterval(() => {
+    const timer = setInterval(() => {
       setVisible(false);
       setTimeout(() => (setShown((n) => n + 1), setVisible(true)), 350);
     }, 3200);
-    return () => clearInterval(t);
+    return () => clearInterval(timer);
   }, []);
   const [me, setMe] = useState<Account | null>(null);
   const game = useState(recentSteamGame)[0];
@@ -412,12 +495,12 @@ function SteamStatus() {
   }, []);
   const set = (v: boolean) => (setOn(v), void call('settings.set', { key: 'showSteamGameOnEpic', value: v }).catch(() => {}));
   const setIn = (v: boolean) => (setInSteam(v), void call('settings.set', { key: 'showInSteamOnEpic', value: v }).catch(() => {}));
-  const lines = [inSteam ? 'Online - In Steam' : 'Online', ...(on ? [`Playing ${game} on Steam`] : [])];
+  const lines = [inSteam ? t('onboarding.steamStatus.onlineInSteam') : t('onboarding.steamStatus.online'), ...(on ? [t('onboarding.steamStatus.playing', { game })] : [])];
   // While playing, just the game (user, 2026-12-09: no "Online - " in front).
   const line = lines[shown % lines.length];
   return (
     <div style={txt}>
-      <div style={{ fontSize: 12, letterSpacing: '1.5px', textTransform: 'uppercase', color: '#8b929a', margin: '4px 0 8px' }}>Your Epic friends see</div>
+      <div style={{ fontSize: 12, letterSpacing: '1.5px', textTransform: 'uppercase', color: '#8b929a', margin: '4px 0 8px' }}>{t('onboarding.steamStatus.heading')}</div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 16, padding: '14px 18px', borderRadius: 14, background: 'linear-gradient(180deg, #2a2346 0%, #1d1a33 100%)', boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.06)', maxWidth: 520 }}>
         {/* The picture is clipped round; the online dot sits on its edge, outside the clip. */}
         <div style={{ position: 'relative', width: 56, height: 56, flex: 'none' }}>
@@ -425,13 +508,13 @@ function SteamStatus() {
           <div style={{ position: 'absolute', right: -1, bottom: -1, width: 15, height: 15, borderRadius: '50%', background: '#3ccf4e', boxShadow: '0 0 0 3px #231f3d' }} />
         </div>
         <div style={{ minWidth: 0 }}>
-          <div style={{ color: '#ffffff', fontSize: 19, fontWeight: 800, letterSpacing: '0.2px' }}>{me ? me.displayName : 'You'}</div>
+          <div style={{ color: '#ffffff', fontSize: 19, fontWeight: 800, letterSpacing: '0.2px' }}>{me ? me.displayName : t('onboarding.steamStatus.you')}</div>
           <div style={{ color: '#b9b4d6', fontSize: 15, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', opacity: visible || lines.length < 2 ? 1 : 0, transition: 'opacity 350ms ease' }}>{line}</div>
         </div>
       </div>
-      <div style={{ fontSize: 12, color: '#8b929a', margin: '6px 0 12px' }}>In Fortnite's friends list and the Epic Games app. Epic games you play through weener always show their own status.</div>
-      <Tick checked={inSteam} label="Show that I'm in Steam" onChange={setIn} />
-      <Tick checked={on} label="Show the Steam game I'm playing on Epic" onChange={set} />
+      <div style={{ fontSize: 12, color: '#8b929a', margin: '6px 0 12px' }}>{t('onboarding.steamStatus.note')}</div>
+      <Tick checked={inSteam} label={t('onboarding.steamStatus.showInSteam')} onChange={setIn} />
+      <Tick checked={on} label={t('onboarding.steamStatus.showGame')} onChange={set} />
     </div>
   );
 }
@@ -439,8 +522,10 @@ function SteamStatus() {
 /** Pages skipped with Skip (user, 2026-12-10: "instead of a later button add a skip which skips the
  *  current screen"): their choice isn't applied (no import, no creator code). Next on a page un-skips it. */
 const skipped = new Set<string>();
-const IMPORT_PAGE = 'Import Epic Games Launcher Games?';
-const CREATOR_PAGE = 'Support a creator';
+const IMPORT_PAGE = 'import';
+const CREATOR_PAGE = 'creator';
+/** Passed to finishUp's `add` when nothing is left running (not shown). */
+const ALL_SET = '\\u0000all-set';
 
 /** Goes to the guide's next page (set by the guide while it shows). */
 let goNext: (() => void) | null = null;
@@ -449,7 +534,7 @@ let goNext: (() => void) | null = null;
 function Mark(props: { ok: boolean }) {
   const c = props.ok ? '#59bf40' : '#d94126';
   return (
-    <svg viewBox="0 0 20 20" width="22" height="22" role="img" aria-label={props.ok ? 'found' : 'not found'} style={{ flex: 'none' }}>
+    <svg viewBox="0 0 20 20" width="22" height="22" role="img" aria-label={props.ok ? t('onboarding.creator.markFound') : t('onboarding.creator.markNotFound')} style={{ flex: 'none' }}>
       <circle cx="10" cy="10" r="9" fill={c} />
       <path d={props.ok ? 'M5.5 10.5l3 3 6-7' : 'M6.5 6.5l7 7M13.5 6.5l-7 7'} stroke="#fff" strokeWidth="2.2" fill="none" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
@@ -460,52 +545,58 @@ function Creator() {
   const [, bump] = useState(0);
   // Apply (user, 2026-12-10: "add an apply button … and a checkmark if code was found or x if not
   // found"): fortnite.com checks the code exists, then sets it on the signed-in Epic account (sac.rs).
-  const [applied, setApplied] = useState<{ state: 'busy' | 'ok' | 'bad' | 'error'; text: string } | null>(null);
+  const [applied, setApplied] = useState<{ state: 'busy' | 'ok' | 'bad' | 'error'; text: string; checking?: boolean } | null>(null);
   const apply = async () => {
     const code = choices.creatorCode.trim();
     if (!code) return;
-    setApplied({ state: 'busy', text: 'Checking…' });
+    setApplied({ state: 'busy', text: t('onboarding.creator.checking'), checking: true });
     try {
       const r: any = await call('sac.apply', { code }, 60000);
-      setApplied({ state: 'ok', text: `Found: you now support ${(r && r.creator) || code}.` });
+      setApplied({ state: 'ok', text: t('onboarding.creator.found', { creator: (r && r.creator) || code }) });
     } catch (e: any) {
-      const msg = String((e && e.message) || e);
-      if (/isn't a creator code/.test(msg)) setApplied({ state: 'bad', text: `"${code}" isn't a creator code.` });
-      else if (/signed out|no token|isn't signed in|no login|not signed in/i.test(msg)) {
+      // (epicd's English messages are read here, never shown)
+      const msg = String((e && (e.english || e.message)) || e);
+      // (epicd's error key; `code` stays the creator code the person typed: review 2026-12-16)
+      const errCode = e && e.code;
+      if (errCode === 'sacNotACode' || (!errCode && /isn't a creator code/.test(msg))) setApplied({ state: 'bad', text: t('onboarding.creator.notCode', { code }) });
+      else if (errCode === 'sacNotSignedIn' || errCode === 'noAccount' || errCode === 'noActiveAccount' || /signed out|no token|isn't signed in|no login|not signed in/i.test(msg)) {
         // Not signed in to Epic yet: weener does it in the background (user, 2026-12-12: "weener has to
         // do it on the background for the best experience"): the code is saved with automatic entry
         // on, and epicd enters it as soon as an Epic account signs in.
         choices.creatorCode = code;
         void call('settings.set', { key: 'creatorCode', value: code }).catch(() => {});
         void call('settings.set', { key: 'creatorCodeAuto', value: true }).catch(() => {});
-        setApplied({ state: 'busy', text: `Saved. weener enters "${code}" by itself as soon as your Epic account is signed in.` });
-      } else setApplied({ state: 'error', text: `Couldn't check it right now (${msg}).` });
+        setApplied({ state: 'busy', text: t('onboarding.creator.saved', { code }) });
+      } else setApplied({ state: 'error', text: t('onboarding.creator.error', { message: msg }) });
     }
   };
   const hasCode = !!choices.creatorCode.trim();
   const status = applied
     ? { color: applied.state === 'ok' ? '#59bf40' : applied.state === 'busy' ? '#8b929a' : '#d94126', text: applied.text }
     : choices.creatorCode.trim().toLowerCase() === DEFAULT_CREATOR_CODE
-      ? { color: '#8b929a', text: `"${DEFAULT_CREATOR_CODE}" is weener's own code: it supports weener directly. #ad` }
+      ? { color: '#8b929a', text: t('onboarding.creator.ownCode', { code: DEFAULT_CREATOR_CODE }) }
       : null;
   // Reworked 2026-12-13 (user: "also improve this page"): the code, its check and "no code" on one
   // row; the automatic entry under it; other ways to support weener apart, under Steam's small heading.
   return (
     <div style={txt}>
-      <p style={{ marginTop: 4 }}>Fortnite Item Shop and Epic Games Store purchases can credit a creator. It costs you nothing: Epic pays the creator a share. weener can enter the code for you.</p>
-      <div style={heading}>Creator code</div>
-      <div style={{ ...row, padding: '2px 0' }}>
-        <input className="DialogInput DialogInputPlaceholder DialogTextInputBase" style={{ width: 240 }} value={choices.creatorCode} placeholder="Creator code" onChange={(e: any) => ((choices.creatorCode = e.target.value), setApplied(null), bump((n) => n + 1))} />
-        <button type="button" className={btn} style={{ width: 'auto', padding: '0 18px' }} disabled={!hasCode || (applied !== null && applied.state === 'busy')} onClick={() => void apply()}>
-          {applied && applied.state === 'busy' && applied.text === 'Checking…' ? 'Checking…' : 'Apply'}
-        </button>
+      <p style={{ marginTop: 4 }}>{t('onboarding.creator.intro')}</p>
+      <div style={heading}>{t('onboarding.creator.heading')}</div>
+      <Group row style={{ ...row, padding: '2px 0' }}>
+        {/* Steam's text field: a controller reaches it, and Big Picture brings up its keyboard */}
+        {/* Big Picture's buttons are larger: the field takes what's left of the row (a fixed 360 px
+            pushed "Don't use a code" past the dialog's edge; user, 2026-12-15) */}
+        <div style={guideInBigPicture ? { flex: 1, minWidth: 0 } : { width: 240, flex: 'none' }}>
+          <TextInput spellCheck={false} value={choices.creatorCode} placeholder={t('onboarding.creator.placeholder')} onChange={(v) => ((choices.creatorCode = v), setApplied(null), bump((n) => n + 1))} />
+        </div>
+        <Btn style={guideInBigPicture ? {} : { padding: '0 18px' }} disabled={!hasCode || (applied !== null && applied.state === 'busy')} onClick={() => void apply()}>
+          {applied && applied.state === 'busy' && applied.checking ? t('onboarding.creator.checking') : t('onboarding.creator.apply')}
+        </Btn>
         {applied && (applied.state === 'ok' || applied.state === 'bad') ? <Mark ok={applied.state === 'ok'} /> : null}
         {/* No creator code at all (user, 2026-12-10): leaves the code empty and the automatic entry off,
             then moves on like Next. */}
-        <button
-          type="button"
-          className={btn}
-          style={{ width: 'auto', padding: '0 14px', marginLeft: 'auto' }}
+        <Btn
+          style={{ marginLeft: 'auto' }}
           onClick={() => {
             choices.creatorCode = '';
             choices.creatorAuto = false;
@@ -513,29 +604,29 @@ function Creator() {
             goNext && goNext();
           }}
         >
-          Don't use a code
-        </button>
-      </div>
+          {t('onboarding.creator.noCode')}
+        </Btn>
+      </Group>
       <div style={{ fontSize: 13, minHeight: 20, color: status ? status.color : '#8b929a' }}>{status ? status.text : ' '}</div>
       <div style={{ marginTop: 10 }}>
-        <Tick checked={choices.creatorAuto && hasCode} disabled={!hasCode} label="Enter it for me in the Item Shop and at checkout" onChange={(v) => ((choices.creatorAuto = v), bump((n) => n + 1))} />
+        <Tick checked={choices.creatorAuto && hasCode} disabled={!hasCode} label={t('onboarding.creator.auto')} onChange={(v) => ((choices.creatorAuto = v), bump((n) => n + 1))} />
       </div>
-      <div style={{ fontSize: 12, color: '#8b929a', margin: '2px 0 0 30px' }}>Epic keeps a code for 14 days; weener renews it so it doesn't run out. Turn it off any time in Steam Settings → weener.</div>
+      <div style={{ fontSize: 12, color: '#8b929a', margin: '2px 0 0 30px' }}>{t('onboarding.creator.autoNote')}</div>
       {KOFI_URL || SUPPORT_URL ? (
         <div>
-          <div style={{ ...heading, marginTop: 22, paddingTop: 14, borderTop: '1px solid rgba(255,255,255,0.08)' }}>Other ways to support weener</div>
-          <div style={{ ...row, padding: '2px 0' }}>
+          <div style={{ ...heading, marginTop: 22, paddingTop: 14, borderTop: '1px solid rgba(255,255,255,0.08)' }}>{t('onboarding.creator.otherWays')}</div>
+          <Group row style={{ ...row, padding: '2px 0' }}>
             {KOFI_URL ? (
-              <button type="button" className={btn} style={{ width: 'auto', padding: '0 18px' }} onClick={() => steamOpen(KOFI_URL)}>
+              <Btn style={guideInBigPicture ? {} : { padding: '0 18px' }} onClick={() => steamOpen(KOFI_URL)}>
                 Ko-fi
-              </button>
+              </Btn>
             ) : null}
             {SUPPORT_URL ? (
-              <button type="button" className={btn} style={{ width: 'auto', padding: '0 18px' }} onClick={() => steamOpen(SUPPORT_URL)}>
-                Support page
-              </button>
+              <Btn style={guideInBigPicture ? {} : { padding: '0 18px' }} onClick={() => steamOpen(SUPPORT_URL)}>
+                {t('onboarding.creator.supportPage')}
+              </Btn>
             ) : null}
-          </div>
+          </Group>
         </div>
       ) : null}
     </div>
@@ -565,15 +656,15 @@ function Finished() {
   // blue checkmark")
   const [allSet, setAllSet] = useState(false);
   useEffect(() => {
-    const add = (l: string) => (l === 'All set.' ? setAllSet(true) : setLines((x) => [...x, l]));
+    const add = (l: string) => (l === ALL_SET ? setAllSet(true) : setLines((x) => [...x, l]));
     const offs = [
       on('launcher.import', (e: any) => {
-        if (e && e.state === 'error') add(`${e.appName}: ${e.message}`);
+        if (e && e.state === 'error') add(t('onboarding.finished.importError', { app: e.appName, message: epicdMessage(e) }));
         if (e && (e.state === 'done' || e.state === 'error')) setProg((p) => (p ? { ...p, done: Math.min(p.total, p.done + 1) } : p));
       }),
-      on('launcher.migrateFailed', (e: any) => add(`Import stopped: ${(e && e.message) || 'unknown problem'}`)),
+      on('launcher.migrateFailed', (e: any) => add(t('onboarding.finished.importStopped', { message: epicdMessage(e) || t('onboarding.finished.unknownProblem') }))),
       on('launcher.migrated', (e: any) => {
-        if (e.moves) add(`${e.moves} game(s) moving to Steam's folders.`);
+        if (e.moves) add(tn('onboarding.finished.movingToSteam', Number(e.moves)));
         else setAllSet(true);
         setProg((p) => (p ? { ...p, done: p.total, phase: e.moves ? 'move' : 'done' } : p));
         // Steam's own Move Content dialog with its progress bar (user, 2026-12-10)
@@ -596,12 +687,12 @@ function Finished() {
   if (allSet)
     return (
       <div style={{ ...txt, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center', minHeight: 380 }}>
-        <svg viewBox="0 0 64 64" width="84" height="84" role="img" aria-label="done">
+        <svg viewBox="0 0 64 64" width="84" height="84" role="img" aria-label={t('onboarding.finished.doneLabel')}>
           <circle cx="32" cy="32" r="30" fill="#1a9fff" />
           <path d="M19 33.5l9 9 17-19" stroke="#fff" strokeWidth="5" fill="none" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
-        <div style={{ color: '#ffffff', fontSize: 26, fontWeight: 700, marginTop: 18 }}>All set</div>
-        <div style={{ marginTop: 6, maxWidth: 460 }}>Your Epic games are in your Steam library. You can change any of this in Steam Settings → weener.</div>
+        <div style={{ color: '#ffffff', fontSize: 26, fontWeight: 700, marginTop: 18 }}>{t('onboarding.finished.allSet')}</div>
+        <div style={{ marginTop: 6, maxWidth: 460 }}>{t('onboarding.finished.allSetBody')}</div>
         {lines.map((l, i) => (
           <div key={i} style={{ fontSize: 13, marginTop: i ? 2 : 14 }}>
             {l}
@@ -611,7 +702,7 @@ function Finished() {
     );
   return (
     <div style={txt}>
-      <p style={{ marginTop: 4 }}>weener is setting things up. You can close this; it keeps going in the background.</p>
+      <p style={{ marginTop: 4 }}>{t('onboarding.finished.setting')}</p>
       {lines.map((l, i) => (
         <div key={i} style={{ fontSize: 13 }}>
           {l}
@@ -621,7 +712,7 @@ function Finished() {
         <div style={{ marginTop: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#dcdedf' }}>
             <Spinner size={16} />
-            {prog.phase === 'import' ? `Importing ${prog.done} of ${prog.total}…` : "Moving games: Steam's Move Content window shows the progress."}
+            {prog.phase === 'import' ? t('onboarding.finished.importing', { done: prog.done, total: prog.total }) : t('onboarding.finished.moving')}
           </div>
           {/* Steam's progress bar look (Downloads' blue on dark) */}
           <div style={{ height: 6, background: '#3d4450', borderRadius: 3, marginTop: 6, overflow: 'hidden' }}>
@@ -644,19 +735,19 @@ async function finishUp(add: (l: string) => void, started: (total: number) => vo
   // a skipped import page imports nothing
   const games = skipped.has(IMPORT_PAGE) ? [] : [...choices.importGames].filter(([, base]) => !!base);
   if (!games.length) {
-    add('All set.');
+    add(ALL_SET);
     return;
   }
   const byName = new Map(allEpicGames().map((g) => [g.appName, g.appId]));
-  add(`Importing ${games.length} game(s) from the Epic Games Launcher…`);
+  add(tn('onboarding.finished.importingFromLauncher', games.length));
   started(games.length);
   const r: any = await call('launcher.migrate', {
     games: games.map(([appName, lib]) => ({ appName, appId: byName.get(appName) || 0, base: lib.replace(/\\+$/, '') + '\\steamapps\\epic' })),
     closeLauncher: choices.closeLauncher,
     removeStartup: choices.closeLauncher,
-  }).catch((e: any) => add(`Couldn't import: ${String((e && e.message) || e)}`));
+  }).catch((e: any) => add(t('onboarding.finished.couldntImport', { message: String((e && e.message) || e) })));
   // no Epic account yet: epicd keeps the import and it runs after the first sign-in
-  if (r && r.waiting) add('Your Epic Games Launcher games are imported as soon as you sign in to an Epic account that owns them.');
+  if (r && r.waiting) add(t('onboarding.finished.waitingForSignIn'));
   return r;
 }
 
@@ -685,32 +776,66 @@ function watchPendingImport() {
   });
 }
 
-const META: Array<{ title: string; description?: string; body: () => any }> = [
-  { title: 'Welcome to weener!', body: () => <Welcome /> },
-  { title: IMPORT_PAGE, description: "These will move your games to steam's folders, you can choose to keep your current install of the Epic Games Launcher (if this breaks)", body: () => <LauncherImport /> },
-  { title: 'Add your accounts', description: 'Sign in to your Epic accounts. You can add more than one; games from all of them show in your Steam library.', body: () => <Accounts /> },
-  { title: 'Show your Steam game on Fortnite and Epic?', description: 'While you play a game on Steam, your Epic friends can see it.', body: () => <SteamStatus /> },
-  { title: CREATOR_PAGE, body: () => <Creator /> },
-  { title: 'Finished', body: () => <Finished /> },
+/** The guide's pages; `id` is what Skip remembers, the texts are read when the page is drawn. */
+const META: Array<{ id: string; title: () => string; description?: () => string; body: () => any }> = [
+  { id: 'welcome', title: () => t('onboarding.welcome.title'), body: () => <Welcome /> },
+  { id: IMPORT_PAGE, title: () => t('onboarding.launcher.title'), description: () => t('onboarding.launcher.description'), body: () => <LauncherImport /> },
+  { id: 'accounts', title: () => t('onboarding.accounts.title'), description: () => t('onboarding.accounts.description'), body: () => <Accounts /> },
+  { id: 'steamStatus', title: () => t('onboarding.steamStatus.title'), description: () => t('onboarding.steamStatus.description'), body: () => <SteamStatus /> },
+  { id: CREATOR_PAGE, title: () => t('onboarding.creator.title'), body: () => <Creator /> },
+  { id: 'finished', title: () => t('onboarding.finished.title'), body: () => <Finished /> },
 ];
 
 function Guide(props: { closeModal?: () => void }) {
+  const PAGES = META.length;
   const parts = findSteamParts();
   const [p, setP] = useState(page);
   useEffect(() => void (page = p), [p]);
   // Back first, on the left (user, 2026-12-10: "move back to the left"): Steam's dialog always draws
-  // OK, middle, cancel; CSS order moves its middle button (Back) to the front of that button row.
+  // OK, middle, cancel; CSS order moves the Back button to the front of that button row. Not in Big
+  // Picture: its controller navigation follows the buttons' real order, so a button moved by CSS
+  // couldn't be reached with the D-pad (user, 2026-12-15: "cant go left to close?!"). There Steam's own
+  // order stays (Next, Skip, Back/Close, like its own dialogs), and Back (Close on the first page)
+  // is the cancel button, the one B presses: B goes back, as everywhere in Big Picture.
   const [root, setRoot] = useState<any>(null);
+  const backText = steamOr('#Button_Prev', 'Back');
+  const closeText = steamOr('#Generic_Close', 'Close');
+  const bp = guideInBigPicture;
+  // Big Picture: each page starts with Next focused (focus stayed on the button in the same place,
+  // e.g. Close after going Back; Steam's controller focus follows DOM focus). A dialog remounted per
+  // page lost focus altogether, 2026-12-15.
+  const last = p >= PAGES - 1;
+  const okText = last ? steamOr('#Button_Done', 'Done') : p === PAGES - 2 ? steamOr('#GuidedTour_Frame_Finish', 'Finish') : steamOr('#Button_Next', 'Next');
   useEffect(() => {
+    if (!bp || !root) return;
     try {
-      const doc = root && root.ownerDocument;
-      const back = doc && [...doc.querySelectorAll('button, .DialogButton')].find((b: any) => (b.textContent || '').trim() === 'Back');
-      if (back && back.style.order !== '-1') back.style.order = '-1';
+      let box: any = root;
+      for (let i = 0; box && i < 10; i++, box = box.parentElement) {
+        const b = [...box.querySelectorAll('button, .DialogButton')].find((x: any) => (x.textContent || '').trim() === okText);
+        if (b) {
+          b.focus();
+          break;
+        }
+      }
+    } catch {}
+  }, [p, root]);
+  useEffect(() => {
+    if (bp) return;
+    try {
+      // only inside this dialog
+      const first = backText;
+      let box: any = root;
+      for (let i = 0; box && i < 10; i++, box = box.parentElement) {
+        const b = [...box.querySelectorAll('button, .DialogButton')].find((x: any) => (x.textContent || '').trim() === first);
+        if (b) {
+          if (b.style.order !== '-1') b.style.order = '-1';
+          break;
+        }
+      }
     } catch {}
   });
   if (!parts) return null;
-  const m = META[p];
-  const last = p === PAGES - 1;
+  const m = META[Math.min(p, PAGES - 1)];
   goNext = last ? null : () => setP(p + 1);
   const close = () => {
     if (!last) void call('settings.set', { key: 'onboardingDone', value: true }).catch(() => {});
@@ -718,19 +843,28 @@ function Guide(props: { closeModal?: () => void }) {
     open = null;
   };
   return h(parts.Dialog, {
-    strTitle: m.title,
-    strDescription: m.description,
-    strOKButtonText: last ? 'Done' : p === PAGES - 2 ? 'Finish' : 'Next',
-    onOK: () => (last ? close() : (skipped.delete(m.title), setP(p + 1))),
-    ...(p > 0 && !last ? { strMiddleButtonText: 'Back', onMiddleButton: () => setP(p - 1) } : {}),
+    strTitle: m.title(),
+    strDescription: m.description ? m.description() : undefined,
+    strOKButtonText: okText,
+    onOK: () => (last ? close() : (skipped.delete(m.id), setP(p + 1))),
     // Skip: on to the next page without applying this one's choice (it replaced "Later")
-    strCancelButtonText: last ? 'Close' : 'Skip',
-    onCancel: last ? close : () => (skipped.add(m.title), setP(p + 1)),
+    ...(bp
+      ? {
+          ...(last ? {} : { strMiddleButtonText: steamOr('#Button_Skip', 'Skip'), onMiddleButton: () => (skipped.add(m.id), setP(p + 1)) }),
+          strCancelButtonText: p > 0 && !last ? backText : closeText,
+          onCancel: p > 0 && !last ? () => setP(p - 1) : close,
+        }
+      : {
+          ...(p > 0 && !last ? { strMiddleButtonText: backText, onMiddleButton: () => setP(p - 1) } : {}),
+          strCancelButtonText: last ? closeText : steamOr('#Button_Skip', 'Skip'),
+          onCancel: last ? close : () => (skipped.add(m.id), setP(p + 1)),
+        }),
     children: (
       <div key={p} ref={(el: any) => el && el !== root && setRoot(el)}>
         {m.body()}
-        {/* The version, bottom left, level with Steam's buttons (user, 2026-12-09). */}
-        <div style={{ position: 'fixed', left: 36, bottom: 30, fontSize: 12, color: '#8b929a', pointerEvents: 'none' }}>weener {VERSION_LABEL}</div>
+        {/* The version, bottom left, level with Steam's buttons (user, 2026-12-09). Big Picture's
+            modal isn't the whole window: there it ends the page instead. */}
+        <div style={bp ? { fontSize: 13, color: '#8b929a', marginTop: 16 } : { position: 'fixed', left: 36, bottom: 30, fontSize: 12, color: '#8b929a', pointerEvents: 'none' }}>weener {VERSION_LABEL}</div>
       </div>
     ),
   });
@@ -750,12 +884,17 @@ function closeGuide(done: boolean) {
  */
 export function openGuide(fromStart = false): boolean {
   const parts = findSteamParts();
-  const w = mainWindow();
+  const bp = guideGoesToBigPicture();
+  const w = bp ? bigPictureWindow() : mainWindow();
   if (!parts || !w) return false;
   if (open || opening) return true;
   if (fromStart) page = 0;
   opening = true;
-  Promise.resolve(parts.show(<Guide />, w, { strTitle: 'weener', bForcePopOut: true, popupWidth: 760, popupHeight: 620, fnOnClose: () => (open = null) }))
+  guideInBigPicture = bp;
+  watchGuideSignIn();
+  // In Big Picture: a modal in Big Picture's own window (the desktop window can't be seen there).
+  const opts = bp ? { strTitle: 'weener', fnOnClose: () => (open = null) } : { strTitle: 'weener', bForcePopOut: true, popupWidth: 760, popupHeight: 620, fnOnClose: () => (open = null) };
+  Promise.resolve(parts.show(<Guide />, w, opts))
     .then((handle: any) => (open = handle || null))
     .catch((e: any) => console.warn('[weener] onboarding', e))
     .finally(() => (opening = false));

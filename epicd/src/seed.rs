@@ -93,10 +93,11 @@ pub fn seed(steam: &Path) -> String {
         let Some((_, Node::Map(list))) = top.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("shortcuts")) else { continue };
         let mut added = Vec::new();
         for (app, title, ns, cat) in STARTERS {
-            let id = crate::presetid::preset_id(ns, cat);
-            if known[*app]["removed"].as_bool() == Some(true) || launches.iter().any(|l| l.trim() == format!("launch {app}")) || ids.contains(&id) {
+            let preset = crate::presetid::preset_id(ns, cat);
+            if known[*app]["removed"].as_bool() == Some(true) || launches.iter().any(|l| l.trim() == format!("launch {app}")) || (crate::presetid::ENABLED && ids.contains(&preset)) {
                 continue;
             }
+            let id = if crate::presetid::ENABLED { preset } else { crate::presetid::random_id(&ids) };
             let key = (0..).map(|n: u32| n.to_string()).find(|k| !list.iter().any(|(x, _)| x == k)).unwrap_or_default();
             list.push((key, entry(id, title, &exe, &dir, app)));
             added.push(*title);
@@ -142,7 +143,9 @@ mod tests {
         let top = crate::shortcutsvdf::parse(&b).unwrap();
         let ids: Vec<u32> = crate::shortcutsvdf::entries(&top).iter().map(|e| e.0).collect();
         assert_eq!(ids.len(), 4);
-        assert!(ids.contains(&crate::presetid::preset_id("fn", "4fe75bbc5a674f4f9b356b5c90567da5")));
+        // Steam-like random ids now (presetid::ENABLED off), all different and in Steam's range
+        assert!(ids.iter().all(|&i| i >= 0x8000_1388));
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 4);
         // Again: nothing new.
         assert_eq!(super::seed(&dir), "nothing to add");
         let _ = std::fs::remove_dir_all(dir);

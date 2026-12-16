@@ -1,0 +1,12 @@
+{
+  "need_restart": "You need to restart Steam in order to do this.",
+  "waiting": "Waiting for you to close {name}…",
+  "waiting_more_one": "Waiting for you to close {name} and {count} more…",
+  "waiting_more_other": "Waiting for you to close {name} and {count} more…",
+  "the_game": "the game",
+  "waiting_description": "Steam restarts as soon as it closes.",
+  "close_game": "Close Game",
+  "tip_update": "Restart Steam to update weener to {version}",
+  "tip_libraries": "Restart to finish syncing your game libraries",
+  "tip_both": "Restart Steam to update weener to {version}. Restart to finish syncing your game libraries"
+}

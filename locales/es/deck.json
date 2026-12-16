@@ -1,0 +1,13 @@
+{
+  "valve": "Calificación de Valve para la versión de Steam de este juego. Valve no ha probado la versión de Epic.",
+  "protondb": "Calificado como {tier} por jugadores de ProtonDB, no por Valve.",
+  "protondb_tweaks": "Calificado como {tier} por jugadores de ProtonDB, no por Valve. Funciona, pero puede necesitar ajustes.",
+  "protondb_borked": "Calificado como {tier} por jugadores de ProtonDB, no por Valve. No funciona.",
+  "tier": {
+    "platinum": "Platino",
+    "gold": "Oro",
+    "silver": "Plata",
+    "bronze": "Bronce",
+    "borked": "Roto"
+  }
+}

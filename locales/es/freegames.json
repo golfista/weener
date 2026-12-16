@@ -1,0 +1,142 @@
+{
+  "claimer": {
+    "label": "Reclamar juegos gratis automáticamente (complemento)",
+    "description": "Un complemento opcional agrega los juegos gratis de Epic a cada cuenta de Epic con sesión iniciada, y los juegos gratis de Steam a tu cuenta de Steam, en cuanto salen. No forma parte del código abierto de weener: al activarlo, se descarga desde el servidor de weener y weener lo ejecuta solo con la firma de weener. Espera mientras juegas o cuando el equipo está ocupado, y te deja a ti los captchas y las verificaciones de edad. Solo se completan pedidos gratuitos; nunca se tocan los datos de pago."
+  },
+  "claim": {
+    "now": "Reclamar ahora",
+    "claiming": "Reclamando…"
+  },
+  "headline": {
+    "off": "El reclamo de juegos gratis está desactivado",
+    "getting": "Obteniendo el complemento para reclamar juegos gratis…",
+    "error": "El reclamo de juegos gratis no funciona: {error}",
+    "unknownError": "error desconocido",
+    "starting": "Iniciando el reclamo de juegos gratis…",
+    "claiming": "Reclamando…",
+    "waiting": "En espera: {reason}",
+    "checking": "Revisando…",
+    "toGo_one": "{count} reclamo pendiente",
+    "toGo_other": "{count} reclamos pendientes",
+    "needYou_one": "{count} te necesita",
+    "needYou_other": "{count} te necesitan",
+    "join": "{first}, {second}",
+    "needYouBelow_one": "{count} reclamo te necesita (abajo)",
+    "needYouBelow_other": "{count} reclamos te necesitan (abajo)",
+    "allClaimed": "Todos los juegos gratis están reclamados",
+    "nothing": "No hay nada que reclamar por ahora"
+  },
+  "status": {
+    "lastChecked": "Última revisión {time}",
+    "nextCheck": "próxima revisión {time}",
+    "waiting": "weener reclama cuando dejes de jugar y el equipo esté inactivo, o ahora mismo con Reclamar ahora.",
+    "oneAtATime": "Las cuentas se reclaman una por una, con unos minutos de diferencia.",
+    "addonVersion": "Complemento de reclamo {version}."
+  },
+  "time": {
+    "justNow": "hace un momento",
+    "lessThanMinute": "menos de un minuto",
+    "in": "en {time}",
+    "ago": "hace {time}",
+    "minutes": "{count} min",
+    "hours": "{count} h",
+    "days_one": "{count} día",
+    "days_other": "{count} días",
+    "left": "quedan {time}",
+    "leftNormally": "quedan {time} · normalmente {price}"
+  },
+  "state": {
+    "notClaimedYet": "Aún no reclamado",
+    "offForAccount": "Desactivado para esta cuenta",
+    "claimed": "Reclamado",
+    "inLibrary": "En la biblioteca",
+    "unavailable": "No disponible para esta cuenta",
+    "needsSignIn": "Necesita iniciar sesión en la tienda",
+    "needsYou": "Te necesita: {detail}",
+    "needsYouOpen": "Te necesita: ábrelo para terminar",
+    "failed": "No funcionó, weener lo intentará de nuevo más tarde"
+  },
+  "now": {
+    "heading": "Gratis ahora",
+    "loading": "Cargando los regalos…",
+    "nothing": "No hay nada gratis por ahora",
+    "nextStarts": "El próximo regalo empieza {time}.",
+    "freeUntil": "Gratis hasta el {date}",
+    "finishFor": "Terminar para {name}"
+  },
+  "steam": {
+    "freeToKeep": "Steam · gratis para quedártelo",
+    "freeToKeepNormally": "Steam · gratis para quedártelo · normalmente {price}",
+    "off": "Desactivado para Steam"
+  },
+  "upcoming": {
+    "heading": "Próximamente",
+    "range": "Gratis del {from} ({relative}) al {to}",
+    "willClaim": "weener lo reclama en cuanto empiece."
+  },
+  "finishing": {
+    "label": "Terminando {game} como {account}",
+    "description": "Cuando termines en el navegador de Steam, weener volverá a revisar el juego.",
+    "descriptionBack": "Cuando termines en el navegador de Steam, vuelve a {name}; weener volverá a revisar el juego.",
+    "switchBack": "Volver a {name}"
+  },
+  "storeSignIn": {
+    "label": "{name} necesita iniciar sesión una vez en la Epic Games Store",
+    "description": "weener cambia a esta cuenta, abre el inicio de sesión de la tienda de Epic y vuelve a la cuenta anterior cuando hayas iniciado sesión. Después reclama por sí solo para esta cuenta.",
+    "button": "Iniciar sesión para {name}",
+    "waiting": "Esperando el inicio de sesión…"
+  },
+  "accounts": {
+    "heading": "Cuentas",
+    "claimFor": "Reclamar para {name}",
+    "needsStore": "Cuenta de Epic · primero necesita iniciar sesión una vez en la Epic Games Store (arriba)",
+    "active": "Cuenta de Epic · activa",
+    "background": "Cuenta de Epic · se reclama en segundo plano con el inicio de sesión de esta cuenta en la tienda",
+    "noneLabel": "No hay ninguna cuenta de Epic con sesión iniciada",
+    "noneDescription": "Agrega una en la página de weener y se reclamarán sus juegos gratis a partir de entonces.",
+    "steamLabel": "Reclamar los juegos gratis de Steam para quedártelos",
+    "steamDescription": "Para la cuenta de Steam con la que iniciaste sesión. Nunca fines de semana gratis ni juegos gratuitos."
+  },
+  "hide": {
+    "heading": "Ocultar juegos gratis",
+    "slopLabel": "Ocultar juegos gratis de baja calidad",
+    "slopDescription": "Los juegos gratis de Epic que nunca instalaste ni jugaste se ocultan en la biblioteca de Steam cuando su puntuación es baja: reseñas de Steam, críticos (OpenCritic), la valoración de jugadores de Epic, si el juego está en Steam y su precio normal. Los juegos que compraste nunca se ocultan. Los juegos ocultos van a la colección {hidden} de Steam; al desactivar esto, se muestran de nuevo.",
+    "unplayedLabel": "Ocultar juegos gratis que nunca has jugado",
+    "unplayedDescription": "Los juegos gratis de Epic (reclamados o de $0, que ninguna de tus cuentas compró) sin tiempo de juego y sin instalar van a la colección {hidden} de Steam, sin importar su puntuación. Un juego vuelve en cuanto lo instalas o lo juegas, y uno que dejes de ocultar sigue visible. Al desactivar esto, se muestran todos de nuevo.",
+    "unplayedCount_one": "{count} juego gratis sin jugar oculto",
+    "unplayedCount_other": "{count} juegos gratis sin jugar ocultos",
+    "unplayedCountDescription": "En la colección {hidden} de Steam (Biblioteca → {hidden}). Muéstralos todos de nuevo desactivando el interruptor.",
+    "showList": "Mostrar lista",
+    "hideList": "Ocultar lista",
+    "neverPlayed": "Nunca jugado · oculto por weener",
+    "unhide": "Dejar de ocultar",
+    "needsLabel": "Algunos juegos esperan el historial de pedidos de una cuenta",
+    "needsDescription": "weener solo oculta juegos que ninguna cuenta con sesión iniciada compró, así que un juego espera hasta que se lea el historial de pedidos de cada cuenta que lo tiene. Aún falta: {names} (el inicio de sesión de arriba lo lee).",
+    "needsDescriptionSignIn": "weener solo oculta juegos que ninguna cuenta con sesión iniciada compró, así que un juego espera hasta que se lea el historial de pedidos de cada cuenta que lo tiene. Aún falta: {names} (un inicio de sesión en la Epic Games Store para esa cuenta).",
+    "scored_one": "{count} juego gratis puntuado",
+    "scored_other": "{count} juegos gratis puntuados",
+    "scoredSummary": "{hide} por debajo del límite (60 de 100) · {keep} conservados · {unknown} sin datos suficientes (nunca se ocultan)",
+    "showScores": "Mostrar puntuaciones",
+    "hideScores": "Ocultar puntuaciones",
+    "hiddenBy": "Oculto por weener",
+    "score": "puntuación {score}",
+    "tagLow": "Puntuación baja, no oculto (dejaste de ocultarlo, o espera un historial de pedidos)",
+    "tagKept": "Conservado",
+    "tagUnknown": "Sin datos suficientes"
+  },
+  "signal": {
+    "steam": "Steam {what}",
+    "epic": "Valoración de Epic {what}",
+    "price": "normalmente {what}"
+  },
+  "art": {
+    "open": "Abrir en tu biblioteca"
+  },
+  "notes": {
+    "label": "Juego gratis reclamado",
+    "untitled": "Un juego gratis",
+    "epic": "Agregado a {account} en la Epic Games Store",
+    "epicAnon": "Agregado a tu cuenta de Epic en la Epic Games Store",
+    "steam": "Agregado a tu biblioteca de Steam"
+  }
+}

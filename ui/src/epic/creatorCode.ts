@@ -8,6 +8,7 @@
 
 import { h, useState } from '../h';
 import { call } from '../ipc';
+import { t } from '../i18n';
 import { mainWindow } from '../steam/router';
 import { DEFAULT_CREATOR_CODE, Tick, findSteamParts } from '../pages/Onboarding';
 
@@ -38,7 +39,7 @@ function Prompt(props: { closeModal?: () => void; code: string }) {
   const apply = async () => {
     const c = code.trim();
     if (!c) return props.closeModal && props.closeModal();
-    setMsg('Applying…');
+    setMsg(t('friends.creator.applying'));
     try {
       await call('sac.apply', { code: c });
       if (remember) {
@@ -52,11 +53,11 @@ function Prompt(props: { closeModal?: () => void; code: string }) {
     }
   };
   return h(parts.Dialog, {
-    strTitle: 'Support a creator',
-    strDescription: 'Your Item Shop purchases can support a creator.',
-    strOKButtonText: 'Apply',
+    strTitle: t('friends.creator.title'),
+    strDescription: t('friends.creator.description'),
+    strOKButtonText: t('friends.creator.apply'),
     onOK: () => void apply(),
-    strCancelButtonText: 'Not now',
+    strCancelButtonText: t('friends.creator.notNow'),
     onCancel: () => props.closeModal && props.closeModal(),
     bOKDisabled: !code.trim(),
     children: h(
@@ -65,11 +66,11 @@ function Prompt(props: { closeModal?: () => void; code: string }) {
       h(
         'div',
         { style: { display: 'flex', alignItems: 'center', gap: 12, padding: '6px 0' } },
-        h('span', { style: { width: 110 } }, 'Creator code'),
-        h('input', { className: 'DialogInput DialogInputPlaceholder DialogTextInputBase', style: { width: 240 }, value: code, placeholder: 'Creator code', onChange: (e: any) => setCode(e.target.value) }),
+        h('span', { style: { width: 110 } }, t('friends.creator.code')),
+        h('input', { className: 'DialogInput DialogInputPlaceholder DialogTextInputBase', style: { width: 240 }, value: code, placeholder: t('friends.creator.code'), onChange: (e: any) => setCode(e.target.value) }),
       ),
-      h('div', { style: { fontSize: 13, color: '#8b929a', marginLeft: 122 } }, 'Code "golfista" supports weener directly! #ad'),
-      h(Tick, { checked: remember, label: 'Remember it and apply it automatically (refreshed so it doesn’t expire)', onChange: setRemember }),
+      h('div', { style: { fontSize: 13, color: '#8b929a', marginLeft: 122 } }, t('friends.creator.supportsWeener', { code: DEFAULT_CREATOR_CODE })),
+      h(Tick, { checked: remember, label: t('friends.creator.remember'), onChange: setRemember }),
       msg ? h('div', { style: { fontSize: 12, color: '#8b929a' } }, msg) : null,
     ),
   });
@@ -99,7 +100,7 @@ async function onShopOpened() {
     if (!parts || !w) return;
     await call('settings.set', { key: 'creatorCodeAskedAt', value: now }).catch(() => {});
     // Its own window (like Steam's survey prompt): the Item Shop stays usable behind it.
-    void Promise.resolve(parts.show(h(Prompt, { code: code || DEFAULT_CREATOR_CODE }), w, { strTitle: 'Support a creator', bForcePopOut: true, popupWidth: 620, popupHeight: 360 })).catch(() => {});
+    void Promise.resolve(parts.show(h(Prompt, { code: code || DEFAULT_CREATOR_CODE }), w, { strTitle: t('friends.creator.title'), bForcePopOut: true, popupWidth: 620, popupHeight: 360 })).catch(() => {});
   } finally {
     busy = false;
   }

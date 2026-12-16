@@ -121,26 +121,26 @@ pub fn fetch_own_key(state: &Arc<State>, username: &str) -> Result<String, Strin
                 last = step.clone();
             }
             match step.as_str() {
-                "done" => return v["key"].as_str().filter(|k| !k.is_empty()).map(str::to_string).ok_or_else(|| "SteamGridDB sent no key".to_string()),
+                "done" => return v["key"].as_str().filter(|k| !k.is_empty()).map(str::to_string).ok_or_else(|| crate::msg::err("sgdbNoKey", json!({}), "SteamGridDB sent no key")),
                 "consent" => {
                     consents += 1;
                     if consents > 3 {
-                        return Err("Steam's sign-in page didn't go through".into());
+                        return Err(crate::msg::err("sgdbSteamSignInFailed", json!({}), "Steam's sign-in page didn't go through"));
                     }
                 }
-                "steam-signed-out" => return Err("Steam's browser isn't signed in to Steam Community. Open the Community tab once, then try again.".into()),
-                "create-failed" => return Err("SteamGridDB didn't create an API key".into()),
+                "steam-signed-out" => return Err(crate::msg::err("sgdbSteamSignedOut", json!({}), "Steam's browser isn't signed in to Steam Community. Open the Community tab once, then try again.")),
+                "create-failed" => return Err(crate::msg::err("sgdbCreateFailed", json!({}), "SteamGridDB didn't create an API key")),
                 "needs-username" => return Err(NEEDS_USERNAME.into()),
-                "name-rejected" => return Err(format!("SteamGridDB: {}", v["reason"].as_str().unwrap_or("that username can't be used"))),
+                "name-rejected" => { let why = v["reason"].as_str().unwrap_or("that username can't be used"); return Err(crate::msg::err("sgdbNameRejected", json!({ "reason": why }), format!("SteamGridDB: {why}"))) },
                 // registered: the next round reads or creates the key
                 "registered" => {}
-                "sgdb-not-signed-in" if start.elapsed() > Duration::from_secs(20) => return Err("SteamGridDB didn't sign you in".into()),
+                "sgdb-not-signed-in" if start.elapsed() > Duration::from_secs(20) => return Err(crate::msg::err("sgdbNotSignedIn", json!({}), "SteamGridDB didn't sign you in")),
                 // Landed on SteamGridDB's return page without a usable page script: go to the site.
                 "sgdb-not-signed-in" => {}
                 _ => {}
             }
         }
-        Err("SteamGridDB took too long".into())
+        Err(crate::msg::err("sgdbTooLong", json!({}), "SteamGridDB took too long"))
     })();
     crate::hidden::close(state, "sgdb");
     result

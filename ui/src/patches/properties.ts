@@ -26,6 +26,7 @@ import { steamReact } from '../steam/modules';
 import { openInSteamBrowser } from '../steam/router';
 import { call } from '../ipc';
 import { JobAware } from './jobAware';
+import { t } from '../i18n';
 
 declare const appStore: any;
 declare const appDetailsStore: any;
@@ -315,10 +316,10 @@ function epicRow(create: any, type: any, verifyProps: any, appId: number) {
     {
       className: verifyProps.className,
       bottomSeparator: verifyProps.bottomSeparator,
-      label: 'Epic Games Store',
-      description: owner ? `Owned by ${owner.displayName}` : undefined,
+      label: t('gamepage.epic_store'),
+      description: owner ? t('gamepage.epic_row.owned_by', { name: owner.displayName }) : undefined,
       onClick: () => openInSteamBrowser(url),
-      children: 'Store page',
+      children: t('gamepage.epic_row.store_page'),
     },
     'weener-epic-row',
   );

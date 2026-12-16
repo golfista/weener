@@ -15,6 +15,7 @@
 
 import { h, useEffect, useState } from '../h';
 import { VERSION_LABEL } from '../version';
+import { steamText, t, type TKey } from '../i18n';
 /** The menus' entry for weener's settings page: "weener <version>" (user, 2026-12-10, instead of "weener Settings"). */
 const MENU_LABEL = `weener ${VERSION_LABEL}`;
 import type { JsxPatch } from '../steam/jsxhook';
@@ -22,7 +23,8 @@ import { call, on } from '../ipc';
 import { mainWindow, navigate, openInSteamBrowser } from '../steam/router';
 import { steamModules } from '../steam/modules';
 import { withBoundary } from './boundary';
-import { openEpicPage, startEpicSignIn, loginStatus } from '../epic/login';
+import { openEpicPage, startEpicSignIn, loginStatus, setAfterAccountAdded } from '../epic/login';
+import { openBigPictureAccountSwitcher } from '../epic/bigPictureAccount';
 import { EpicAvatar, epicPictureUrl } from '../epic/avatars';
 import { EpicDialogHost, EpicFriendsHost, epicOnlineCount, onEpicFriendsChanged, openEpicFriends } from '../epic/friendsWindow';
 import { epicAway, epicOnline, epicPlayingElsewhere, onEpicPresenceChanged } from '../epic/social';
@@ -84,7 +86,6 @@ function useAccounts(): Account[] {
 
 const Avatar = EpicAvatar;
 
-/** Steam's own "View Friends List (14 Online)" (its Friends menu), with the Epic count. */
 /** The signed-in Epic accounts and their changes (Big Picture's account page uses them too). */
 export function epicAccounts(): Account[] {
   // (Loaded on first use: Big Picture can ask before the desktop pill was ever drawn.)
@@ -101,13 +102,22 @@ export function switchEpicAccount(id: string): Promise<unknown> {
   return !a || a.active ? Promise.resolve() : call('accounts.setActive', { id }, 120000);
 }
 
+/** One of Steam's own texts with its values filled in; weener's `fallback` text (with {value}) only if Steam's table lacks the token. */
+export function steamOr(token: string, fallback: TKey, ...args: (string | number)[]): string {
+  const s = steamText(token, ...args);
+  return s === token ? t(fallback, { value: args[0] ?? '' }) : s;
+}
+const AT = '\u0001';
+/** A Steam text with one value (%1$s) as the text before it and after it, for rows that draw the value in their own element. */
+export function steamAround(token: string, fallback: TKey): [before: string, after: string] {
+  const s = steamOr(token, fallback, AT);
+  const i = s.indexOf(AT);
+  return i < 0 ? [s, ''] : [s.slice(0, i), s.slice(i + 1)];
+}
+
+/** Steam's own "View Friends List (14 Online)" (its Friends menu), with the Epic count. */
 function steamFriendsLabel(n: number): string {
-  const lm = (window as any).LocalizationManager;
-  try {
-    const t = n > 0 ? lm.LocalizeString('#Menu_ViewFriendsList', String(n)) : lm.LocalizeString('#Friends_GoToFriends');
-    if (t && !String(t).startsWith('#')) return String(t).replace('%1$s', String(n));
-  } catch {}
-  return n > 0 ? `View Friends List (${n} Online)` : 'View Friends List';
+  return n > 0 ? steamOr('#Menu_ViewFriendsList', 'account.fallback.friendsOnline', n) : steamOr('#Friends_GoToFriends', 'account.fallback.friends');
 }
 
 /**
@@ -210,7 +220,7 @@ function ModalHost() {
     const dialog = h(steamModal.Dialog, {
       strTitle: spec.title,
       strDescription: spec.description,
-      ...(spec.noButtons ? { bProgressDialog: true } : ok ? { strOKButtonText: spec.okText, onOK: () => (ok(), close()) } : { bAlertDialog: true, strOKButtonText: 'Cancel', onOK: close }),
+      ...(spec.noButtons ? { bProgressDialog: true } : ok ? { strOKButtonText: spec.okText, onOK: () => (ok(), close()) } : { bAlertDialog: true, strOKButtonText: steamText('#Button_Cancel'), onOK: close }),
       ...(spec.bare ? { className: 'weener-bare-dialog' } : spec.centered ? { className: 'weener-centered-dialog' } : {}),
       onCancel: close,
       closeModal: close,
@@ -236,7 +246,7 @@ function ModalHost() {
         'div',
         { style: { display: 'flex', justifyContent: 'center', gap: 12, marginTop: 30 } },
         spec.onOK ? h('button', { className: 'DialogButton _DialogLayout Primary Focusable', style: { width: 'auto', minWidth: 160 }, onClick: () => (spec.onOK!(), close()) }, spec.okText) : null,
-        h('button', { className: 'DialogButton _DialogLayout Focusable', style: { width: 'auto', minWidth: 160 }, onClick: close }, 'Cancel'),
+        h('button', { className: 'DialogButton _DialogLayout Focusable', style: { width: 'auto', minWidth: 160 }, onClick: close }, steamText('#Button_Cancel')),
       ),
     ),
   );
@@ -290,9 +300,10 @@ function choose(a: Account, props: { close: () => void; onChosen?: (id: string) 
   if (props.onChosen) done.then(() => props.onChosen!(a.id)).catch((e: any) => console.warn('[weener] switch', e));
 }
 
-function SteamSwitcher(props: { close: () => void; title?: string; text?: string; only?: string[]; onChosen?: (id: string) => void; onAdd?: () => void }) {
+function SteamSwitcher(props: { close: () => void; title?: string; text?: string; only?: string[]; onChosen?: (id: string) => void; onAdd?: () => void; pick?: StreamPick }) {
   const all = useAccounts();
-  const list = props.only ? all.filter((a) => props.only!.includes(a.id)) : all;
+  const list: Account[] = props.pick ? (props.pick.accounts as Account[]) : props.only ? all.filter((a) => props.only!.includes(a.id)) : all;
+  const pick = props.pick;
   const item = (key: string, cls: string, role: string, onClick: () => void, frame: any, name: string, sub: string) =>
     h(
       'div',
@@ -308,14 +319,14 @@ function SteamSwitcher(props: { close: () => void; title?: string; text?: string
   return h(
     'div',
     { className: SW.root },
-    h('div', { className: SW.head }, h('h2', { className: SW.title }, props.title || 'Change account'), h('div', { className: SW.text }, props.text || 'Select an Epic account or sign in with new credentials')),
+    h('div', { className: SW.head }, h('h2', { className: SW.title }, props.title || steamText('#ChangeUser_Title')), h('div', { className: SW.text }, props.text || t('account.chooser.subtitle'))),
     h(
       'div',
       { className: SW.list, role: 'list' },
       ...list.map((a) =>
-        item(a.id, SW.user, 'button', () => choose(a, props), h(Avatar, { account: a, size: 96, fill: true }), a.displayName, a.active ? 'Current account' : 'Epic account'),
+        item(a.id, SW.user, 'button', () => (pick ? (props.close(), pick.onPick(a.id)) : choose(a, props)), h(Avatar, { account: a, size: 96, fill: true }), a.displayName, a.active ? t('account.chooser.current') : t('account.epicAccount')),
       ),
-      props.onAdd ? item('+add', SW.add, 'link', props.onAdd, plusSvg(), 'Add Account', '') : props.only ? null : item('+add', SW.add, 'link', () => (props.close(), startSignIn()), plusSvg(), 'Add Account', ''),
+      pick ? null : props.onAdd ? item('+add', SW.add, 'link', props.onAdd, plusSvg(), steamText('#Login_AddAccount'), '') : props.only ? null : item('+add', SW.add, 'link', () => (props.close(), startSignIn()), plusSvg(), steamText('#Login_AddAccount'), ''),
     ),
   );
 }
@@ -357,7 +368,7 @@ function AccountTiles(props: { close: () => void; only?: string[]; onChosen?: (i
     h(
       'div',
       { style: { display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 28, marginTop: 24, flexWrap: 'wrap' } },
-      ...list.map((a) => tile(a.id, h(Avatar, { account: a, size: 60 }), () => choose(a, props), a.displayName, a.active ? 'Current account' : 'Epic account', a.active)),
+      ...list.map((a) => tile(a.id, h(Avatar, { account: a, size: 60 }), () => choose(a, props), a.displayName, a.active ? t('account.chooser.current') : t('account.epicAccount'), a.active)),
       h(
         'div',
         { key: addId, style: { position: 'relative' }, onMouseEnter: () => setHover(addId), onMouseLeave: () => setHover((x: string | null) => (x === addId ? null : x)) },
@@ -372,7 +383,7 @@ function AccountTiles(props: { close: () => void; only?: string[]; onChosen?: (i
           },
           '+',
         ),
-        hover === addId ? label('Add Account') : null,
+        hover === addId ? label(steamText('#Login_AddAccount')) : null,
       ),
     ),
   );
@@ -383,8 +394,8 @@ export function openSwitchForGame(appId: number) {
   const g = epicGame(appId);
   const owners = epicOwners(appId);
   if (!owners.length) return openEpicStorePage(appId);
-  const title = 'Switch account';
-  const text = `${g ? g.title : 'This game'} is owned by another of your Epic accounts. Switch to it to play.`;
+  const title = t('account.chooser.switchTitle');
+  const text = t('account.chooser.switchText', { game: g ? g.title : t('account.chooser.thisGame') });
   // Steam's own Change account window with the owning accounts (weener's copy only when Steam can't).
   void openEpicAccountChooser({ title, subtitle: text, only: owners }).then((ok) => ok || openModal(
     steamSwitcherCss()
@@ -397,11 +408,33 @@ export function openSwitchForGame(appId: number) {
  * WEENER → Settings "Choose the Epic account when launching": Steam's account picker with the
  * accounts that own the game; the chosen one becomes active, then the game starts.
  */
+/** Steam's "Play <game>", the launch account window's title. */
+function playTitle(g: { title: string } | null | undefined): string {
+  return g ? steamOr('#Steam_LaunchOption_Game', 'account.fallback.play', g.title) : t('account.chooser.playGame');
+}
+interface StreamPick {
+  accounts: { id: string; displayName: string; active?: boolean }[];
+  onPick: (id: string) => void;
+}
+/**
+ * "Stream from <PC>" with "Choose the Epic account when launching": which of that PC's accounts
+ * plays is asked here, on the PC about to stream, not on that PC's screen nobody sees (user,
+ * 2026-12-15: "can you make it show locally in the pc that's about to stream?"). Steam's Change
+ * account window with that PC's accounts; weener's copy when Steam can't show it.
+ */
+export function chooseAccountForStream(appId: number, device: string, accounts: StreamPick['accounts'], onPick: (id: string) => void) {
+  const g = epicGame(appId);
+  const title = playTitle(g);
+  const text = t('account.chooser.streamText', { device });
+  void openEpicAccountChooser({ title, subtitle: text, pick: { accounts, onPick } }).then(
+    (ok) => ok || (steamSwitcherCss() ? openModal({ title: '', description: '', body: (close) => h(SteamSwitcher, { close, title, text, pick: { accounts, onPick } }), bare: true, noButtons: true }) : onPick(''))
+  );
+}
 function chooseAccountForLaunch(appId: number, launch: () => void, cancel?: () => void) {
   const g = epicGame(appId);
   const owners = epicOwners(appId);
-  const title = 'Play ' + (g ? g.title : 'game');
-  const text = 'Choose the Epic account to play with.';
+  const title = playTitle(g);
+  const text = t('account.chooser.playText');
   // Steam's own Change account window (desktop and Big Picture), the owners as tiles.
   void openEpicAccountChooser({ title, subtitle: text, only: owners, includeActive: true, onChosen: () => launch(), onClosed: cancel }).then((ok) => ok || openModal(
     steamSwitcherCss()
@@ -418,7 +451,7 @@ function chooseAccountForLaunch(appId: number, launch: () => void, cancel?: () =
 function LaunchChooser(props: { closeModal?: () => void; title: string; only: string[]; onChosen: () => void; onPicked: () => void; onAdd: () => void }) {
   const [ask, setAsk] = useState(askAccountOnLaunchEnabled());
   const T = settingsParts().ToggleField;
-  const label = 'Ask which Epic account to use when launching a game';
+  const label = t('account.chooser.askOnLaunch');
   const onToggle = (v: boolean) => {
     setAsk(v);
     setAskAccountOnLaunch(v);
@@ -436,7 +469,7 @@ function LaunchChooser(props: { closeModal?: () => void; title: string; only: st
     h(SteamSwitcher, {
       close: () => (props.onPicked(), props.closeModal && props.closeModal()),
       title: props.title,
-      text: 'Choose the Epic account to play with.',
+      text: t('account.chooser.playText'),
       only: props.only,
       onChosen: props.onChosen,
       onAdd: props.onAdd,
@@ -460,7 +493,7 @@ function chooseAccountInOwnWindow(appId: number, launch: () => void, cancel?: ()
   const w = mainWindow();
   if (!parts || !w || !steamSwitcherCss()) return chooseAccountForLaunch(appId, launch, cancel);
   const g = epicGame(appId);
-  const title = 'Play ' + (g ? g.title : 'game');
+  const title = playTitle(g);
   // closing without a pick (or with "+") cancels the launch
   let picked = false;
   let adding = false;
@@ -507,12 +540,20 @@ export function openEpicStorePage(appId: number) {
 const changeAccountDialog = (): DialogSpec =>
   steamSwitcherCss()
     ? { title: '', description: '', body: (close) => h(SteamSwitcher, { close }), bare: true, noButtons: true }
-    : { title: 'Change account', description: 'Select an Epic account or sign in with new credentials', body: (close) => h(AccountTiles, { close }), centered: true, noButtons: true };
+    : { title: steamText('#ChangeUser_Title'), description: t('account.chooser.subtitle'), body: (close) => h(AccountTiles, { close }), centered: true, noButtons: true };
+
+// After adding an account: Steam's Change account window with the accounts not in use (the new one
+// among them); without it, weener's copy on the desktop and the account page's menu in Big Picture.
+setAfterAccountAdded(() => {
+  if (epicAccounts().length < 2) return;
+  const bp = inBigPicture();
+  void openEpicAccountChooser({}).then((ok) => ok || (bp ? openBigPictureAccountSwitcher() : openModal(changeAccountDialog())));
+});
 
 const signOutDialog = (account: Account): DialogSpec => ({
-  title: 'Sign out of Epic account',
-  description: `Sign out of ${account.displayName}? Its games leave your library until you sign in again.`,
-  okText: 'Sign out',
+  title: t('account.signOut.title'),
+  description: t('account.signOut.description', { name: account.displayName }),
+  okText: t('account.signOut.ok'),
   onOK: () => call('accounts.remove', { id: account.id }),
 });
 
@@ -531,6 +572,10 @@ const EPIC_WEB_LOGIN = 'https://www.epicgames.com/id/login?redirectUrl=' + encod
 let webWasSignedIn: boolean | null = null;
 let webExpired = false;
 let webActive: string | undefined;
+// Signed-out answers in a row: one alone (Steam's browser still starting after a restart) doesn't flag the
+// account; a second check a minute later decides (PC2, 2026-12-15: a "!" during four Steam restarts).
+let webMisses = 0;
+let webRecheck: ReturnType<typeof setTimeout> | undefined;
 
 function checkWebSession() {
   // During a sign-in (adding an account signs Steam's browser out of Epic's website for a while)
@@ -546,12 +591,25 @@ function checkWebSession() {
     webActive = active?.id;
     webWasSignedIn = switched ? true : null;
     webExpired = false;
+    webMisses = 0;
   }
   call('accounts.webStatus')
     .then((r: any) => {
       const now = !!(r && r.signedIn);
-      const expired = now ? false : webExpired || webWasSignedIn === true;
-      if (expired !== webExpired) ((webExpired = expired), listeners.forEach((cb) => cb()));
+      let expired = now ? false : webExpired || webWasSignedIn === true;
+      if (now) webMisses = 0;
+      else if (expired && !webExpired && ++webMisses < 2) {
+        // first signed-out answer: asked again in a minute before showing anything
+        expired = false;
+        if (webRecheck) clearTimeout(webRecheck);
+        webRecheck = setTimeout(checkWebSession, 60 * 1000);
+        return;
+      }
+      if (expired !== webExpired) {
+        console.log(`[weener] Epic website sign-in ${expired ? 'ended' : 'back'} for the active account`);
+        webExpired = expired;
+        listeners.forEach((cb) => cb());
+      }
       webWasSignedIn = now;
     })
     .catch(() => {});
@@ -565,6 +623,10 @@ on('accounts.changed', () => setTimeout(checkWebSession, 1500));
 // and it treated my main account as not logged in").
 on('accounts.login', (st: any) => st && ['done', 'error', 'left'].includes(st.state) && [2500, 8000, 20000].forEach((ms) => setTimeout(checkWebSession, ms)));
 setInterval(checkWebSession, 5 * 60 * 1000);
+// While the "!" shows, checked every 10 s (only Steam's cookies, nothing goes out): signing in to the
+// store in Steam's browser clears it at once, not up to 5 minutes later (user, 2026-12-15: "i just
+// signed in and welp", the "!" still on the pill with the store showing the account signed in).
+setInterval(() => webExpired && checkWebSession(), 10 * 1000);
 
 // Steam's red for warnings, as a small "!" badge on the account picture.
 function warningBadge(create: any) {
@@ -637,9 +699,7 @@ export function epicPresenceClasses(active: Account | undefined): string {
 
 /** Steam's "View My Wallet %1$s" row, with the balance in Steam's balance style. */
 function walletItem(create: any) {
-  const L = (window as any).LocalizationManager;
-  const text: string = (L && L.m_mapTokens instanceof Map && L.m_mapTokens.get('Menu_ViewMyWallet')) || 'View My Wallet %1$s';
-  const [before, after = ''] = text.split('%1$s');
+  const [before, after] = steamAround('#Menu_ViewMyWallet', 'account.fallback.walletMenu');
   return create('div', { className: LABEL_ROW, children: [before, create('div', { className: balanceClass, children: balance && epicBalanceShown() ? balance.total : '' }, 'b'), after] });
 }
 
@@ -654,8 +714,10 @@ function warnItem(action: string) {
   );
 }
 
-function labelItem(label: string, name: string) {
-  return h('div', { className: LABEL_ROW }, `${label}: `, h('div', { className: LABEL_NAME }, name));
+/** Steam's "Account Details: <blue name>" row: its text around the name. */
+function labelItem(name: string) {
+  const [before, after] = steamAround('#Menu_ViewMyAccount', 'account.fallback.accountDetails');
+  return h('div', { className: LABEL_ROW }, before, h('div', { className: LABEL_NAME }, name), after || null);
 }
 
 function makeEpicPill(create: any, type: any, steamProps: any) {
@@ -682,29 +744,29 @@ function makeEpicPill(create: any, type: any, steamProps: any) {
     const items = active
       ? [
           ...(active.needsSignIn
-            ? [{ name: 'Sign in again...', onClick: () => startEpicSignIn(false), children: warnItem('Sign in again...') }, { name: 'Separator0' }]
+            ? [{ name: t('account.menu.signInAgain'), onClick: () => startEpicSignIn(false), children: warnItem(t('account.menu.signInAgain')) }, { name: 'Separator0' }]
             : webExpired
-              ? [{ name: 'Sign in to Epic Games Store...', onClick: () => openInSteamBrowser(EPIC_WEB_LOGIN), children: warnItem('Sign in to Epic Games Store...') }, { name: 'Separator0' }]
+              ? [{ name: t('account.menu.signInStore'), onClick: () => openInSteamBrowser(EPIC_WEB_LOGIN), children: warnItem(t('account.menu.signInStore')) }, { name: 'Separator0' }]
               : []),
-          { name: 'View My Profile', onClick: () => openEpicPage(epicProfileUrl(active.id)) },
-          { name: `Account Details: ${active.displayName}`, onClick: () => openEpicPage(EPIC_ACCOUNT_URL), children: labelItem('Account Details', active.displayName) },
-          { name: 'View My Wallet', onClick: () => openEpicPage(EPIC_WALLET_URL), children: walletItem(create) },
-          { name: 'Epic Rewards Balance', onClick: () => openEpicPage(EPIC_REWARDS_URL) },
-          { name: 'Redeem', onClick: () => openEpicPage(EPIC_REDEEM_URL) },
+          { name: steamText('#Menu_ViewMyProfile'), onClick: () => openEpicPage(epicProfileUrl(active.id)) },
+          { name: steamOr('#Menu_ViewMyAccount', 'account.fallback.accountDetails', active.displayName), onClick: () => openEpicPage(EPIC_ACCOUNT_URL), children: labelItem(active.displayName) },
+          { name: steamOr('#Menu_ViewMyWallet', 'account.fallback.walletMenu', '').trim(), onClick: () => openEpicPage(EPIC_WALLET_URL), children: walletItem(create) },
+          { name: t('account.menu.rewards'), onClick: () => openEpicPage(EPIC_REWARDS_URL) },
+          { name: t('account.menu.redeem'), onClick: () => openEpicPage(EPIC_REDEEM_URL) },
           { name: 'Separator1' },
           { name: steamFriendsLabel(epicOnlineCount()), onClick: () => openEpicFriends(active) },
           { name: MENU_LABEL, onClick: () => openWeenerSettings() },
           { name: 'Separator2' },
-          { name: 'Change Account...', onClick: () => void openEpicAccountChooser({}).then((ok) => ok || openModal(changeAccountDialog())) },
-          { name: 'Sign Out of Account...', onClick: () => openModal(signOutDialog(active)) },
+          { name: steamText('#Menu_ChangeAccount'), onClick: () => void openEpicAccountChooser({}).then((ok) => ok || openModal(changeAccountDialog())) },
+          { name: steamText('#Menu_Logout'), onClick: () => openModal(signOutDialog(active)) },
         ]
       : // No account yet: a real menu (user, 2026-12-09), signing in first.
         [
-          { name: 'Sign in with Epic Games...', onClick: () => startSignIn() },
-          { name: 'Setup guide...', onClick: () => openGuide(true) },
+          { name: t('account.menu.signInEpic'), onClick: () => startSignIn() },
+          { name: t('account.menu.setupGuide'), onClick: () => openGuide(true) },
           { name: 'Separator1' },
-          { name: 'Epic Games Store', onClick: () => openInSteamBrowser('https://store.epicgames.com/') },
-          { name: 'Redeem', onClick: () => openEpicPage(EPIC_REDEEM_URL) },
+          { name: t('account.menu.epicStore'), onClick: () => openInSteamBrowser('https://store.epicgames.com/') },
+          { name: t('account.menu.redeem'), onClick: () => openEpicPage(EPIC_REDEEM_URL) },
           { name: 'Separator2' },
           { name: MENU_LABEL, onClick: () => openWeenerSettings() },
         ];
@@ -717,8 +779,8 @@ function makeEpicPill(create: any, type: any, steamProps: any) {
         // The frame is a direct child of the pill, as in Steam's (its status line needs that).
         pillAvatar(create, active, offline, presence, warn ? warningBadge(create) : null),
         nameEl && nameEl.props
-          ? create(nameEl.type, { ...nameEl.props, style: { ...(nameEl.props.style || {}), ...(offline ? { color: '#898989' } : {}) }, children: active ? active.displayName : 'Add accounts...' }, 'n')
-          : create('div', { children: active ? active.displayName : 'Add accounts...' }, 'n'),
+          ? create(nameEl.type, { ...nameEl.props, style: { ...(nameEl.props.style || {}), ...(offline ? { color: '#898989' } : {}) }, children: active ? active.displayName : t('account.menu.addAccounts') }, 'n')
+          : create('div', { children: active ? active.displayName : t('account.menu.addAccounts') }, 'n'),
         chevron || null,
         // Steam shows its balance in the pill only when there is one.
         balance && balance.totalMinor > 0 && epicBalanceShown() ? create('div', { className: balanceClass, children: balance.total }, 'bal') : null,
@@ -769,7 +831,7 @@ export function openAddEpicFriend() {
       h('input', {
         className: 'DialogInput DialogTextInputBase',
         autoFocus: true,
-        placeholder: 'Epic display name',
+        placeholder: t('account.addFriend.placeholder'),
         style: { width: '100%', boxSizing: 'border-box' },
         onChange: (e: any) => {
           name = e.target.value;
@@ -781,9 +843,9 @@ export function openAddEpicFriend() {
     );
   };
   openModal({
-    title: 'Add a Friend',
-    description: 'Enter the Epic display name of the person you want to add. They get a friend request from your Epic account.',
-    okText: 'Send Invite',
+    title: steamText('#FriendInvites_AddFriend_Title'),
+    description: t('account.addFriend.description'),
+    okText: t('account.addFriend.ok'),
     body: () => h(Body, null),
     onOK: () => {
       const n = name.trim();

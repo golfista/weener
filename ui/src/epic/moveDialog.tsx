@@ -13,13 +13,16 @@ import { findSteamParts } from '../pages/Onboarding';
 import { mainWindow } from '../steam/router';
 import { openSteamSettingsPage } from '../patches/settingsPage';
 import { epicGame } from './state';
+import { steamText as steamTextOf, t } from '../i18n';
 import { trackEpicMove } from './appCalls';
 
+/** One of Steam's own texts (translated by Steam); the English fallback only if this Steam doesn't have the token. */
 function steamText(token: string, fallback: string, ...args: string[]): string {
-  const L = (window as any).LocalizationManager;
-  let s: string = (L && L.m_mapTokens instanceof Map && L.m_mapTokens.get(token)) || fallback;
-  args.forEach((a, i) => (s = s.split(`%${i + 1}$s`).join(a)));
-  return s;
+  const s = steamTextOf('#' + token, ...args);
+  if (s && !s.startsWith('#')) return s;
+  let f = fallback;
+  args.forEach((a, i) => (f = f.split(`%${i + 1}$s`).join(a)));
+  return f;
 }
 
 // Steam's classes for this dialog and its bar (Steam UI 2026-12, its MoveApps component); a fallback
@@ -77,7 +80,7 @@ function MoveContent(props: Props) {
   }, []);
   if (!parts) return null;
   const g = epicGame(props.apps[current]);
-  const name = (g && (g.title || g.appName)) || `App ${props.apps[current]}`;
+  const name = (g && (g.title || g.appName)) || t('downloads.move.unknownApp', { id: props.apps[current] });
   const close = steamText('Generic_Close', 'Close');
   const cancel = () => {
     // like Steam's Cancel during a move: the games still waiting don't move; the one moving now
@@ -99,7 +102,7 @@ function MoveContent(props: Props) {
         {steamText('ContentManagement_MoveApps_Failed', 'Failed to move the following:')}
         {failed.map((f) => {
           const fg = epicGame(f.appId);
-          return <div key={f.appId}>{`- ${(fg && fg.title) || `App ${f.appId}`} : ${steamText(`Steam_AppUpdateError_${f.eError}`, 'Unknown error')}`}</div>;
+          return <div key={f.appId}>{t('downloads.move.failedLine', { name: (fg && fg.title) || t('downloads.move.unknownApp', { id: f.appId }), error: steamText(`Steam_AppUpdateError_${f.eError}`, t('downloads.move.unknownError')) })}</div>;
         })}
       </div>
     );

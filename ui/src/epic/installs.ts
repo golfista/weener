@@ -11,6 +11,7 @@
 //   remove / reorder buttons are routed to epicd.
 
 import { call, on } from '../ipc';
+import { epicdMessage } from '../epicdText';
 import { openWeenerSettings } from '../patches/settingsPage';
 import { setEpicActions, setEpicAppResolver, setEpicDownloads, showInstallWizard, emitDownloadComplete, setRunGameGuard, showConfirmUninstall } from '../steam/clienthooks';
 import { allEpicGames, epicGame, epicGameByName, isEpicApp, setJobs, setLibrary } from './state';
@@ -19,21 +20,13 @@ import { navigate } from '../steam/router';
 import { autoUpdates, nextWindowStart, pendingUpdates, startEpicUpdates } from './updates';
 import { showLaunchError } from './launching';
 import { setThrottleSuspended, startDownloadPolicy, throttleSuspended } from './downloadPolicy';
+import { formatSize } from '../patches/storageEpic';
 
 declare const SteamClient: any;
 
 const S = { WaitAppInfo: 5, ShowConfig: 7, Complete: 14, Failed: 15, None: 0 };
 /** Steam's EAppUpdateError "Not enough free disk space" (k_EAppUpdateError_NotEnoughDiskSpace). */
 const DISK_FULL = 12;
-
-/** A size the way Steam writes one ("1.25 GB", binary units). */
-function steamSize(bytes: number): string {
-  const units = ['bytes', 'KB', 'MB', 'GB', 'TB'];
-  let n = bytes;
-  let i = 0;
-  while (n >= 1024 && i < units.length - 1) (n /= 1024), i++;
-  return i === 0 ? `${n} ${units[0]}` : `${n.toFixed(n >= 100 ? 0 : n >= 10 ? 1 : 2)} ${units[i]}`;
-}
 
 interface Session {
   appId: number;
@@ -103,14 +96,16 @@ async function openInstallWizard(appids: number[]) {
     session.size = info.installSize || info.downloadSize || 0;
   } catch (e: any) {
     const msg = String(e.message || e);
-    if (/sign in/i.test(msg)) {
+    // epicd's code says what failed (its English, `e.english`, for errors without one); the text shown is translated
+    const english = String((e && e.english) || msg);
+    if (e?.code === 'noOwner' || e?.code === 'noAccount' || e?.code === 'noActiveAccount' || (!e?.code && /sign in/i.test(english))) {
       // Not signed in to an Epic account that owns it: go straight to sign-in.
       cancelInstall();
       openWeenerSettings();
       return;
     }
     // Steam words the failure from EAppUpdateError: 6 NoConnection, 1 Unspecified.
-    const code = /connect|network|timed? ?out|resolve/i.test(msg) ? 6 : 1;
+    const code = e?.code === 'epicUnreachable' || /connect|network|timed? ?out|resolve/i.test(english) ? 6 : 1;
     showInstallWizard(wizardInfo(S.Failed, { eAppError: code, errorDetail: msg }));
     return;
   }
@@ -250,7 +245,7 @@ function toSteam(jobs: any[], remote?: { history: any[]; uploads: any[] }, hold 
       // message as its tooltip) unless it is 0, 2 or 4; epicd names 12 "Not enough free disk space"
       // (space.rs). Other failures keep 2, as before.
       update_result: j.errorCode || (j.state === 'error' ? 2 : 0),
-      update_error: j.error || '',
+      update_error: epicdMessage(j) || '',
       completed_time: j.finishedAt || 0,
       buildid: 0,
       target_buildid: 1,
@@ -618,7 +613,7 @@ function applyJobs(raw: any[], hold: boolean = lastHold) {
     else if (j.state === 'error') launchAfter.delete(j.appId);
     // the update can't fit (epicd space.rs): Steam's own launch error, "Not enough disk space
     // available to update this game (<size> required)"
-    else if (j.state === 'paused' && j.errorCode === DISK_FULL) launchAfter.delete(j.appId), showLaunchError(j.appId, DISK_FULL, steamSize(j.spaceNeeded || j.totalBytes || 0));
+    else if (j.state === 'paused' && j.errorCode === DISK_FULL) launchAfter.delete(j.appId), showLaunchError(j.appId, DISK_FULL, formatSize(j.spaceNeeded || j.totalBytes || 0));
   }
   lastJobs = jobs;
   lastHold = hold;

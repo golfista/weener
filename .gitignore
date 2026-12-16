@@ -29,3 +29,6 @@ agents/
 
 # backup copies of files (an old copy of a closed-source step was untracked here, 2026-12-15)
 *.bak
+
+# merged translations (tools/locales.mjs build)
+ui/src/locales.gen.json

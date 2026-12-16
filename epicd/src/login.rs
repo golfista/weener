@@ -388,9 +388,12 @@ pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)
     let mut last_on_login = Instant::now();
     let mut steam_confirmed: std::collections::HashSet<String> = Default::default();
     let mut steam_shown: std::collections::HashSet<String> = Default::default();
+    // Pages that are pop-ups (closed once the code is read): Epic's own, and every view Big Picture
+    // opens for a pop-up (it starts on "about:blank?browserviewpopup=1" and reports no opener).
+    let mut popups: std::collections::HashSet<String> = Default::default();
     while Instant::now() < deadline {
         if cdp.is_closed() {
-            return Err("Steam closed".into());
+            return Err(crate::msg::err("steamClosed", json!({}), "Steam closed"));
         }
         if CANCEL.swap(false, std::sync::atomic::Ordering::SeqCst) {
             leave_sign_in_pages(cdp);
@@ -400,6 +403,12 @@ pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)
         // Steam's own main-window browser; the UI navigates back afterwards.
         let targets = cdp.call("Target.getTargets", json!({}), None)?;
         guard.cover(&targets);
+        for t in targets["targetInfos"].as_array().into_iter().flatten() {
+            let url = t["url"].as_str().unwrap_or_default();
+            if t["openerId"].as_str().is_some_and(|o| !o.is_empty()) || url.starts_with("about:blank?browserviewpopup=") {
+                popups.insert(t["targetId"].as_str().unwrap_or_default().to_string());
+            }
+        }
         let found = targets["targetInfos"].as_array().and_then(|ts| ts.iter().find(|t| t["url"].as_str().is_some_and(|u| u.starts_with(REDIRECT_PREFIX))).cloned());
         // Sign in with Steam: Steam's own "Sign In" page for Epic is confirmed for the person (user,
         // 2026-12-13: "when signing in with steam into epic games it skips the authorize screen").
@@ -452,6 +461,9 @@ pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)
         };
         if let Some(text) = page {
             if let Some(code) = code_from_text(&text) {
+                if let Some(id) = found.as_ref().and_then(|t| t["targetId"].as_str()) {
+                    leave_code_page(cdp, id, popups.contains(id));
+                }
                 return Ok(code);
             }
             // Epic wants the account to accept updated terms first (the user approved accepting them
@@ -471,7 +483,7 @@ pub fn wait_for_code(cdp: &Cdp, timeout: Duration, on_terms: &dyn Fn(&str, &str)
         // to another account).
         std::thread::sleep(Duration::from_millis(250));
     }
-    Err("Timed out waiting for Epic sign-in".into())
+    Err(crate::msg::err("signInTimedOut", json!({}), "Timed out waiting for Epic sign-in"))
 }
 
 /// The pop-up Epic's "Sign in with Steam" opens: a page another page opened, on Steam's OpenID page
@@ -564,9 +576,39 @@ fn confirm_steam_openid(cdp: &Cdp, target_id: &str) -> String {
     r
 }
 
+/// Epic's code page goes once the code is read: a pop-up closes, any other view goes blank. Big
+/// Picture shows a page's pop-ups as a layer over its browser; after a "Sign in with Steam" the code
+/// page stayed there, over the library, once Big Picture had left its browser (second PC, stable
+/// Steam, 2026-12-15: "after showing the code it goes back to sign in").
+fn leave_code_page(cdp: &Cdp, target_id: &str, popup: bool) {
+    let on_code_page = || {
+        cdp.call("Target.getTargets", json!({}), None).ok().is_some_and(|t| {
+            t["targetInfos"].as_array().into_iter().flatten().any(|x| x["targetId"].as_str() == Some(target_id) && x["url"].as_str().is_some_and(|u| u.starts_with(REDIRECT_PREFIX)))
+        })
+    };
+    let run = |method: &str, params: Value| {
+        let Ok(a) = cdp.call("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None) else { return };
+        let Some(session) = a["sessionId"].as_str() else { return };
+        let _ = cdp.call(method, params, Some(session));
+        let _ = cdp.call("Target.detachFromTarget", json!({ "sessionId": session }), None);
+    };
+    if popup {
+        run("Runtime.evaluate", json!({ "expression": "window.close()" }));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // (a page that isn't a pop-up ignores window.close(); never closed any other way: it can be
+    // Steam's own browser)
+    if on_code_page() {
+        run("Page.navigate", json!({ "url": "about:blank" }));
+    }
+    log(&format!("sign-in: code page left ({})", if popup { "pop-up" } else { "browser view" }));
+}
+
 fn read_page_text(cdp: &Cdp, target_id: &str) -> Result<String, String> {
     let attached = cdp.call("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None)?;
     let session = attached["sessionId"].as_str().unwrap_or_default().to_string();
+    // hidden again first: a view the cover's script missed (Big Picture's code page showed, 2026-12-15)
+    let _ = cdp.call("Runtime.evaluate", json!({ "expression": HIDE_CODE_PAGE }), Some(&session));
     let text = cdp
         .call("Runtime.evaluate", json!({ "expression": "document.body ? document.body.textContent : ''", "returnByValue": true }), Some(&session))
         .ok()
@@ -599,7 +641,7 @@ pub fn accept_terms(action: &str, continuation: &str) -> Result<(), String> {
     let endpoint = match action {
         "PRIVACY_POLICY_ACCEPTANCE" => "acceptPrivacyPolicy",
         "EULA_ACCEPTANCE" => "acceptEula",
-        other => return Err(format!("Epic asks for {other}, which only epicgames.com can do")),
+        other => return Err(crate::msg::err("signInNeedsEpic", json!({ "action": other }), format!("Epic asks for {other}, which only epicgames.com can do"))),
     };
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).http_status_as_error(false).build().into();
     use base64::Engine;
@@ -623,7 +665,7 @@ pub fn accept_terms(action: &str, continuation: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let status = r.status().as_u16();
     log(&format!("terms: {endpoint} HTTP {status}"));
-    if status >= 400 { Err(format!("Epic didn't take the acceptance (HTTP {status})")) } else { Ok(()) }
+    if status >= 400 { Err(crate::msg::err("termsNotTaken", json!({ "status": status }), format!("Epic didn't take the acceptance (HTTP {status})"))) } else { Ok(()) }
 }
 
 /// An Epic authorization code: from the redirect page's JSON, or a bare 32-hex-digit code.

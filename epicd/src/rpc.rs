@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::state::State;
-use crate::{VERSION, art, egl, jobs, legendary, log, login};
+use crate::{VERSION, art, egl, jobs, legendary, log, login, msg};
 
 
 pub fn handle(state: Arc<State>, payload: String) {
@@ -22,19 +22,18 @@ pub fn handle(state: Arc<State>, payload: String) {
         let params = req["params"].clone();
         // A panic in a handler answers with an error instead of leaving the UI's promise waiting forever
         // (review 2026-12-15 R11); the shared mutexes are taken poison-tolerant, so it can't cascade.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&state, &method, &params))).unwrap_or_else(|_| Err("internal error (see weener's crash report)".to_string()));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&state, &method, &params))).unwrap_or_else(|_| Err(msg::err("internalError", json!({}), "internal error (see weener's crash report)")));
         if let Err(e) = &result {
             // The same failure of the same call is logged once a minute (with no account signed
             // in, achievements.get failed three times a second; second-PC tester, 2026-12-09).
-            if log_once_a_minute(&method, e) {
-                log(&format!("{method} failed: {e}"));
+            // Logs stay English: a message's code is taken off (msg.rs).
+            let plain = msg::english(e);
+            if log_once_a_minute(&method, &plain) {
+                log(&format!("{method} failed: {plain}"));
             }
         }
-        let (ok, value) = match result {
-            Ok(v) => (true, v),
-            Err(e) => (false, json!(e)),
-        };
-        let expr = format!("window.__weener && window.__weener.ipc.reply({id}, {ok}, {value})");
+        // The English text as before; a message with a code also gives the code and its values (4th argument).
+        let expr = msg::reply_expr(id, &result);
         if let Err(e) = state.eval(&expr) {
             log(&format!("IPC reply to {method} failed: {e}"));
         }
@@ -69,6 +68,16 @@ fn launcher_title(g: &Value) -> String {
         .unwrap_or_else(|| app.to_string())
 }
 
+/// Epic could not be reached (the UI turns code `epicUnreachable` into Steam's "no connection" failure, installs.ts).
+pub fn epic_unreachable() -> String {
+    msg::err("epicUnreachable", json!({}), "Epic can't be reached. Check your internet connection and try again.")
+}
+
+/// "Sign in to an Epic account that owns this game first" (the UI sends the person to weener's sign-in on code `noOwner`).
+pub fn no_owner() -> String {
+    msg::err("noOwner", json!({}), "Sign in to an Epic account that owns this game first")
+}
+
 /// True when this call's failure wasn't logged in the last minute (keyed by call and message).
 fn log_once_a_minute(method: &str, error: &str) -> bool {
     use std::collections::HashMap;
@@ -87,6 +96,11 @@ fn log_once_a_minute(method: &str, error: &str) -> bool {
     }
     m.insert(key, now);
     true
+}
+
+/// One of epicd's own calls, from another part of epicd (the local network's requests).
+pub fn call_local(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String> {
+    dispatch(state, method, p)
 }
 
 fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String> {
@@ -174,7 +188,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 let a = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 let id = match p["id"].as_str() {
                     Some(id) => id.to_string(),
-                    None => a.list.iter().find(|x| x.active).or(a.list.first()).map(|x| x.id.clone()).ok_or("no Epic account")?,
+                    None => a.list.iter().find(|x| x.active).or(a.list.first()).map(|x| x.id.clone()).ok_or_else(|| msg::err("noAccount", json!({}), "no Epic account"))?,
                 };
                 a.config_dir(&id)
             };
@@ -183,7 +197,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 None => {
                     // Expired token: any legendary command refreshes it.
                     let _ = state.legendary.run(&cfg, &["status", "--json"]);
-                    login::exchange_code(&cfg).ok_or("couldn't get a sign-in code from Epic")?
+                    login::exchange_code(&cfg).ok_or_else(|| msg::err("noSignInCode", json!({}), "couldn't get a sign-in code from Epic"))?
                 }
             };
             // Only Epic's own sites as the page to open after (the link holds a one-time sign-in
@@ -376,7 +390,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         "free.readOrders" => {
             let _pause = crate::freegames::pause_claims();
-            let id = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone()).ok_or("no active account")?;
+            let id = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone()).ok_or_else(|| msg::err("noActiveAccount", json!({}), "no active account"))?;
             let n = crate::quality::read_orders(state, &id)?;
             let st = state.clone();
             std::thread::spawn(move || crate::quality::refresh(&st));
@@ -687,12 +701,12 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         "launcher.undoImport" => {
             let file = state.data_dir.join("launcher-import.json");
-            let mut j: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("There is no Epic Games Launcher import to undo")?;
+            let mut j: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or_else(|| msg::err("noImportToUndo", json!({}), "There is no Epic Games Launcher import to undo"))?;
             if egl::launcher_busy().is_some() {
-                return Err("The Epic Games Launcher is downloading. Let it finish or pause it, then try again.".into());
+                return Err(msg::err("launcherDownloading", json!({}), "The Epic Games Launcher is downloading. Let it finish or pause it, then try again."));
             }
             if !egl::close_launcher() {
-                return Err("The Epic Games Launcher didn't close. Close it and try again.".into());
+                return Err(msg::err("launcherWontClose", json!({}), "The Epic Games Launcher didn't close. Close it and try again."));
             }
             if j["startupRestored"] != json!(true) {
                 if let Some(v) = j["runValue"].as_str() {
@@ -720,7 +734,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // Puts the launcher's files back from the newest backup (or the one named): the import's
         // backup, before weener changed them.
         "launcher.restoreBackup" => {
-            let dir = p["dir"].as_str().map(std::path::PathBuf::from).or_else(|| egl::latest_backup(&state.data_dir)).ok_or("No backup of the Epic Games Launcher's files")?;
+            let dir = p["dir"].as_str().map(std::path::PathBuf::from).or_else(|| egl::latest_backup(&state.data_dir)).ok_or_else(|| msg::err("noLauncherBackup", json!({}), "No backup of the Epic Games Launcher's files"))?;
             let n = egl::restore(&dir)?;
             Ok(json!({ "restored": n, "dir": dir.to_string_lossy() }))
         }
@@ -746,21 +760,21 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let _ = std::fs::remove_file(state.data_dir.join("launcher-import-pending.json"));
             let state = state.clone();
             std::thread::spawn(move || {
-                let fail = |msg: String| {
-                    log(&format!("launcher migrate stopped: {msg}"));
-                    state.emit("launcher.migrateFailed", json!({ "message": msg }));
+                let fail = |why: String| {
+                    log(&format!("launcher migrate stopped: {}", msg::english(&why)));
+                    state.emit("launcher.migrateFailed", msg::event(json!({}), "message", &why));
                 };
                 // Never in the middle of one of its downloads: it can't be asked to quit, only ended.
                 if let Some(app) = egl::launcher_busy() {
                     let lib = read_library(&state);
                     let title = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app.as_str())).and_then(|g| g["title"].as_str()).map(str::to_string);
                     return fail(match title.or((!app.is_empty()).then(|| app.clone())) {
-                        Some(t) => format!("The Epic Games Launcher is still downloading {t}. Let it finish or pause it, then press Finish again."),
-                        None => "The Epic Games Launcher is still downloading. Let it finish or pause it, then press Finish again.".into(),
+                        Some(t) => msg::err("launcherDownloadingGame", json!({ "game": t }), format!("The Epic Games Launcher is still downloading {t}. Let it finish or pause it, then press Finish again.")),
+                        None => msg::err("launcherDownloadingFinish", json!({}), "The Epic Games Launcher is still downloading. Let it finish or pause it, then press Finish again."),
                     });
                 }
                 if !egl::close_launcher() {
-                    return fail("The Epic Games Launcher didn't close. Close it and press Finish again.".into());
+                    return fail(msg::err("launcherWontCloseFinish", json!({}), "The Epic Games Launcher didn't close. Close it and press Finish again."));
                 }
                 // Before anything changes: a copy of the launcher files the import touches. No copy,
                 // no import.
@@ -885,6 +899,82 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // sync made those three parses 213 times). With `maxBytes`, a game whose pictures would take the
         // answer past that many bytes of base64 comes back `{ deferred: true }`: ask it by itself (or in
         // the next batch).
+        // Another PC's copy of a game gets this PC's pictures (cover, wide cover, hero, logo) under its
+        // id, so Steam's stream screen for it shows the game (acrossPcs.ts): copied only where that id
+        // has none of that kind.
+        // A weener game's list icon as data for Steam's overview (icons.ts): Steam drops a shortcut's
+        // icon when its icon path is set and reads the new one only at its next start (user,
+        // 2026-12-16: "steam still needs a restart for some stuff like icons"). The file the shortcut
+        // points at, from Steam's file; only weener's own icons (under weener\data\icons).
+        "art.iconData" => {
+            use base64::Engine as _;
+            let grid = grid_dir(state, &p)?;
+            let vdf = grid.parent().ok_or("no config folder")?.join("shortcuts.vdf");
+            let top = std::fs::read(&vdf).ok().and_then(|b| crate::shortcutsvdf::parse(&b).ok()).ok_or("shortcuts.vdf unreadable")?;
+            let mut out = serde_json::Map::new();
+            let icons = state.data_dir.join("icons");
+            for id in p["appIds"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()) {
+                let Some(path) = crate::shortcutsvdf::icon_of(&top, id as u32) else { continue };
+                let path = std::path::PathBuf::from(path.trim_matches('"'));
+                let inside = path.parent().map(|d| d.to_string_lossy().to_lowercase()) == Some(icons.to_string_lossy().to_lowercase());
+                if !inside {
+                    continue;
+                }
+                let fmt = match path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() {
+                    Some("ico") => "ico",
+                    Some("png") => "png",
+                    _ => continue,
+                };
+                if let Ok(b) = std::fs::read(&path) {
+                    if b.len() <= 512 * 1024 {
+                        out.insert(id.to_string(), json!({ "data": base64::engine::general_purpose::STANDARD.encode(&b), "format": fmt }));
+                    }
+                }
+            }
+            Ok(Value::Object(out))
+        }
+        "art.mirror" => {
+            let grid = grid_dir(state, &p)?;
+            let mut copied = 0;
+            // ids that have every kind of picture this PC has for the game (nothing left to copy)
+            let mut complete: Vec<u64> = Vec::new();
+            let names: Vec<String> = std::fs::read_dir(&grid).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+            for pair in p["pairs"].as_array().into_iter().flatten() {
+                let (Some(from), Some(to)) = (pair[0].as_u64(), pair[1].as_u64()) else { continue };
+                let mut has_source = false;
+                let mut all = true;
+                for suffix in ["", "p", "_hero", "_logo"] {
+                    let kind = |id: u64, n: &str| {
+                        let stem = format!("{id}{suffix}.");
+                        n.starts_with(&stem) && matches!(n[stem.len()..].to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp")
+                    };
+                    let src = names.iter().find(|n| kind(from, n));
+                    has_source |= src.is_some();
+                    if names.iter().any(|n| kind(to, n)) {
+                        continue;
+                    }
+                    if let Some(src) = src {
+                        let ext = &src[src.rfind('.').map_or(0, |i| i + 1)..];
+                        if std::fs::copy(grid.join(src), grid.join(format!("{to}{suffix}.{ext}"))).is_ok() {
+                            copied += 1;
+                        } else {
+                            all = false;
+                        }
+                    }
+                }
+                // done when that id has all four kinds (this PC's art may still be arriving: a kind
+                // it doesn't have yet is copied on a later try; review 2026-12-16)
+                let names_now: Vec<String> = std::fs::read_dir(&grid).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with(&to.to_string())).collect();
+                let has_all = ["", "p", "_hero", "_logo"].iter().all(|suffix| {
+                    let stem = format!("{to}{suffix}.");
+                    names_now.iter().any(|n| n.starts_with(&stem) && matches!(n[stem.len()..].to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+                });
+                if has_source && all && has_all {
+                    complete.push(to);
+                }
+            }
+            Ok(json!({ "copied": copied, "complete": complete }))
+        }
         "art.pendingAll" => {
             let games = p["games"].as_array().ok_or("games missing")?;
             let env = ArtEnv::new(state, &p)?;
@@ -1155,11 +1245,11 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let app_id = p["appId"].as_u64().filter(|a| *a != 0).unwrap_or_else(|| app_id_of(state, base_app));
             let lib = read_library(state);
             let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(base_app))).cloned().ok_or("not in the library")?;
-            let account = game["installed"]["accountId"].as_str().map(str::to_string).ok_or("Install the game first")?;
+            let account = game["installed"]["accountId"].as_str().map(str::to_string).ok_or_else(|| msg::err("installFirst", json!({}), "Install the game first"))?;
             let dlc = game["dlcs"].as_array().and_then(|d| d.iter().find(|x| x["appName"].as_str() == Some(dlc_app))).cloned().ok_or("not one of this game's DLC")?;
             // An install component (sdl.rs): the game itself is updated to the new set of components.
             if let Some(comp) = dlc["component"].as_str() {
-                let entry = crate::sdl::cached(&state.data_dir, base_app).ok_or("This game's components aren't known yet")?;
+                let entry = crate::sdl::cached(&state.data_dir, base_app).ok_or_else(|| msg::err("componentsUnknown", json!({}), "This game's components aren't known yet"))?;
                 // Start from the set a waiting or running component change will leave, else from
                 // what's installed (two ticks in a row both count).
                 let pending = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().rev().find(|j| j.app_name == base_app && j.kind == "update" && j.install_tags.is_some() && j.state != "done" && j.state != "error").and_then(|j| j.install_tags.clone());
@@ -1187,7 +1277,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 return Ok(json!({ "jobId": id }));
             }
             if dlc["installable"].as_bool() != Some(true) {
-                return Err("This DLC has nothing to install".into());
+                return Err(msg::err("dlcNothing", json!({}), "This DLC has nothing to install"));
             }
             let title = dlc["title"].as_str().unwrap_or(dlc_app).to_string();
             let mut job = jobs::new_job(dlc_app, &title, app_id, &account, if enable { "install" } else { "uninstall" }, None);
@@ -1215,7 +1305,8 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let via = game["launchVia"].as_str().map(str::to_string);
             if let Some(base) = via.as_deref() {
                 if method == "games.uninstall" {
-                    return Err(format!("{} is part of {}: uninstall {} to remove it.", game["title"].as_str().unwrap_or(app), find(base)["title"].as_str().unwrap_or(base), find(base)["title"].as_str().unwrap_or(base)));
+                    let (title, base_title) = (game["title"].as_str().unwrap_or(app).to_string(), find(base)["title"].as_str().unwrap_or(base).to_string());
+                    return Err(msg::err("partOfBase", json!({ "game": title, "base": base_title }), format!("{title} is part of {base_title}: uninstall {base_title} to remove it.")));
                 }
                 game = find(base);
                 app_id = app_id_of(state, base);
@@ -1229,7 +1320,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let title = game["title"].as_str().unwrap_or(app).to_string();
             // A kept install no signed-in account owns can still be uninstalled (Steam allows it too).
             let orphan_uninstall = method == "games.uninstall" && game["installed"]["source"].as_str() == Some("orphan");
-            let account = game["installed"]["accountId"].as_str().map(str::to_string).or_else(|| owning_account(state, app)).or_else(|| orphan_uninstall.then(String::new)).ok_or("Sign in to an Epic account that owns this game first")?;
+            let account = game["installed"]["accountId"].as_str().map(str::to_string).or_else(|| owning_account(state, app)).or_else(|| orphan_uninstall.then(String::new)).ok_or_else(no_owner)?;
             let kind = match method {
                 "downloads.install" => "install",
                 "games.verify" => "verify",
@@ -1327,13 +1418,13 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // Windows for administrator rights), from weener's copy of it (winapps.rs).
         "weener.allUsersInfo" => Ok(json!({ "everyone": crate::winapps::installed_for_everyone(), "available": uninstaller(state).is_some() })),
         "weener.allUsers" => {
-            let exe = uninstaller(state).ok_or("weener's installer isn't in the weener folder: run weener's setup and pick \"everyone on this pc\"")?;
+            let exe = uninstaller(state).ok_or_else(|| msg::err("installerMissing", json!({}), "weener's installer isn't in the weener folder: run weener's setup and pick \"everyone on this pc\""))?;
             std::process::Command::new(&exe).args(["--service", "upgrade"]).spawn().map_err(|e| format!("couldn't start weener's installer: {e}"))?;
             log("windows: install for everyone asked for (the installer asks for administrator rights)");
             Ok(json!(true))
         }
         "weener.uninstall" => {
-            let exe = uninstaller(state).ok_or("weener's uninstaller isn't in the weener folder: use Windows' Installed apps")?;
+            let exe = uninstaller(state).ok_or_else(|| msg::err("uninstallerMissing", json!({}), "weener's uninstaller isn't in the weener folder: use Windows' Installed apps"))?;
             start_outside_steam(&exe, &["--uninstall"])?;
             log("uninstall: weener's uninstaller started");
             Ok(json!(true))
@@ -1343,6 +1434,8 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let paths = crate::update::Paths { steam, weener: state.weener_dir.clone() };
             Ok(json!({ "started": crate::update::check_now(paths, crate::VERSION, state.weener_dir.join("dev").exists()) }))
         }
+        // Steam's own shortcut ids now (user, 2026-12-16): nothing waits for a preset id.
+        "presetIds.pending" if !crate::presetid::ENABLED => Ok(json!({ "pending": [] })),
         "presetIds.pending" => {
             let acct = p["accountId"].as_u64().ok_or("accountId missing")?;
             let steam = state.weener_dir.parent().ok_or("no Steam folder")?.to_path_buf();
@@ -1377,12 +1470,12 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         "lan.peers" => Ok(crate::lan::get().map(|l| l.peers_json()).unwrap_or(json!({ "available": false }))),
         "lan.configure" => {
-            let l = crate::lan::get().ok_or("local network unavailable")?;
+            let l = crate::lan::get().ok_or_else(|| msg::err("lanUnavailable", json!({}), "local network unavailable"))?;
             l.configure(p);
             Ok(json!(true))
         }
         "lan.act" => {
-            let l = crate::lan::get().ok_or("local network unavailable")?;
+            let l = crate::lan::get().ok_or_else(|| msg::err("lanUnavailable", json!({}), "local network unavailable"))?;
             let device = p["device"].as_str().ok_or("device missing")?.to_string();
             let msg = json!({ "action": p["action"], "appName": p["appName"], "extra": p["extra"] });
             // Off the RPC thread: the other PC may take a moment to answer.
@@ -1390,6 +1483,24 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 if let Err(e) = l.request(&device, "act", msg) {
                     log(&format!("local network: action for another PC failed: {e}"));
                 }
+            });
+            Ok(json!(true))
+        }
+        // "Stream from <PC>" with "Choose the Epic account when launching": this PC asked which of
+        // that PC's accounts plays; that PC makes it active and its launcher doesn't ask again. The
+        // answer comes as the "lan.streamAccount" event (that PC may take a moment).
+        "lan.streamAccount" => {
+            let l = crate::lan::get().ok_or_else(|| msg::err("lanUnavailable", json!({}), "local network unavailable"))?;
+            let device = p["device"].as_str().ok_or("device missing")?.to_string();
+            let app = p["appName"].as_str().ok_or("appName missing")?.to_string();
+            let msg = json!({ "action": "streamAccount", "appName": app, "extra": p["account"] });
+            let st = state.clone();
+            std::thread::spawn(move || {
+                let r = l.request(&device, "act", msg);
+                if let Err(e) = &r {
+                    log(&format!("local network: account for a stream failed: {e}"));
+                }
+                st.emit("lan.streamAccount", json!({ "appName": app, "ok": r.is_ok() }));
             });
             Ok(json!(true))
         }
@@ -1452,7 +1563,7 @@ fn start_browser_login(state: Arc<State>, adding: bool) {
                 if e == login::ABANDONED {
                     state.emit("accounts.login", json!({ "state": "left" }));
                 } else {
-                    state.emit("accounts.login", json!({ "state": "error", "message": e }));
+                    state.emit("accounts.login", msg::event(json!({ "state": "error" }), "message", &e));
                 }
             }
         }
@@ -1578,7 +1689,7 @@ fn finish_login(state: &Arc<State>, browser_add: bool, auth: impl FnOnce(&std::p
         if !ok {
             return Err(legendary::last_error(&stderr));
         }
-        legendary::read_user(&pending).ok_or_else(|| "Signed in, but legendary didn't save the account".to_string())
+        legendary::read_user(&pending).ok_or_else(|| msg::err("accountNotSaved", json!({}), "Signed in, but legendary didn't save the account"))
     });
     match result {
         Ok((id, name)) => {
@@ -1595,7 +1706,7 @@ fn finish_login(state: &Arc<State>, browser_add: bool, auth: impl FnOnce(&std::p
                 std::fs::rename(&pending, &final_dir)
             };
             if let Err(e) = stored {
-                state.emit("accounts.login", json!({ "state": "error", "message": format!("Couldn't store the account: {e}") }));
+                state.emit("accounts.login", msg::event(json!({ "state": "error" }), "message", &msg::err("accountStoreFailed", json!({ "reason": e.to_string() }), format!("Couldn't store the account: {e}"))));
                 return;
             }
             let became_active = {
@@ -1625,7 +1736,7 @@ fn finish_login(state: &Arc<State>, browser_add: bool, auth: impl FnOnce(&std::p
             if browser_add {
                 restore_active_web_session(state, "add failed");
             }
-            state.emit("accounts.login", json!({ "state": "error", "message": e }));
+            state.emit("accounts.login", msg::event(json!({ "state": "error" }), "message", &e));
         }
     }
 }
@@ -1643,7 +1754,7 @@ fn cache_file(state: &State, kind: &str, app: &str) -> std::path::PathBuf {
 fn fetch_achievements(state: &State, app: &str) -> Result<Value, String> {
     let lib = read_library(state);
     let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).cloned().unwrap_or(json!({}));
-    let account = game["installed"]["accountId"].as_str().map(str::to_string).or_else(|| owning_account(state, app)).ok_or("Sign in to an Epic account that owns this game first")?;
+    let account = game["installed"]["accountId"].as_str().map(str::to_string).or_else(|| owning_account(state, app)).ok_or_else(no_owner)?;
     let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);
     let out = state.legendary.run(&cfg, &["achievements", app, "--json"])?;
     let mut v: Value = if out.ok { serde_json::from_str(out.stdout.trim()).unwrap_or(json!({ "total_achievements": 0 })) } else { json!({ "total_achievements": 0 }) };
@@ -1741,10 +1852,11 @@ fn fetch_install_info(state: &State, app: &str) -> Result<Value, String> {
 fn fetch_install_info_as(state: &State, app: &str, account: Option<&str>) -> Result<Value, String> {
     let account = match account {
         Some(a) => a.to_string(),
-        None => owning_account(state, app).ok_or("Sign in to an Epic account that owns this game first")?,
+        None => owning_account(state, app).ok_or_else(no_owner)?,
     };
     let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);
-    let info = state.legendary.json(&cfg, &["info", app, "--json"])?;
+    // Epic unreachable: the same code the UI turns into Steam's "no connection" failure (installs.ts)
+    let info = state.legendary.json(&cfg, &["info", app, "--json"]).map_err(|e| if legendary::network_error(&e) { epic_unreachable() } else { e })?;
     let m = &info["manifest"];
     let size = |keys: &[&str]| keys.iter().find_map(|k| m[*k].as_u64()).unwrap_or(0);
     let out = json!({
@@ -1789,7 +1901,12 @@ impl<'a> ArtEnv<'a> {
 fn art_pending_core(env: &ArtEnv, game: &Value, map: &mut Value, vdf: Option<&[(String, crate::shortcutsvdf::Node)]>, app: &str, app_id: u64, lite: bool) -> Result<Value, String> {
     let (grid, acct) = (&env.grid, env.acct.as_str());
     let cache_dir = env.data_dir.join("art");
-    let (art, is_lite) = if lite { art::resolve_lite(game, &cache_dir, env.key.as_deref())? } else { (art::resolve(game, &cache_dir, env.key.as_deref())?, false) };
+    let (mut art, is_lite) = if lite { art::resolve_lite(game, &cache_dir, env.key.as_deref())? } else { (art::resolve(game, &cache_dir, env.key.as_deref())?, false) };
+    // No icon from any source (a Steam app with no community icon, a SteamGridDB game with none, and
+    // not installed here, so no exe icon either): the middle of the cover, as for Epic's own art.
+    // Without it the shortcut had no icon path and Steam showed Windows' generic program icon (second
+    // PC, 2026-12-16: Bloons TD 6, PAYDAY 2, Wuthering Waves, LOVE).
+    icon_from_cover(&mut art);
     let file = env.data_dir.join("shortcuts.json");
     // Older weener versions applied art once and only noted `art: true`. Those files
     // are weener's: adopt them (as the current source) so they're kept up to date.
@@ -1825,10 +1942,23 @@ fn art_pending_core(env: &ArtEnv, game: &Value, map: &mut Value, vdf: Option<&[(
     let out = art::pending(&art, &applied, grid, app_id, &user);
     // Something to apply: its pictures are needed after all (the record from the sidecar has none).
     if is_lite && out["assets"].as_object().is_some_and(|a| !a.is_empty()) {
-        let full = art::resolve(game, &cache_dir, env.key.as_deref())?;
+        let mut full = art::resolve(game, &cache_dir, env.key.as_deref())?;
+        icon_from_cover(&mut full);
         return Ok(art::pending(&full, &applied, grid, app_id, &user));
     }
     Ok(out)
+}
+
+/// A record with no icon and a cover gets the cover's middle as its icon (art_pending_core).
+fn icon_from_cover(art: &mut Value) {
+    if art["assets"]["icon"].is_object() || !art["assets"]["capsule"].is_object() {
+        return;
+    }
+    let mut icon = art["assets"]["capsule"].clone();
+    icon["crop"] = json!([256, 256]);
+    if let Some(assets) = art["assets"].as_object_mut() {
+        assets.insert("icon".into(), icon);
+    }
 }
 
 /// `<Steam>\userdata\<steamAccount>\config\grid`, where Steam keeps custom library art.
@@ -1953,6 +2083,13 @@ pub fn start_launch_watch(state: Arc<State>) {
             }
             let now = launches(&state);
             if now != last {
+                // A launch that ended: our own "playing" status for that game goes (social::own_game_closed).
+                let running = |app: &str| now.as_array().into_iter().flatten().any(|n| n["appName"].as_str() == Some(app));
+                for app in last.as_array().into_iter().flatten().filter_map(|l| l["appName"].as_str()).filter(|a| !running(a)) {
+                    let lib = read_library(&state);
+                    let title = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app)).and_then(|g| g["title"].as_str()).unwrap_or(app).to_string();
+                    crate::social::own_game_closed(&state, &title);
+                }
                 state.emit("launch.status", now.clone());
                 last = now;
             }
@@ -2553,7 +2690,7 @@ fn refresh_library_inner(state: &State) -> Result<(Value, bool), String> {
     }
     if !skipped.is_empty() {
         if skipped.len() == accounts.len() {
-            return Err("no Epic account answered (signed out, or Epic can't be reached)".into());
+            return Err(msg::err("noAccountAnswered", json!({}), "no Epic account answered (signed out, or Epic can't be reached)"));
         }
         carry_over_games(&mut games, &previous, &skipped);
     }
@@ -2808,13 +2945,13 @@ fn import_from_launcher(state: &Arc<State>, apps: &[String]) {
     for app in apps {
         state.emit("launcher.import", json!({ "appName": app, "state": "importing" }));
         let Some(g) = launcher.iter().find(|g| g["appName"].as_str() == Some(app)) else {
-            state.emit("launcher.import", json!({ "appName": app, "state": "error", "message": "Not found in the Epic Games Launcher" }));
+            state.emit("launcher.import", msg::event(json!({ "appName": app, "state": "error" }), "message", &msg::err("notInLauncher", json!({}), "Not found in the Epic Games Launcher")));
             continue;
         };
         let owners: Vec<String> = lib["games"].as_array().into_iter().flatten().find(|x| x["appName"].as_str() == Some(app)).and_then(|x| x["owners"].as_array()).map(|o| o.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let account = active.clone().filter(|a| owners.is_empty() || owners.contains(a)).or_else(|| owners.first().cloned());
         let Some(account) = account else {
-            state.emit("launcher.import", json!({ "appName": app, "state": "error", "message": "Sign in to an Epic account that owns this game first" }));
+            state.emit("launcher.import", msg::event(json!({ "appName": app, "state": "error" }), "message", &no_owner()));
             continue;
         };
         let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);

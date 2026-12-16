@@ -11,12 +11,14 @@
 // again (epicd `preset-ids-on-exit`). Steam's own StartRestart would start the new Steam before
 // the ids are applied.
 
+import { isLocalApp } from './localApp';
 import type { JsxPatch } from './jsxhook';
 import { call, on } from '../ipc';
 import { findSteamParts } from '../pages/Onboarding';
 import { allEpicGames, epicGame, isEpicApp } from '../epic/state';
 import { h, useEffect, useState } from '../h';
 import { steamModules } from './modules';
+import { t, tn } from '../i18n';
 
 declare const SteamClient: any;
 
@@ -59,13 +61,13 @@ export async function restartSteam() {
   if (!apps.length) return restartNow();
   const parts = findSteamParts();
   if (!parts) return console.warn('[weener] restart: a game is running');
-  const names = apps.map((a) => String(a.display_name || 'the game'));
+  const names = apps.map((a) => String(a.display_name || t('restart.the_game')));
   let cancelled = false;
   let handle: any = null;
   const dialog = h(parts.Dialog, {
-    strTitle: `Waiting for you to close ${names[0]}${names.length > 1 ? ` and ${names.length - 1} more` : ''}…`,
-    strDescription: 'Steam restarts as soon as it closes.',
-    strOKButtonText: 'Close Game',
+    strTitle: names.length > 1 ? tn('restart.waiting_more', names.length - 1, { name: names[0] }) : t('restart.waiting', { name: names[0] }),
+    strDescription: t('restart.waiting_description'),
+    strOKButtonText: t('restart.close_game'),
     strCancelButtonText: loc('Button_Cancel', 'Cancel'),
     onOK: () => {
       for (const a of runningApps()) {
@@ -80,10 +82,10 @@ export async function restartSteam() {
     handle = await Promise.resolve(parts.show(dialog, activeWindow(), {}));
   } catch {}
   const started = Date.now();
-  const t = setInterval(() => {
-    if (cancelled || Date.now() - started > 10 * 60000) return clearInterval(t);
+  const timer = setInterval(() => {
+    if (cancelled || Date.now() - started > 10 * 60000) return clearInterval(timer);
     if (runningApps().length) return;
-    clearInterval(t);
+    clearInterval(timer);
     try {
       if (handle && typeof handle.Close === 'function') handle.Close();
     } catch {}
@@ -106,7 +108,7 @@ export function activeWindow(): any {
 export function promptRestart(): Promise<boolean> {
   return new Promise((resolve) => {
     const parts = findSteamParts();
-    const title = 'You need to restart Steam in order to do this.';
+    const title = t('restart.need_restart');
     if (!parts) {
       // Steam's dialog not found: nothing is done rather than a lookalike.
       console.warn('[weener] restart prompt: Steam dialog not found');
@@ -167,7 +169,9 @@ export async function loadPendingIds() {
     const weener: Record<string, number> = {};
     try {
       const apps: any[] = (window as any).appStore && (window as any).appStore.allApps ? (window as any).appStore.allApps : [];
-      for (const o of apps) if (o && o.appid > 0x7fffffff) all.push(o.appid);
+      // this PC's only: another PC's shortcut with a game's shared id isn't in the way here (its own
+      // shortcut moves onto that id at the next start; second PC, 2026-12-15)
+      for (const o of apps) if (o && o.appid > 0x7fffffff && isLocalApp(o)) all.push(o.appid);
       for (const g of allEpicGames()) if (g.appId && all.includes(g.appId)) weener[g.appName] = g.appId;
     } catch {}
     const r: any = await call('presetIds.pending', { accountId, shortcuts: { all, weener } });
@@ -276,8 +280,7 @@ function RestartButton(p: { type: any; create: any; btnCls: string; iconCls: str
   const label = loc('RestartSteam', 'Restart Steam');
   // While games wait (user, 2026-12-09: "just say restart to finish syncing your game libraries"),
   // or a weener update waits (user, 2026-12-10).
-  const tips = [weenerUpdate ? `Restart Steam to update weener to ${weenerUpdate}` : '', waiting.length ? 'Restart to finish syncing your game libraries' : ''].filter(Boolean);
-  const tip = tips.length ? tips.join('. ') : label;
+  const tip = weenerUpdate && waiting.length ? t('restart.tip_both', { version: weenerUpdate }) : weenerUpdate ? t('restart.tip_update', { version: weenerUpdate }) : waiting.length ? t('restart.tip_libraries') : label;
   const orange = waiting.length > 0 || !!weenerUpdate;
   return p.create(p.type, {
     __weenerRestart: true,

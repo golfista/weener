@@ -8,12 +8,16 @@
 // Each claim shows once (steamNotifications keeps its id); claims older than a week aren't added.
 
 import { call, on } from '../ipc';
+import { t } from '../i18n';
 import { pushSteamNotification } from '../steam/steamNotifications';
 import type { JsxPatch } from '../steam/jsxhook';
 import { EPIC_LOGO_PATH, PLATFORM_LOGO_PATHS } from './logo';
 
 const WEEK = 7 * 86400;
-const LABEL = 'Free game claimed';
+/** The entries' label in Steam's language (read when drawing, not at load). */
+const label = () => t('freegames.notes.label');
+/** The English label: entries made before Steam's language changed (or by an older weener) carry it. */
+const LABEL_EN = 'Free game claimed';
 
 interface Result {
   title?: string;
@@ -36,17 +40,17 @@ async function notifyClaims(status: any) {
   for (const a of Array.isArray(status.accounts) ? status.accounts : []) {
     const results = a && a.results && typeof a.results === 'object' ? a.results : {};
     for (const [key, r] of Object.entries(results) as Array<[string, Result]>) {
-      if (r && r.state === 'claimed' && (r.at || 0) > since) claims.push({ id: `free_epic_${a.id}_${key}`, r, body: `Added to ${a.name || 'your Epic account'} on the Epic Games Store` });
+      if (r && r.state === 'claimed' && (r.at || 0) > since) claims.push({ id: `free_epic_${a.id}_${key}`, r, body: a.name ? t('freegames.notes.epic', { account: a.name }) : t('freegames.notes.epicAnon') });
     }
   }
   const steam = status.steam && typeof status.steam === 'object' ? status.steam : {};
   for (const [key, r] of Object.entries(steam) as Array<[string, Result]>) {
-    if (r && r.state === 'claimed' && (r.at || 0) > since) claims.push({ id: `free_steam_${key}`, r, body: 'Added to your Steam library' });
+    if (r && r.state === 'claimed' && (r.at || 0) > since) claims.push({ id: `free_steam_${key}`, r, body: t('freegames.notes.steam') });
   }
   claims.sort((x, y) => (x.r.at || 0) - (y.r.at || 0));
   for (const c of claims) {
     try {
-      await pushSteamNotification({ id: c.id, label: LABEL, title: c.r.title || 'A free game', body: c.body, image: epicArt(c.r.image), link: c.r.link, timestamp: c.r.at || Date.now() / 1000 });
+      await pushSteamNotification({ id: c.id, label: label(), title: c.r.title || t('freegames.notes.untitled'), body: c.body, image: epicArt(c.r.image), link: c.r.link, timestamp: c.r.at || Date.now() / 1000 });
     } catch (e) {
       console.warn('[weener] claim notification', e);
     }
@@ -75,13 +79,13 @@ export async function testClaimNotification(store: 'epic' | 'steam' = 'epic') {
   if (store === 'steam') {
     const g = (list && Array.isArray(list.steam) ? list.steam : [])[0] || { appid: 220, title: 'Half-Life 2' };
     return pushSteamNotification(
-      { id: 'test_' + Date.now(), label: LABEL, title: g.title, body: 'Added to your Steam library (test)', image: `https://cdn.akamai.steamstatic.com/steam/apps/${g.appid}/header.jpg`, link: `https://store.steampowered.com/app/${g.appid}/`, timestamp: Date.now() / 1000 },
+      { id: 'test_' + Date.now(), label: label(), title: g.title, body: t('freegames.notes.steam') + ' (test)', image: `https://cdn.akamai.steamstatic.com/steam/apps/${g.appid}/header.jpg`, link: `https://store.steampowered.com/app/${g.appid}/`, timestamp: Date.now() / 1000 },
       false,
     );
   }
   const g = (list && Array.isArray(list.epic) ? list.epic : []).find((x: any) => !x.upcoming) || {};
   return pushSteamNotification(
-    { id: 'test_' + Date.now(), label: LABEL, title: g.title || 'Test Game', body: 'Added to your Epic account on the Epic Games Store (test)', image: epicArt(g.image), link: g.slug ? `https://store.epicgames.com/en-US/${g.page || 'p'}/${g.slug}` : 'https://store.epicgames.com/en-US/free-games', timestamp: Date.now() / 1000 },
+    { id: 'test_' + Date.now(), label: label(), title: g.title || 'Test Game', body: t('freegames.notes.epicAnon') + ' (test)', image: epicArt(g.image), link: g.slug ? `https://store.epicgames.com/en-US/${g.page || 'p'}/${g.slug}` : 'https://store.epicgames.com/en-US/free-games', timestamp: Date.now() / 1000 },
     false,
   );
 }
@@ -100,7 +104,7 @@ export const claimIconPatch: JsxPatch = {
   apply(type, props, key, create) {
     if (!props || !props.icon || !('fallbackLogo' in props)) return undefined;
     const d = props.data;
-    if (!d || d.display_name !== LABEL || typeof d.link !== 'string') return undefined;
+    if (!d || (d.display_name !== label() && d.display_name !== LABEL_EN) || typeof d.link !== 'string') return undefined;
     const epic = d.link.startsWith('https://store.epicgames.com/');
     if (!epic && !d.link.startsWith('https://store.steampowered.com/')) return undefined;
     if (props.icon && props.icon.props && props.icon.props['data-weener-store']) return undefined;

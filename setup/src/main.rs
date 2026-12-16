@@ -11,6 +11,9 @@
 //! version (`weener-0.10.0-alpha-setup.exe`) installs exactly that version.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+#[macro_use]
+mod lang;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -110,7 +113,7 @@ fn main() {
     // PC's); a "just me" one doesn't.
     if mode == Mode::Uninstall && !demo() && sys::machine_install() && !sys::is_admin() && !std::env::args().any(|a| a == "--elevated") {
         if !elevate(steam.as_deref(), &[]) {
-            sys::message("weener is installed for everyone on this pc, so removing it needs administrator rights. nothing was changed.");
+            sys::message(&lang::t("dialog.admin_uninstall"));
         }
         return;
     }
@@ -129,7 +132,7 @@ fn main() {
     if let Some(what) = arg_value("--service") {
         if !sys::is_admin() && !std::env::args().any(|a| a == "--elevated") {
             if !elevate(steam.as_deref(), &[]) {
-                sys::message("setting up weener's service needs administrator rights. nothing was changed.");
+                sys::message(&lang::t("dialog.admin_service"));
             }
             return;
         }
@@ -164,7 +167,7 @@ fn main() {
     let event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
-        .with_title(if mode == Mode::Uninstall { "uninstall weener" } else { "weener setup" })
+        .with_title(if mode == Mode::Uninstall { lang::t("window.uninstall_title") } else { lang::t("window.setup_title") })
         .with_inner_size(LogicalSize::new(520.0, 480.0))
         .with_resizable(false)
         .with_decorations(false)
@@ -197,16 +200,23 @@ fn main() {
                     let _ = p.send_event(Ui::Close);
                 }
                 "ready" => {
+                    // The page puts this note in as HTML: the texts are escaped, only the links are markup.
+                    let link = |url: &str, text: String| format!("<a data-url=\"{url}\">{}</a>", html_escape(&text));
+                    let legal = || {
+                        let license = link("https://github.com/golfista/weener/blob/main/LICENSE", lang::t("note.license"));
+                        // {license} is the link; the sentence around it is escaped first
+                        html_escape(&lang::t("note.legal")).replace("{license}", &license)
+                    };
                     let note = match (&mode, &steam) {
-                        (_, None) => "steam isn't installed for this windows user. <a data-url=\"https://store.steampowered.com/about/\">get steam</a>, start it once, then run this again.".to_string(),
-                        (Mode::Pinned, _) => format!("installs weener {VERSION} into your steam folder. steam closes for a moment.<br>free and open source: <a data-url=\"https://github.com/golfista/weener/blob/main/LICENSE\">gpl-3.0</a> · not affiliated with valve or epic games"),
-                        _ if WEB => "downloads the newest weener (about 12 mb) and installs it into your steam folder. steam closes for a moment.<br>free and open source: <a data-url=\"https://github.com/golfista/weener/blob/main/LICENSE\">gpl-3.0</a> · not affiliated with valve or epic games".to_string(),
-                        _ => "installs the newest weener into your steam folder. steam closes for a moment.<br>free and open source: <a data-url=\"https://github.com/golfista/weener/blob/main/LICENSE\">gpl-3.0</a> · not affiliated with valve or epic games".to_string(),
+                        (_, None) => html_escape(&lang::t("note.steam_missing")).replace("{link}", &link("https://store.steampowered.com/about/", lang::t("note.get_steam"))),
+                        (Mode::Pinned, _) => format!("{}<br>{}", html_escape(&tf!("note.install_pinned", version = VERSION)), legal()),
+                        _ if WEB => format!("{}<br>{}", html_escape(&lang::t("note.install_web")), legal()),
+                        _ => format!("{}<br>{}", html_escape(&lang::t("note.install_latest")), legal()),
                     };
                     let m = if mode == Mode::Uninstall { "uninstall" } else { "install" };
                     // "everyone on this pc" unless this copy was started for "just me"
                     let scope = arg_value("--scope").filter(|s| s == "me").unwrap_or_else(|| "all".into());
-                    let _ = p.send_event(Ui::Js(format!("weener.setup({})", serde_json::json!({ "mode": m, "note": note, "scope": scope }))));
+                    let _ = p.send_event(Ui::Js(format!("weener.setup({})", serde_json::json!({ "mode": m, "note": note, "scope": scope, "lang": lang::current(), "texts": lang::page_texts() }))));
                     if demo() {
                         let _ = p.send_event(Ui::Js("setTimeout(() => { const b = document.querySelector('.panel.on .go'); if (b) b.click(); }, 5000)".into()));
                     }
@@ -245,7 +255,7 @@ fn main() {
                             }
                             ALL_USERS.store(all, std::sync::atomic::Ordering::SeqCst);
                             if demo() {
-                                return demo_run(&js, &[("downloading legendary", 18.0), ("checking legendary", 29.0), ("closing steam", 33.0), ("installing weener", 55.0), ("getting the newest weener", 66.0), ("adding your games", 80.0), ("finishing up", 90.0), ("starting steam", 100.0)], "weener is installed", "steam is starting. a short guide opens to sign in to epic.");
+                                return demo_run(&js, &[("step.download_legendary", 18.0), ("step.check_legendary", 29.0), ("step.close_steam", 33.0), ("step.install_weener", 55.0), ("step.get_newest", 66.0), ("step.add_games", 80.0), ("step.finish", 90.0), ("step.start_steam", 100.0)], "done.installed", "done.installed_note", 5);
                             }
                             // the light installer: the newest release's files, installed right here
                             // (it started a second installer before: two windows, and a pattern
@@ -256,7 +266,7 @@ fn main() {
                                 install(&dir, mode, &js)
                             };
                             match result {
-                                Ok(note) => js(format!("weener.done('weener is installed', {}, 5)", serde_json::json!(note))),
+                                Ok(note) => js(format!("weener.done({}, {}, 5)", serde_json::json!(lang::t("done.installed")), serde_json::json!(note))),
                                 Err(e) => js(format!("weener.fail({})", serde_json::json!(e))),
                             }
                         });
@@ -275,10 +285,10 @@ fn main() {
                             let _ = p.send_event(Ui::Js(s));
                         };
                         if demo() {
-                            return demo_run(&js, &[("closing steam", 10.0), ("removing weener", 45.0), ("handing epic's links back", 80.0), ("starting steam", 100.0)], "weener is uninstalled", "steam is starting without it. your epic games are still on disk.");
+                            return demo_run(&js, &[("step.close_steam", 10.0), ("step.remove_weener", 45.0), ("step.hand_links", 80.0), ("step.start_steam", 100.0)], "done.uninstalled", "done.uninstalled_note", 0);
                         }
                         match uninstall(dir.as_deref(), keep, &js) {
-                            Ok(()) => js("weener.done('weener is uninstalled', 'steam is starting without it. your epic games are still on disk.')".into()),
+                            Ok(()) => js(format!("weener.done({}, {})", serde_json::json!(lang::t("done.uninstalled")), serde_json::json!(lang::t("done.uninstalled_note")))),
                             Err(e) => js(format!("weener.fail({})", serde_json::json!(e))),
                         }
                     });
@@ -297,7 +307,7 @@ fn main() {
         Ok(w) => w,
         Err(e) => {
             // No WebView2 runtime (old Windows 10): say so and open Microsoft's download page.
-            sys::message(&format!("weener's setup needs Microsoft Edge WebView2, which this PC doesn't have yet ({e}).\n\nIts download page opens now: install it, then run weener's setup again."));
+            sys::message(&tf!("dialog.no_webview", error = e));
             sys::open("https://developer.microsoft.com/microsoft-edge/webview2/");
             return;
         }
@@ -347,11 +357,11 @@ fn step(js: &dyn Fn(String), label: &str, pct: f64, detail: &str) {
 fn step_download(js: &dyn Fn(String), label: &str, pct: f64, got: u64, total: u64, started: Instant) {
     let secs = started.elapsed().as_secs_f64().max(0.001);
     let rate = got as f64 / secs; // bytes per second
-    let detail = format!("{:.1} of {:.1} mb", got as f64 / 1048576.0, total as f64 / 1048576.0);
-    let speed = if got == 0 || secs < 0.5 { String::new() } else if rate >= 1048576.0 { format!("{:.1} mb/s", rate / 1048576.0) } else { format!("{:.0} kb/s", rate / 1024.0) };
+    let detail = tf!("detail.progress", got = lang::decimal1(got as f64 / 1048576.0), total = lang::decimal1(total as f64 / 1048576.0));
+    let speed = if got == 0 || secs < 0.5 { String::new() } else if rate >= 1048576.0 { tf!("detail.speed_mb", n = lang::decimal1(rate / 1048576.0)) } else { tf!("detail.speed_kb", n = format!("{:.0}", rate / 1024.0)) };
     let eta = if total > got && rate > 0.0 && secs >= 0.5 {
         let left = ((total - got) as f64 / rate).ceil() as u64;
-        if left >= 60 { format!("{} min {} s left", left / 60, left % 60) } else { format!("{left} s left") }
+        if left >= 60 { tf!("detail.eta_minutes", minutes = left / 60, seconds = left % 60) } else { tf!("detail.eta_seconds", seconds = left) }
     } else {
         String::new()
     };
@@ -379,7 +389,7 @@ fn install(steam: &Path, mode: Mode, js: &dyn Fn(String)) -> Result<String, Stri
 /// The install itself, with weener's two program files (`epicd`, `loader`) and their version.
 fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loader: &[u8], this_version: &str) -> Result<String, String> {
     if epicd.is_empty() || loader.is_empty() {
-        return Err("this setup was built without weener's files. download it again from github.".into());
+        return Err(lang::t("error.no_files"));
     }
     let weener = steam.join("weener");
     // what kind of install this is, for the count: over a working install, back after an uninstall
@@ -387,39 +397,40 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
     let kind = if weener.join("epicd.exe").exists() { "update" } else if weener.join("data").exists() { "returning" } else { "new" };
     let dll = steam.join("secur32.dll");
     if dll.exists() && !is_weeners_loader(&dll) {
-        return Err("your steam folder has a secur32.dll that isn't weener's. setup won't replace another program's file.".into());
+        return Err(lang::t("error.foreign_dll"));
     }
 
     // 1. legendary (an open-source Epic client weener drives), checked against its pinned SHA-256.
     let legendary = weener.join("legendary").join("legendary.exe");
     if std::fs::read(&legendary).map(|b| sha256_hex(&b) == LEGENDARY_SHA256).unwrap_or(false) {
-        step(js, "legendary is already here", 30.0, "");
+        step(js, &lang::t("step.legendary_here"), 30.0, "");
     } else {
-        step(js, "downloading legendary", 2.0, "the open-source epic client weener uses for downloads");
+        let label = lang::t("step.download_legendary");
+        step(js, &label, 2.0, &lang::t("detail.legendary"));
         let started = Instant::now();
         let bytes = download(LEGENDARY_URL, &|got, total| {
             let pct = if total > 0 { got as f64 / total as f64 } else { 0.0 };
-            step_download(js, "downloading legendary", 2.0 + pct * 26.0, got, total, started);
+            step_download(js, &label, 2.0 + pct * 26.0, got, total, started);
         })?;
-        step(js, "checking legendary", 29.0, "sha-256");
+        step(js, &lang::t("step.check_legendary"), 29.0, "sha-256");
         if sha256_hex(&bytes) != LEGENDARY_SHA256 {
-            return Err("legendary's download didn't match its known sha-256, so it wasn't used. try again later.".into());
+            return Err(lang::t("error.legendary_hash"));
         }
         std::fs::create_dir_all(legendary.parent().unwrap()).map_err(|e| e.to_string())?;
         // Written after Steam closes (epicd may be using the old one); kept here until then.
-        std::fs::write(weener_tmp(&weener).join("legendary.exe"), &bytes).map_err(|e| format!("couldn't save legendary: {e}"))?;
+        std::fs::write(weener_tmp(&weener).join("legendary.exe"), &bytes).map_err(|e| tf!("error.save_legendary", error = e))?;
     }
 
     // 2. Steam closes (its own way), and with it epicd.
-    step(js, "closing steam", 33.0, "it comes back at the end");
+    step(js, &lang::t("step.close_steam"), 33.0, &lang::t("detail.steam_returns"));
     close_steam(steam)?;
 
     // 3. weener's files.
-    step(js, "installing weener", 45.0, &steam.display().to_string().to_lowercase());
+    step(js, &lang::t("step.install_weener"), 45.0, &steam.display().to_string().to_lowercase());
     std::fs::create_dir_all(weener.join("logs")).map_err(|e| e.to_string())?;
     let staged_legendary = weener_tmp(&weener).join("legendary.exe");
     if staged_legendary.exists() {
-        std::fs::rename(&staged_legendary, &legendary).or_else(|_| std::fs::copy(&staged_legendary, &legendary).map(|_| ())).map_err(|e| format!("couldn't install legendary: {e}"))?;
+        std::fs::rename(&staged_legendary, &legendary).or_else(|_| std::fs::copy(&staged_legendary, &legendary).map(|_| ())).map_err(|e| tf!("error.install_legendary", error = e))?;
     }
     remove_old_files(&[steam, &weener]);
     replace_file(&dll, loader)?;
@@ -435,12 +446,12 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
     let _ = std::fs::remove_file(weener.join("unins000.dat"));
     sys::delete_user_key(OLD_INNO_KEY);
     let _ = std::fs::remove_dir_all(weener_tmp(&weener));
-    step(js, "installing weener", 60.0, "");
+    step(js, &lang::t("step.install_weener"), 60.0, "");
 
     // 4. A newer signed release, for weener-setup.exe (epicd checks the signature and every file).
     let mut version = this_version.to_string();
     if mode == Mode::Latest {
-        step(js, "getting the newest weener", 66.0, "signed release, sha-256 checked");
+        step(js, &lang::t("step.get_newest"), 66.0, &lang::t("detail.signed"));
         let out = run_hidden(&weener.join("epicd.exe"), &["install-latest", &steam.to_string_lossy()]);
         if let Some(v) = out.strip_prefix("installed ") {
             version = v.trim().to_string();
@@ -448,11 +459,11 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
     }
 
     // 5. Starter games (Fortnite, UEFN, Rocket League, Fall Guys) with their shared ids.
-    step(js, "adding your games", 80.0, "fortnite, rocket league, fall guys");
+    step(js, &lang::t("step.add_games"), 80.0, &lang::t("detail.games"));
     let _ = run_hidden(&weener.join("epicd.exe"), &["seed-shortcuts", &steam.to_string_lossy()]);
 
     // 6. Windows' Installed apps entry, with this program as the uninstaller.
-    step(js, "finishing up", 90.0, "");
+    step(js, &lang::t("step.finish"), 90.0, "");
     let uninstaller = weener.join("weener-uninstall.exe");
     if let Ok(me) = std::env::current_exe() {
         let _ = std::fs::copy(me, &uninstaller);
@@ -481,7 +492,7 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
         }
     }
     let size_kb = (epicd.len() + loader.len() + std::fs::metadata(&legendary).map(|m| m.len() as usize).unwrap_or(0)) / 1024;
-    let mut note_extra = String::new();
+    let mut warning = String::new();
     if ALL_USERS.load(std::sync::atomic::Ordering::SeqCst) {
         // For everyone: weener's entry for every user, the per-user one from before goes (it would
         // list weener twice), and the service that lists the Epic games for every user.
@@ -491,7 +502,7 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
         sys::write_uninstall_entry(true, UNINSTALL_KEY, &version, &weener, &machine_uninstaller, size_kb as u32);
         sys::delete_user_key(UNINSTALL_KEY);
         if let Err(e) = install_service(steam) {
-            note_extra = format!(" (epic games are listed in installed apps for you only: {e})");
+            warning = tf!("done.service_warning", error = e);
         }
     } else {
         sys::write_uninstall_entry(false, UNINSTALL_KEY, &version, &weener, &uninstaller, size_kb as u32);
@@ -502,24 +513,25 @@ fn install_with(steam: &Path, mode: Mode, js: &dyn Fn(String), epicd: &[u8], loa
     }
 
     // 7. Steam again.
-    step(js, "starting steam", 100.0, "");
+    step(js, &lang::t("step.start_steam"), 100.0, "");
     start_steam(&steam);
     if !stats_off(&weener) {
         report(serde_json::json!({ "type": "install", "kind": kind, "v": version }));
     }
-    Ok(if version != this_version { format!("weener {version} (the newest). steam is starting: a short guide opens to sign in to epic.{note_extra}") } else { format!("steam is starting. a short guide opens to sign in to epic.{note_extra}") })
+    let note = if version != this_version { tf!("done.installed_newest_note", version = version) } else { lang::t("done.installed_note") };
+    Ok(if warning.is_empty() { note } else { format!("{note} {warning}") })
 }
 
 fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Result<(), String> {
-    let steam = steam.ok_or("steam wasn't found, so there's nothing to remove from it.")?;
+    let steam = steam.ok_or_else(|| lang::t("error.no_steam_to_remove"))?;
     let weener = steam.join("weener");
     let counted = !stats_off(&weener); // read before the settings are removed
-    step(js, "closing steam", 10.0, "it comes back at the end");
+    step(js, &lang::t("step.close_steam"), 10.0, &lang::t("detail.steam_returns"));
     close_steam(steam)?;
-    step(js, "removing weener", 45.0, "");
+    step(js, &lang::t("step.remove_weener"), 45.0, "");
     let dll = steam.join("secur32.dll");
     if dll.exists() && is_weeners_loader(&dll) {
-        std::fs::remove_file(&dll).map_err(|e| format!("couldn't remove secur32.dll: {e}"))?;
+        std::fs::remove_file(&dll).map_err(|e| tf!("error.remove_dll", error = e))?;
     }
     if weener.exists() {
         if keep_data {
@@ -531,13 +543,13 @@ fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Resu
                 }
                 let path = e.path();
                 let r = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
-                r.map_err(|err| format!("couldn't remove {}: {err}", path.display()))?;
+                r.map_err(|err| tf!("error.remove_path", path = path.display(), error = err))?;
             }
         } else {
-            std::fs::remove_dir_all(&weener).map_err(|e| format!("couldn't remove the weener folder: {e}"))?;
+            std::fs::remove_dir_all(&weener).map_err(|e| tf!("error.remove_folder", error = e))?;
         }
     }
-    step(js, "handing epic's links back", 80.0, "com.epicgames.launcher:// goes back to the epic games launcher");
+    step(js, &lang::t("step.hand_links"), 80.0, &lang::t("detail.links"));
     sys::remove_link_handler_if_weeners();
     remove_epic_games_from_windows(&weener);
     if sys::is_admin() {
@@ -545,7 +557,7 @@ fn uninstall(steam: Option<&Path>, keep_data: bool, js: &dyn Fn(String)) -> Resu
     }
     sys::delete_user_key(UNINSTALL_KEY);
     sys::delete_user_key(OLD_INNO_KEY);
-    step(js, "starting steam", 100.0, "");
+    step(js, &lang::t("step.start_steam"), 100.0, "");
     start_steam(&steam);
     if counted {
         report(serde_json::json!({ "type": "uninstall", "keep": keep_data, "v": VERSION }));
@@ -608,19 +620,23 @@ fn arg_value(name: &str) -> Option<String> {
     std::env::args().collect::<Vec<_>>().windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
 }
 
+/// Text for inside the page's HTML.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
 /// `--demo`: plays the steps without touching anything (screenshots, trying the window).
 fn demo() -> bool {
     std::env::args().any(|a| a == "--demo")
 }
 
-fn demo_run(js: &dyn Fn(String), steps: &[(&str, f64)], title: &str, note: &str) {
+/// `steps` and the two texts are ids; `secs` is how long the install's own page waits before closing.
+fn demo_run(js: &dyn Fn(String), steps: &[(&str, f64)], title: &str, note: &str, secs: u32) {
     for (label, pct) in steps {
-        step(js, label, *pct, "demo: nothing is changed");
+        step(js, &lang::t(label), *pct, &lang::t("detail.demo"));
         std::thread::sleep(Duration::from_millis(1100));
     }
-    // the install closes by itself after 5 s, as the real one does
-    let secs = if title == "weener is installed" { 5 } else { 0 };
-    js(format!("weener.done({}, {}, {secs})", serde_json::json!(title), serde_json::json!(note)));
+    js(format!("weener.done({}, {}, {secs})", serde_json::json!(lang::t(title)), serde_json::json!(lang::t(note))));
 }
 
 fn weener_tmp(weener: &Path) -> PathBuf {
@@ -630,7 +646,7 @@ fn weener_tmp(weener: &Path) -> PathBuf {
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+    std::fs::write(path, bytes).map_err(|e| tf!("error.write_file", path = path.display(), error = e))
 }
 
 /// A program file that may still be running (epicd.exe, secur32.dll): Windows won't overwrite it but
@@ -643,7 +659,7 @@ fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let aside = path.with_file_name(format!("{}.old-{stamp}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
-    std::fs::rename(path, &aside).map_err(|e| format!("couldn't replace {}: {e}", path.display()))?;
+    std::fs::rename(path, &aside).map_err(|e| tf!("error.replace_file", path = path.display(), error = e))?;
     write(path, bytes)
 }
 
@@ -666,27 +682,27 @@ fn is_weeners_loader(dll: &Path) -> bool {
 /// checked against the SHA-256 GitHub publishes for it, and the epicd.exe and secur32.dll inside it,
 /// with their version.
 fn web_files(js: &dyn Fn(String)) -> Result<(Vec<u8>, Vec<u8>, String), String> {
-    step(js, "finding the newest weener", 1.0, "github.com/golfista/weener");
+    step(js, &lang::t("step.find_newest"), 1.0, "github.com/golfista/weener");
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).user_agent(format!("weener-setup/{VERSION}")).build().new_agent();
-    let mut res = agent.get(LATEST_RELEASE).header("Accept", "application/vnd.github+json").call().map_err(|e| format!("couldn't reach github: {e}"))?;
-    let rel: serde_json::Value = serde_json::from_reader(res.body_mut().as_reader()).map_err(|e| format!("github's answer: {e}"))?;
+    let mut res = agent.get(LATEST_RELEASE).header("Accept", "application/vnd.github+json").call().map_err(|e| tf!("error.github_unreachable", error = e))?;
+    let rel: serde_json::Value = serde_json::from_reader(res.body_mut().as_reader()).map_err(|e| tf!("error.github_answer", error = e))?;
     let version = rel["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
     let asset = rel["assets"]
         .as_array()
         .into_iter()
         .flatten()
         .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("weener-") && n.ends_with("-windows.zip")))
-        .ok_or("the newest release has no zip")?;
-    let url = asset["browser_download_url"].as_str().filter(|u| u.starts_with("https://github.com/golfista/weener/releases/download/")).ok_or("the zip's address isn't github's")?;
-    let want = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase).ok_or("github sent no sha-256 for the zip")?;
-    let label = format!("downloading weener {version}");
+        .ok_or_else(|| lang::t("error.no_zip"))?;
+    let url = asset["browser_download_url"].as_str().filter(|u| u.starts_with("https://github.com/golfista/weener/releases/download/")).ok_or_else(|| lang::t("error.zip_address"))?;
+    let want = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_ascii_lowercase).ok_or_else(|| lang::t("error.no_digest"))?;
+    let label = tf!("step.download_weener", version = version);
     let started = Instant::now();
     let bytes = download(url, &|got, total| {
         let pct = if total > 0 { got as f64 / total as f64 } else { 0.0 };
         step_download(js, &label, 1.0 + pct * 1.0, got, total, started);
     })?;
     if sha256_hex(&bytes) != want {
-        return Err("the download doesn't match github's sha-256; nothing was installed. try again.".into());
+        return Err(lang::t("error.zip_mismatch"));
     }
     files_from_zip(bytes, &version)
 }
@@ -694,32 +710,32 @@ fn web_files(js: &dyn Fn(String)) -> Result<(Vec<u8>, Vec<u8>, String), String> 
 /// weener's two program files from a release zip, once its signed manifest says they are the release
 /// `version`'s (the part of `web_files` that decides what is trusted).
 fn files_from_zip(bytes: Vec<u8>, version: &str) -> Result<(Vec<u8>, Vec<u8>, String), String> {
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("the download isn't a zip: {e}"))?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| tf!("error.not_a_zip", error = e))?;
     let mut take = |name: &str| -> Result<Vec<u8>, String> {
-        let idx = (0..zip.len()).find(|&i| zip.by_index(i).ok().is_some_and(|f| f.name().ok().is_some_and(|full| full.rsplit(['/', '\\']).next().is_some_and(|n: &str| n.eq_ignore_ascii_case(name))))).ok_or(format!("{name} isn't in the download"))?;
+        let idx = (0..zip.len()).find(|&i| zip.by_index(i).ok().is_some_and(|f| f.name().ok().is_some_and(|full| full.rsplit(['/', '\\']).next().is_some_and(|n: &str| n.eq_ignore_ascii_case(name))))).ok_or_else(|| tf!("error.zip_missing_file", name = name))?;
         let f = zip.by_index(idx).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(f, MAX_DOWNLOAD as u64 + 1), &mut out).map_err(|e| e.to_string())?;
         if out.len() > MAX_DOWNLOAD {
-            return Err(format!("{name} in the download is too big"));
+            return Err(tf!("error.zip_file_big", name = name));
         }
         Ok(out)
     };
     // The release's Ed25519 signature, like weener's own updater requires (review 2026-12-15, I3):
     // GitHub's digest comes from the server that serves the file, the signature from an offline key.
-    let manifest = take("update.json").map_err(|e| format!("the release isn't signed ({e}); nothing was installed."))?;
-    let sig = take("update.json.sig").map_err(|e| format!("the release isn't signed ({e}); nothing was installed."))?;
+    let manifest = take("update.json").map_err(|e| tf!("error.unsigned", error = e))?;
+    let sig = take("update.json.sig").map_err(|e| tf!("error.unsigned", error = e))?;
     let signed = verify_release(&manifest, &String::from_utf8_lossy(&sig), &RELEASE_KEY)?;
     let tag = version.trim_start_matches('v').to_string();
     if signed.version.trim_start_matches('v') != tag {
-        return Err("the release's signed version doesn't match its tag; nothing was installed.".into());
+        return Err(lang::t("error.version_mismatch"));
     }
     let epicd = take("epicd.exe")?;
     let loader = take("secur32.dll")?;
     for (name, bytes) in [("epicd.exe", &epicd), ("secur32.dll", &loader)] {
-        let (want_sha, want_size) = signed.files.get(name).ok_or(format!("the signed release doesn't list {name}; nothing was installed."))?;
+        let (want_sha, want_size) = signed.files.get(name).ok_or_else(|| tf!("error.not_listed", name = name))?;
         if bytes.len() as u64 != *want_size || sha256_hex(bytes) != *want_sha {
-            return Err(format!("{name} doesn't match the release's signature; nothing was installed."));
+            return Err(tf!("error.file_mismatch", name = name));
         }
     }
     Ok((epicd, loader, if version.is_empty() { VERSION.to_string() } else { version.to_string() }))
@@ -739,7 +755,7 @@ struct SignedRelease {
 /// epicd's `update::verify_manifest`: `{ "version", "files": { name: { "sha256", "size" } } }`).
 fn verify_release(manifest: &[u8], sig_b64: &str, key: &[u8; 32]) -> Result<SignedRelease, String> {
     use base64::Engine;
-    let bad = |what: &str| format!("the release's signature isn't good ({what}); nothing was installed.");
+    let bad = |what: &str| tf!("error.signature_bad", reason = what);
     let vk = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(|_| bad("key"))?;
     let raw = base64::engine::general_purpose::STANDARD.decode(sig_b64.trim()).map_err(|_| bad("encoding"))?;
     let sig = ed25519_dalek::Signature::try_from(&raw[..]).map_err(|_| bad("shape"))?;
@@ -790,23 +806,23 @@ const MAX_DOWNLOAD: usize = 200 * 1024 * 1024;
 
 fn download(url: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(300))).user_agent(format!("weener-setup/{VERSION}")).build().new_agent();
-    let mut res = agent.get(url).call().map_err(|e| format!("download failed: {e}"))?;
+    let mut res = agent.get(url).call().map_err(|e| tf!("error.download_failed", error = e))?;
     let total = res.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     let mut reader = res.body_mut().as_reader();
     if total as usize > MAX_DOWNLOAD {
-        return Err("the download is bigger than weener's files can be; nothing was installed.".into());
+        return Err(lang::t("error.download_too_big"));
     }
     let mut out = Vec::with_capacity((total as usize).min(MAX_DOWNLOAD));
     let mut buf = vec![0u8; 256 * 1024];
     let mut last = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
     loop {
-        let n = std::io::Read::read(&mut reader, &mut buf).map_err(|e| format!("download failed: {e}"))?;
+        let n = std::io::Read::read(&mut reader, &mut buf).map_err(|e| tf!("error.download_failed", error = e))?;
         if n == 0 {
             break;
         }
         out.extend_from_slice(&buf[..n]);
         if out.len() > MAX_DOWNLOAD {
-            return Err("the download is bigger than weener's files can be; nothing was installed.".into());
+            return Err(lang::t("error.download_too_big"));
         }
         if last.elapsed() > Duration::from_millis(120) {
             progress(out.len() as u64, total);
@@ -845,7 +861,7 @@ fn close_steam(steam: &Path) -> Result<(), String> {
         let start = Instant::now();
         while running(&["steam.exe", "steamwebhelper.exe"]) {
             if start.elapsed() > Duration::from_secs(90) {
-                return Err("steam didn't close within 90 seconds. close it (steam menu → exit) and try again.".into());
+                return Err(lang::t("error.steam_wont_close"));
             }
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -920,10 +936,10 @@ fn stop_service() {
 /// already installed.
 fn install_service(steam: &Path) -> Result<(), String> {
     if SERVICE_EXE.is_empty() {
-        return Err("this setup was built without weener's service".into());
+        return Err(lang::t("error.no_service"));
     }
     let dir = service_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| tf!("error.create_dir", path = dir.display(), error = e))?;
     stop_service();
     let exe = dir.join("weener-apps.exe");
     replace_file(&exe, SERVICE_EXE)?;
@@ -933,7 +949,7 @@ fn install_service(steam: &Path) -> Result<(), String> {
     let verb = if exists { "config" } else { "create" };
     let out = run_hidden(&sys::system_exe("sc.exe"), &[verb, SERVICE, "binPath=", &bin, "start=", "demand", "obj=", "LocalSystem", "DisplayName=", "weener Installed apps"]);
     if !out.contains("SUCCESS") {
-        return Err(format!("the service couldn't be set up ({})", out.trim()));
+        return Err(tf!("error.service_setup", detail = out.trim()));
     }
     let _ = run_hidden(&sys::system_exe("sc.exe"), &["description", SERVICE, "Lists the Epic games weener installed in Windows' Installed apps for every user of this PC. Runs for a few seconds when a game is installed or uninstalled."]);
     let _ = run_hidden(&sys::system_exe("sc.exe"), &["privs", SERVICE, "SeChangeNotifyPrivilege"]);
@@ -1049,6 +1065,20 @@ mod sys {
             std::env::var("ProgramFiles").ok().map(|p| format!("{p}\\Steam")),
         ];
         candidates.into_iter().flatten().map(|p| PathBuf::from(p.replace('/', "\\"))).find(|p| p.join("steam.exe").exists())
+    }
+
+    /// Steam's language setting (`Language` under the person's `Software\Valve\Steam`: "latam",
+    /// "brazilian"…), read from the person's own hive like the rest.
+    pub fn steam_language() -> Option<String> {
+        reg_string(user_root(), r"Software\Valve\Steam", "Language").or_else(|| reg_string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "Language")).filter(|s| !s.trim().is_empty())
+    }
+
+    /// Windows' display language as a tag ("es-MX"), `GetUserDefaultUILanguage` turned into a name.
+    pub fn windows_ui_language() -> Option<String> {
+        use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+        let mut buf = [0u16; 85];
+        let n = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage() as u32, buf.as_mut_ptr(), buf.len() as i32, 0) };
+        (n > 1).then(|| String::from_utf16_lossy(&buf[..(n as usize - 1)]))
     }
 
     /// Windows' own System32 folder (asked of Windows, not read from an environment variable).
@@ -1215,7 +1245,7 @@ mod sys {
 
     pub fn message(text: &str) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
-        let (t, c) = (wide(text), wide("weener setup"));
+        let (t, c) = (wide(text), wide(&super::lang::t("dialog.title")));
         unsafe {
             MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONWARNING);
         }

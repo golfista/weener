@@ -23,6 +23,13 @@ setFortniteFinder(() => epicGameByName('Fortnite'));
 import { epicMessageAlert, isPreparedEpicChat, redrawChatWindows, rescanEpicChats } from './steamChat';
 import { epicChatsView, epicFriendsStore, epicWindowContext, fakeAccountId, setEpicChatOpener, setEpicWindowActive, steamFriendsParts, updateEpicFriend } from './steamFriendsList';
 import { EpicAvatar, onEpicPicturesChanged } from './avatars';
+import { formatDate, steamText, t, type TKey } from '../i18n';
+
+/** Steam's own text for a token (already in Steam's language), weener's own when this Steam build lacks it. */
+function steamOr(token: string, key: TKey): string {
+  const s = steamText(token);
+  return s && !s.startsWith('#') ? s : t(key);
+}
 
 // Steam's hashed classes inside a friend row / label (from its Friends List, Steam build of
 // 2026-12-08); the stable ones (friend, avatarHolder, labelHolder, …) carry most of the look.
@@ -115,7 +122,7 @@ on('social.message', (m: any) => {
   // A conversation Steam already has: the message goes into it and Steam notifies on its own.
   if (isPreparedEpicChat(fakeAccountId(m.friend))) return;
   if (f) toast(f.name);
-  else call('social.name', { id: m.friend }).then((n: any) => toast(String(n || 'Epic user')), () => toast('Epic user'));
+  else call('social.name', { id: m.friend }).then((n: any) => toast(String(n || t('friends.name.user'))), () => toast(t('friends.name.user')));
 });
 function openChatWith(id: string) {
   openChat = id;
@@ -135,7 +142,7 @@ function dayLabel(at: number): string {
   const d = new Date(at * 1000), now = new Date();
   const same = (a: Date, b: Date) => a.toDateString() === b.toDateString();
   const y = new Date(now); y.setDate(now.getDate() - 1);
-  return same(d, now) ? 'Today' : same(d, y) ? 'Yesterday' : d.toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
+  return same(d, now) ? t('friends.chat.today') : same(d, y) ? t('friends.chat.yesterday') : formatDate(d, { month: 'long', day: 'numeric', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric' });
 }
 
 /** A conversation with an Epic friend, in the friends window (Steam's single-window chat). */
@@ -144,18 +151,18 @@ function ChatPane(props: { f: Friend; account: any }) {
   const [err, setErr] = useState('');
   const list = chats.get(props.f.id) || [];
   const inv = invites.get(props.f.id);
-  const rows: any[] = [h('div', { key: 'start', style: { textAlign: 'center', color: '#8b929a', fontSize: 12, margin: '16px 0' } }, 'This is the start of the chat. Messages saved for 30 days.')];
+  const rows: any[] = [h('div', { key: 'start', style: { textAlign: 'center', color: '#8b929a', fontSize: 12, margin: '16px 0' } }, t('friends.chat.start'))];
   let lastDay = '';
   list.forEach((m, i) => {
     const day = dayLabel(m.at);
     if (day !== lastDay) {
       lastDay = day;
       rows.push(h('div', { key: 'd' + i, style: { textAlign: 'center', margin: '12px 0 4px' } }, h('span', { style: { background: 'rgba(255,255,255,.08)', borderRadius: 12, padding: '2px 10px', fontSize: 12, color: '#b8bcbf' } }, day)));
-      if (i === 0) rows.push(h('div', { key: 'tr', style: { textAlign: 'center', color: '#8b929a', fontSize: 12, marginBottom: 8 } }, 'Text reporting is off'));
+      if (i === 0) rows.push(h('div', { key: 'tr', style: { textAlign: 'center', color: '#8b929a', fontSize: 12, marginBottom: 8 } }, t('friends.chat.reportingOff')));
     }
     const mine = m.from !== props.f.id;
-    const time = new Date(m.at * 1000).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-    rows.push(h('div', { key: 'm' + i, style: { padding: '4px 12px' } }, h('div', { style: { fontSize: 13, color: mine ? '#6dcff6' : '#ebebeb' } }, mine ? (props.account ? props.account.displayName : 'You') : props.f.name, h('span', { style: { color: '#6b7178', fontSize: 11, marginLeft: 8 } }, time)), h('div', { style: { color: '#dcdedf', fontSize: 14, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, m.text)));
+    const time = formatDate(new Date(m.at * 1000), { hour: 'numeric', minute: '2-digit' });
+    rows.push(h('div', { key: 'm' + i, style: { padding: '4px 12px' } }, h('div', { style: { fontSize: 13, color: mine ? '#6dcff6' : '#ebebeb' } }, mine ? (props.account ? props.account.displayName : t('friends.chat.you')) : props.f.name, h('span', { style: { color: '#6b7178', fontSize: 11, marginLeft: 8 } }, time)), h('div', { style: { color: '#dcdedf', fontSize: 14, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, m.text)));
   });
   const send = () => {
     const t = text.trim();
@@ -176,15 +183,15 @@ function ChatPane(props: { f: Friend; account: any }) {
     { style: { display: 'flex', flexDirection: 'column', height: '100%', background: '#1e2025' } },
     h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', background: '#2a2e36' } },
       h('div', { className: 'title-area-icon windowControlButton', style: { cursor: 'pointer', color: '#b8bcbf', fontSize: 18 }, onClick: () => ((openChat = null), notify()) }, '‹'),
-      h('div', { className: `labelHolder ${state(props.f)} nBCm-QvuKr8-` }, h('div', { className: C.nameRow }, h('div', { className: C.name }, props.f.name)), h('div', { className: C.richRow }, h('div', { className: C.rich }, props.f.online ? (props.f.playing ? props.f.status || 'In game' : props.f.away ? 'Away' : 'Online') : 'Offline')))),
+      h('div', { className: `labelHolder ${state(props.f)} nBCm-QvuKr8-` }, h('div', { className: C.nameRow }, h('div', { className: C.name }, props.f.name)), h('div', { className: C.richRow }, h('div', { className: C.rich }, props.f.online ? (props.f.playing ? props.f.status || steamOr('#FriendGroup_InGame', 'friends.status.inGame') : props.f.away ? steamOr('#Menu_Status_Away', 'friends.status.away') : steamOr('#Menu_Status_Online', 'friends.status.online')) : steamOr('#Menu_Status_Offline', 'friends.status.offline'))))),
     h('div', { style: { flex: 1, overflowY: 'auto' } }, ...rows),
     inv
       ? h('div', { style: { margin: '6px 12px', padding: 10, background: '#2a2e36', borderRadius: 3, display: 'flex', alignItems: 'center', gap: 10 } },
-          h('div', { style: { flex: 1, color: '#dcdedf', fontSize: 13 } }, props.f.name + ' invited you to play Fortnite'),
-          h('button', { className: 'DialogButton _DialogLayout Primary', style: { width: 'auto', padding: '4px 14px' }, onClick: () => joinInvite(props.f.id) }, 'Join'))
+          h('div', { style: { flex: 1, color: '#dcdedf', fontSize: 13 } }, t('friends.chat.invitedYou', { name: props.f.name })),
+          h('button', { className: 'DialogButton _DialogLayout Primary', style: { width: 'auto', padding: '4px 14px' }, onClick: () => joinInvite(props.f.id) }, t('friends.chat.join')))
       : null,
     err ? h('div', { style: { color: '#d94126', fontSize: 12, padding: '0 12px' } }, err) : null,
-    h('div', { style: { padding: 10 } }, h('input', { className: 'DialogInput DialogTextInputBase', placeholder: 'Text reporting off', value: text, onChange: (e: any) => setText(e.target.value), onKeyDown: (e: any) => e.key === 'Enter' && send(), style: { width: '100%', boxSizing: 'border-box' } })),
+    h('div', { style: { padding: 10 } }, h('input', { className: 'DialogInput DialogTextInputBase', placeholder: t('friends.chat.inputPlaceholder'), value: text, onChange: (e: any) => setText(e.target.value), onKeyDown: (e: any) => e.key === 'Enter' && send(), style: { width: '100%', boxSizing: 'border-box' } })),
   );
 }
 
@@ -351,7 +358,7 @@ function showEpicFriends(account: any) {
           dimensions: { width: 300, height: 650 },
           minWidth: 226,
           minHeight: 400,
-          title: 'Epic Friends',
+          title: t('friends.window.title'),
           html_class: 'friendsui-container client_chat_frame fullheight SavedDimensionsPopup',
           body_class: 'fullheight',
           target_browser: main && main.m_rgParams ? main.m_rgParams.target_browser : undefined,
@@ -384,7 +391,7 @@ function showEpicFriends(account: any) {
       } catch {}
       // Steam's Friends List code names its window "Friends List": keep this one "Epic Friends".
       const keepTitle = () => {
-        if (win.document.title !== 'Epic Friends') win.document.title = 'Epic Friends';
+        if (win.document.title !== t('friends.window.title')) win.document.title = t('friends.window.title');
       };
       keepTitle();
       const head = win.document.querySelector('title') || win.document.head;
@@ -515,7 +522,7 @@ export function toggleEpicFriendsInOverlay(browserInfo: any) {
           dimensions: { width: 300, height: 650, left: 60, top: 150 },
           minWidth: 226,
           minHeight: 400,
-          title: 'Epic Friends',
+          title: t('friends.window.title'),
           html_class: 'friendsui-container client_chat_frame fullheight SavedDimensionsPopup',
           body_class: 'fullheight',
           target_browser: browserInfo,
@@ -542,7 +549,7 @@ export function toggleEpicFriendsInOverlay(browserInfo: any) {
         });
         // Steam's Friends List code names its window "Friends List": keep this one "Epic Friends".
         const keepTitle = () => {
-          if (win.document.title !== 'Epic Friends') win.document.title = 'Epic Friends';
+          if (win.document.title !== t('friends.window.title')) win.document.title = t('friends.window.title');
         };
         keepTitle();
         const head = win.document.querySelector('title') || win.document.head;
@@ -700,12 +707,12 @@ on('social.invite', (inv: any) => {
   invites.set(String(inv.from), inv);
   notify();
   // Steam's own invite block in the inviter's Epic tab.
-  epicInviteToChat(String(inv.from), String(inv.fromName || 'Epic friend'), String(inv.partyId));
+  epicInviteToChat(String(inv.from), String(inv.fromName || t('friends.name.friend')), String(inv.partyId));
   // In an Epic game the game shows its own invites: no Steam toast or sound (user, 2026-12-10: "do not
   // notify while in game since in game chat notifies already"); the block stays in the chat tab.
   if (anyEpicGameRunning() || epicDnd()) return;
   const sid = (BigInt('76561197960265728') + BigInt(fakeAccountId(String(inv.from || '')))).toString();
-  emitFriendMessage(String(inv.fromName || 'Epic friend'), 'Invited you to play Fortnite', '', 'weener-epic-invite-' + inv.partyId, sid);
+  emitFriendMessage(String(inv.fromName || t('friends.name.friend')), t('friends.toast.invite'), '', 'weener-epic-invite-' + inv.partyId, sid);
   // An invite is a chat message in Steam: its message sound and the chat window's flash.
   setTimeout(() => epicMessageAlert(fakeAccountId(String(inv.from || ''))), 0);
 });
@@ -717,9 +724,9 @@ on('social.invite', (inv: any) => {
 export function testEpicToast(epicId: string, kind: 'message' | 'invite' = 'message', platform?: string) {
   if (platform) testEpicPlatform(epicId, platform);
   const f = friends.find((x) => x.id === epicId);
-  const name = f ? String(f.name || 'Epic friend') : 'Epic friend';
+  const name = f ? String(f.name || t('friends.name.friend')) : t('friends.name.friend');
   const sid = (BigInt('76561197960265728') + BigInt(fakeAccountId(epicId))).toString();
-  if (kind === 'invite') emitFriendMessage(name, 'Invited you to play Fortnite', '', 'weener-epic-invite-test-' + Date.now(), sid);
+  if (kind === 'invite') emitFriendMessage(name, t('friends.toast.invite'), '', 'weener-epic-invite-test-' + Date.now(), sid);
   else emitFriendMessage(name, 'weener test message', '', 'weener-epic-test-' + Date.now(), sid);
   return name;
 }
@@ -869,7 +876,7 @@ export function EpicDialogHost() {
 
 /** "Add a Friend" (Epic): Steam's dialog look, in its own window. */
 export function openAddEpicFriendWindow() {
-  openDialogWindow('addfriend', 'Add a Friend', 460, 230, (close) => h(AddFriendDialog, { close }));
+  openDialogWindow('addfriend', steamOr('#FriendInvites_AddFriend_Title', 'friends.window.addFriend.title'), 460, 230, (close) => h(AddFriendDialog, { close }));
 }
 
 function AddFriendDialog(props: { close: () => void }) {
@@ -889,12 +896,12 @@ function AddFriendDialog(props: { close: () => void }) {
   return h(
     'div',
     { className: 'DialogContent _DialogLayout', style: { height: '100%', boxSizing: 'border-box', padding: 24, display: 'flex', flexDirection: 'column' } },
-    h('div', { className: 'DialogHeader' }, 'Add a Friend'),
-    h('div', { className: 'DialogBodyText', style: { marginBottom: 12 } }, 'Enter the Epic display name of the person you want to add. They get a friend request from your Epic account.'),
+    h('div', { className: 'DialogHeader' }, steamOr('#FriendInvites_AddFriend_Title', 'friends.window.addFriend.title')),
+    h('div', { className: 'DialogBodyText', style: { marginBottom: 12 } }, t('friends.window.addFriend.description')),
     h('input', {
       className: 'DialogInput DialogTextInputBase',
       autoFocus: true,
-      placeholder: 'Epic display name',
+      placeholder: t('friends.window.addFriend.placeholder'),
       value: name,
       style: { width: '100%', boxSizing: 'border-box', outline: 'none' },
       onChange: (e: any) => setName(e.target.value),
@@ -905,8 +912,8 @@ function AddFriendDialog(props: { close: () => void }) {
     h(
       'div',
       { className: 'DialogFooter', style: { display: 'flex', gap: 12, justifyContent: 'flex-end' } },
-      h('button', { className: 'DialogButton _DialogLayout Primary', style: { width: 150 }, disabled: busy || !name.trim(), onClick: send }, 'Send Invite'),
-      h('button', { className: 'DialogButton _DialogLayout Secondary', style: { width: 150 }, onClick: props.close }, 'Cancel'),
+      h('button', { className: 'DialogButton _DialogLayout Primary', style: { width: 150 }, disabled: busy || !name.trim(), onClick: send }, t('friends.window.addFriend.send')),
+      h('button', { className: 'DialogButton _DialogLayout Secondary', style: { width: 150 }, onClick: props.close }, steamOr('#Button_Cancel', 'friends.window.addFriend.cancel')),
     ),
   );
 }

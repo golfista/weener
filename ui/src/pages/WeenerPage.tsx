@@ -14,6 +14,7 @@ import { h, useEffect, useRef, useState } from '../h';
 import { openModal } from '../patches/epicAccount';
 import { VERSION_LABEL } from '../version';
 import { call, on } from '../ipc';
+import { epicdMessage } from '../epicdText';
 import { loginStatus, onLoginStatus, startEpicSignIn } from '../epic/login';
 import { suggestedSgdbUsername } from '../epic/state';
 import { Spinner } from '../epic/spinner';
@@ -25,6 +26,8 @@ import { type Pill, savePills, usePillList } from '../epic/pillPrefs';
 import { EPIC_LOGO_PATH, PLATFORM_LOGO_PATHS } from '../epic/logo';
 import { openInSteamBrowser } from '../steam/router';
 import { loadWeenerUpdate, restartSteam } from '../steam/restart';
+import { formatDate, formatNumber, language, steamText, t, tn } from '../i18n';
+import { Group, TextInput } from '../steam/controls';
 import { SETTINGS_BUTTON_FALLBACK, checkSettingsButtonClass, loadSettingsParts, onSettingsButtonClass, settingsButtonClass, settingsParts, settingsPartsComplete } from '../steam/settingsParts';
 
 interface Account {
@@ -75,6 +78,17 @@ const S = {
   muted: { color: '#8b929a' },
   btnStyle: { width: 'auto', minWidth: 0, padding: '0 16px', whiteSpace: 'nowrap', flexShrink: 0 },
 } as const;
+/** One of Steam's own texts (in Steam's language), or weener's English when this Steam build lacks the token. */
+function st(token: string, fallback: string): string {
+  const s = steamText(token);
+  return s.startsWith('#') ? fallback : s;
+}
+
+/** A sentence that ends with a name and its own full stop: no second full stop when the name ends with one. */
+function endsOnce(sentence: string, name: string): string {
+  return /[.!?]$/.test(name || '') && sentence.endsWith('.') ? sentence.slice(0, -1) : sentence;
+}
+
 const btn = 'DialogButton _DialogLayout Focusable';
 const btnPrimary = 'DialogButton _DialogLayout Primary Focusable';
 
@@ -103,22 +117,10 @@ function FallbackToggle(props: { checked: boolean; onChange: (v: boolean) => voi
   );
 }
 
-/**
- * Steam's controller-navigation group (its Panel): the controller moves left/right inside a row
- * group and up/down inside a column group. Without one, Big Picture picks the nearest control on
- * screen, so Down could land on a button to the right (user, 2026-12-09).
- */
-function Group(props: { key?: any; row?: boolean; style?: any; children?: any }) {
-  const P = settingsParts().Focusable;
-  const style = props.row ? { display: 'flex', alignItems: 'center', gap: 8, ...props.style } : props.style;
-  if (P) return h(P, { 'flow-children': props.row ? 'row' : 'column', style, children: props.children });
-  return <div style={style}>{props.children}</div>;
-}
-
-const PILL_INFO: Record<Pill['id'], { name: string; note: string; logo: string }> = {
-  epic: { name: 'Epic Games', note: 'Your Epic account, its menu and balance', logo: EPIC_LOGO_PATH },
-  steam: { name: 'Steam', note: "Steam's own account pill, always shown", logo: PLATFORM_LOGO_PATHS.steam },
-  roblox: { name: 'Roblox', note: 'Your Roblox account', logo: '' },
+const PILL_INFO: Record<Pill['id'], { name: string; logo: string }> = {
+  epic: { name: 'Epic Games', logo: EPIC_LOGO_PATH },
+  steam: { name: 'Steam', logo: PLATFORM_LOGO_PATHS.steam },
+  roblox: { name: 'Roblox', logo: '' },
 };
 
 /** An account's picture that shows a pencil on hover: click to change its nickname (user, 2026-12-15:
@@ -130,8 +132,8 @@ function EditableAvatar(props: { account: Account; onEdit: () => void }) {
     <button
       type="button"
       className="Focusable"
-      aria-label="Edit nickname"
-      title="Edit nickname"
+      aria-label={t('settings.accounts.edit_nickname')}
+      title={t('settings.accounts.edit_nickname')}
       onClick={(e: any) => (e.stopPropagation(), props.onEdit())}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
@@ -230,8 +232,8 @@ function PillOrder() {
       key={left ? 'l' : 'r'}
       type="button"
       className="DialogButton _DialogLayout Secondary Focusable"
-      aria-label={left ? 'Move left' : 'Move right'}
-      title={left ? 'Move left' : 'Move right'}
+      aria-label={left ? t('settings.pills.move_left') : t('settings.pills.move_right')}
+      title={left ? t('settings.pills.move_left') : t('settings.pills.move_right')}
       disabled={left ? i === 0 : i === list.length - 1}
       onClick={() => move(i, left ? i - 1 : i + 1)}
       style={{ minWidth: 0, width: 28, height: 28, padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
@@ -242,7 +244,7 @@ function PillOrder() {
     </button>
   );
   return (
-    <Field below label="Order and visibility" description="Drag to change the order. Untick to hide.">
+    <Field below label={t('settings.pills.label')} description={t('settings.pills.note')}>
       <Group row style={{ display: 'flex', gap: 10, width: '100%', alignItems: 'stretch' }}>
         {list.map((pill, i) => {
           const info = PILL_INFO[pill.id];
@@ -272,7 +274,7 @@ function PillOrder() {
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <span onPointerDown={(e: any) => start(e, i)} style={{ color: '#67707b', cursor: dragging ? 'grabbing' : 'grab', display: 'flex', padding: '4px 2px', touchAction: 'none' }} title="Drag to reorder">
+                <span onPointerDown={(e: any) => start(e, i)} style={{ color: '#67707b', cursor: dragging ? 'grabbing' : 'grab', display: 'flex', padding: '4px 2px', touchAction: 'none' }} title={t('settings.pills.drag')}>
                   <Grip />
                 </span>
                 <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" style={{ flex: '0 0 auto', color: '#dcdedf' }}>
@@ -280,14 +282,14 @@ function PillOrder() {
                 </svg>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 15, color: '#dcdedf', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{info.name}</div>
-                  <div style={{ fontSize: 12, color: '#8b929a' }}>{i === 0 ? 'Left' : i === list.length - 1 ? 'Right' : 'Middle'}</div>
+                  <div style={{ fontSize: 12, color: '#8b929a' }}>{i === 0 ? t('settings.pills.left') : i === list.length - 1 ? t('settings.pills.right') : t('settings.pills.middle')}</div>
                 </div>
               </div>
               <Group row style={{ gap: 6, alignItems: 'center' }}>
                 {arrow(true, i)}
                 {arrow(false, i)}
                 <div style={{ flex: '1 1 auto' }} />
-                <Tick checked={pill.show} disabled={pill.id === 'steam'} label="Show" onChange={(v) => void savePills(list.map((x) => (x.id === pill.id ? { ...x, show: v } : x)))} />
+                <Tick checked={pill.show} disabled={pill.id === 'steam'} label={t('settings.pills.show')} onChange={(v) => void savePills(list.map((x) => (x.id === pill.id ? { ...x, show: v } : x)))} />
               </Group>
             </div>
           );
@@ -362,21 +364,6 @@ function ButtonRow(props: { key?: any; label: any; description?: any; disabled?:
   );
 }
 
-/** Steam's text input. */
-function TextInput(props: { value: string; onChange: (v: string) => void; placeholder?: string; password?: boolean; label?: string; description?: string }) {
-  const T = settingsParts().TextField;
-  if (T) return h(T, { label: props.label, description: props.description, value: props.value, placeholder: props.placeholder, type: props.password ? 'password' : 'text', onChange: (e: any) => props.onChange(String((e && e.target && e.target.value) ?? '')) });
-  return (
-    <input
-      className="DialogInput DialogTextInputBase"
-      type={props.password ? 'password' : 'text'}
-      value={props.value}
-      placeholder={props.placeholder}
-      onInput={(e: any) => props.onChange(e.target.value)}
-      style={{ width: '100%', height: 36, padding: '0 10px', background: '#32353c', border: 'none', color: '#dcdedf', fontSize: 14 }}
-    />
-  );
-}
 
 /** Games one account owns, and how many of those are installed (with any account). */
 function accountLibrary(games: any[], id: string) {
@@ -403,7 +390,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
   const [sgdbName, setSgdbName] = useState<string | null>(null);
   const [sgdbNameMsg, setSgdbNameMsg] = useState('');
   const sgdbSetup = (username?: string) => {
-    setSaved('Signing in to SteamGridDB with Steam…');
+    setSaved(t('settings.artwork.signing_in'));
     call('sgdb.setup', username ? { username } : {}, 150000)
       .then((r: any) => {
         if (r && r.needsUsername) {
@@ -412,11 +399,11 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
           return;
         }
         setSgdbName(null);
-        return call('settings.get').then((v: Settings) => (setKey((v && v.steamGridDbKey) || ''), setSaved('SteamGridDB is set up with your own key.')));
+        return call('settings.get').then((v: Settings) => (setKey((v && v.steamGridDbKey) || ''), setSaved(t('settings.artwork.set_up'))));
       })
       .catch((e: any) => {
         const msg = String((e && e.message) || e);
-        if (username && msg.startsWith('SteamGridDB:')) return setSgdbNameMsg(msg), setSaved('');
+        if (username && (e?.code === 'sgdbNameRejected' || String(e?.english || msg).startsWith('SteamGridDB:'))) return setSgdbNameMsg(msg), setSaved('');
         setSaved(msg);
       });
   };
@@ -429,7 +416,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
   // Drawn in Big Picture's window: sign-in opens in Big Picture's own web view (the desktop browser
   // is hidden there; second-PC tester, 2026-12-09).
   const [rootEl, setRootEl] = useState<any>(null);
-  const inBigPicture = () => !!(rootEl && rootEl.ownerDocument && rootEl.ownerDocument.title === 'Steam Big Picture Mode');
+  const inBigPicture = () => !!(rootEl && rootEl.ownerDocument && [st('#SP_WindowTitle_BigPicture', 'Steam Big Picture Mode'), 'Steam Big Picture Mode'].includes(rootEl.ownerDocument.title));
   // The learned settings-button class is checked on the drawn page (settingsParts).
   useEffect(() => {
     const id = setTimeout(() => checkSettingsButtonClass(rootEl), 300);
@@ -470,15 +457,15 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
   const installed = games.filter((g) => g.installed).length;
   const loginLine =
     login?.state === 'waiting'
-      ? "Sign in to Epic in Steam's browser…"
+      ? t('settings.login.waiting')
       : login?.state === 'signing-in'
-        ? 'Signing in…'
+        ? t('settings.login.signing_in')
         : login?.state === 'done'
           ? login.already
-            ? `${login.displayName} was already signed in.`
-            : `Signed in as ${login.displayName}${/[.!?]$/.test(login.displayName || '') ? '' : '.'}`
+            ? t('settings.login.already', { name: login.displayName })
+            : endsOnce(t('settings.login.done', { name: login.displayName }), login.displayName)
           : login?.state === 'error'
-            ? login.message || 'Sign-in failed'
+            ? epicdMessage(login) || t('settings.login.failed')
             : '';
 
   return (
@@ -490,20 +477,20 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
       <div style={{ marginBottom: 14 }}>
         <Updates />
       </div>
-      <div style={{ ...S.muted, fontSize: 14 }}>Your Epic Games accounts, inside Steam. Games from every signed-in account are in your library; installs and play use the active account.</div>
+      <div style={{ ...S.muted, fontSize: 14 }}>{t('settings.page.intro')}</div>
 
       {!legendaryOk && (
         <div style={S.section}>
-          <div style={{ ...S.card, color: '#e79b9b' }}>The Epic backend (legendary) is missing from the weener folder. Reinstall weener.</div>
+          <div style={{ ...S.card, color: '#e79b9b' }}>{t('settings.page.backend_missing')}</div>
         </div>
       )}
 
       <div style={S.section}>
-        <h2 style={S.heading}>Epic accounts</h2>
+        <h2 style={S.heading}>{t('settings.accounts.heading')}</h2>
         {accounts.map((a) => {
           const lib = accountLibrary(games, a.id);
-          const status = a.needsSignIn ? 'Epic signed this account out. Sign in again to play, install and update its games.' : a.active ? 'Active · used for installs and play' : 'Signed in';
-          const counts = library ? `${lib.owned} ${lib.owned === 1 ? 'game' : 'games'} · ${lib.installed} installed` : 'Library loading…';
+          const status = a.needsSignIn ? t('settings.accounts.status_needs_sign_in') : a.active ? t('settings.accounts.status_active') : t('settings.accounts.status_signed_in');
+          const counts = library ? tn('settings.accounts.counts', lib.owned, { installed: formatNumber(lib.installed) }) : t('settings.accounts.counts_loading');
           // a nickname of your own, shown instead of the Epic name everywhere weener shows your account
           // (user, 2026-12-15: "add like a pencil here next to the name or in the pfp that opens the
           // edit tool of the profile which will allow changing the username")
@@ -526,169 +513,169 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
           // Steam accounts this Epic account is linked to (user, 2026-12-09): shown on its row.
           const links = s.steamLinks || {};
           const linkedTo = Object.keys(links).filter((sid) => links[sid] === a.id);
-          const linkLine = linkedTo.length ? ` · Linked to ${linkedTo.map((sid) => steamNames[sid] || 'a Steam account').join(', ')}` : '';
+          const linkLine = linkedTo.length ? ' · ' + t('settings.accounts.linked', { names: linkedTo.map((sid) => steamNames[sid] || t('settings.accounts.linked_fallback')).join(', ') }) : '';
           if (editingThis)
             return (
               <Field key={a.id} below label={label} description={`${status} · ${counts}${linkLine}`}>
                 <div style={{ flex: '1 1 auto', minWidth: 0 }}>
-                  <TextInput value={editName!.value} placeholder="Nickname" onChange={(v) => setEditName({ id: a.id, value: Array.from(v).slice(0, 32).join('') })} />
+                  <TextInput value={editName!.value} placeholder={st('#FriendSettings_ExampleNickname', 'Nickname')} onChange={(v) => setEditName({ id: a.id, value: Array.from(v).slice(0, 32).join('') })} />
                 </div>
                 <Btn primary onClick={saveName}>
-                  Save
+                  {t('settings.accounts.save')}
                 </Btn>
-                <Btn onClick={() => setEditName(null)}>Cancel</Btn>
+                <Btn onClick={() => setEditName(null)}>{st('#Button_Cancel', 'Cancel')}</Btn>
               </Field>
             );
           return (
             <Field key={a.id} label={label} description={`${status} · ${counts}${linkLine}`}>
-              {a.needsSignIn || !a.active ? <Btn onClick={main}>{a.needsSignIn ? 'Sign in again' : 'Switch'}</Btn> : null}
-              <Btn onClick={() => void linkToSteam(a, steamIds)}>Link</Btn>
-              {linkedTo.length ? <Btn onClick={() => linkedTo.forEach((sid) => void call('accounts.steamLink', { steamId: sid, id: null }))}>Unlink</Btn> : null}
-              <Btn onClick={() => call('accounts.remove', { id: a.id })}>Sign out</Btn>
+              {a.needsSignIn || !a.active ? <Btn onClick={main}>{a.needsSignIn ? t('settings.accounts.sign_in_again') : t('settings.accounts.switch')}</Btn> : null}
+              <Btn onClick={() => void linkToSteam(a, steamIds)}>{t('settings.accounts.link')}</Btn>
+              {linkedTo.length ? <Btn onClick={() => linkedTo.forEach((sid) => void call('accounts.steamLink', { steamId: sid, id: null }))}>{t('settings.accounts.unlink')}</Btn> : null}
+              <Btn onClick={() => call('accounts.remove', { id: a.id })}>{t('settings.accounts.sign_out')}</Btn>
             </Field>
           );
         })}
         {waiting ? (
           // The add under way, like a profile of its own: it becomes the account once signed in;
           // Cancel (or leaving Epic's sign-in) puts the account you were using back.
-          <ButtonRow label={<span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>{h(Spinner, { size: 16 })}{login && login.state === 'signing-in' ? 'Signing in…' : 'Adding an Epic account…'}</span>} description={"Sign in to Epic in Steam's browser. Cancel, or leaving the sign-in, goes back to " + ((accounts.find((a) => a.active) || ({} as any)).displayName || 'your account') + '.'} onClick={() => void call('accounts.loginCancel')}>
-            Cancel
+          <ButtonRow label={<span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>{h(Spinner, { size: 16 })}{login && login.state === 'signing-in' ? t('settings.login.signing_in') : t('settings.accounts.adding')}</span>} description={endsOnce(t('settings.accounts.waiting_note', { name: (accounts.find((a) => a.active) || ({} as any)).displayName || t('settings.accounts.waiting_fallback') }), (accounts.find((a) => a.active) || ({} as any)).displayName)} onClick={() => void call('accounts.loginCancel')}>
+            {st('#Button_Cancel', 'Cancel')}
           </ButtonRow>
         ) : null}
-        <ButtonRow label={accounts.length ? 'Add another Epic account' : 'No Epic accounts yet'} description={(!waiting && loginLine) || "Epic's sign-in opens in Steam's browser."} disabled={!!busy} onClick={() => signIn(accounts.length > 0)}>
-          {accounts.length > 0 ? 'Add Epic account' : 'Sign in with Epic Games'}
+        <ButtonRow label={accounts.length ? t('settings.accounts.add_another') : t('settings.accounts.none_yet')} description={(!waiting && loginLine) || t('settings.accounts.add_note')} disabled={!!busy} onClick={() => signIn(accounts.length > 0)}>
+          {accounts.length > 0 ? t('settings.accounts.add_button') : t('settings.accounts.sign_in_button')}
         </ButtonRow>
         {launcherLogin && (
-          <ButtonRow label="Use the Epic Games Launcher's account" description="You'll need to sign in to the Epic Games Launcher again." disabled={!!busy} onClick={() => call('accounts.importLauncher')}>
-            Use its account
+          <ButtonRow label={t('settings.accounts.launcher_label')} description={t('settings.accounts.launcher_note')} disabled={!!busy} onClick={() => call('accounts.importLauncher')}>
+            {t('settings.accounts.launcher_button')}
           </ButtonRow>
         )}
       </div>
 
       <div style={S.section}>
-        <h2 style={S.heading}>Settings</h2>
+        <h2 style={S.heading}>{st('#Settings', 'Settings')}</h2>
 
         {/* the account pills in the title bar and Big Picture's header (user, 2026-12-15: "it has to be like
             a drag and drop, nice looking in the settings, with ticks that look nice") */}
-        <div style={S.group}>Account pills</div>
+        <div style={S.group}>{t('settings.pills.group')}</div>
         <PillOrder />
         <ToggleRow
-          label="Show Epic wallet balance"
-          description="Shown next to your Epic account."
+          label={t('settings.balance.label')}
+          description={t('settings.balance.note')}
           checked={s.epicShowBalance !== false}
           onChange={(v) => void set('epicShowBalance', v)}
         />
 
-        <div style={S.group}>Playing</div>
+        <div style={S.group}>{t('settings.playing.group')}</div>
         <ToggleRow
-          label="Ask which Epic account to use when launching"
-          description="When more than one of your Epic accounts owns the game."
+          label={t('settings.playing.ask_account.label')}
+          description={t('settings.playing.ask_account.note')}
           checked={s.askAccountOnLaunch !== false}
           onChange={(v) => void set('askAccountOnLaunch', v).then(() => setAskAccountOnLaunch(v))}
         />
         <ToggleRow
-          label="Enable Epic cloud saves for games that support it"
-          description="You can turn this off for a single game in its Properties."
+          label={t('settings.playing.cloud.label')}
+          description={t('settings.playing.cloud.note')}
           checked={s.cloudSync !== false}
           onChange={(v) => void set('cloudSync', v)}
         />
 
-        <div style={S.group}>Friends & status</div>
+        <div style={S.group}>{t('settings.friends.group')}</div>
         <ToggleRow
-          label="Show Steam friends that I'm in game"
-          description="Your Steam friends see you in game while you play an Epic game (shown as Spacewar)."
+          label={t('settings.friends.spacewar.label')}
+          description={t('settings.friends.spacewar.note')}
           checked={s.steamAsSpacewar !== false}
           onChange={(v) => void set('steamAsSpacewar', v)}
         />
         <ToggleRow
-          label='Show "In Steam" in my Epic status'
-          description='Your Epic friends see "Online - In Steam" while Steam is open.'
+          label={t('settings.friends.in_steam.label')}
+          description={t('settings.friends.in_steam.note')}
           checked={s.showInSteamOnEpic !== false}
           onChange={(v) => void set('showInSteamOnEpic', v)}
         />
         <ToggleRow
-          label="Show my Steam game on Epic"
-          description="Your Epic friends see the Steam game you're playing."
+          label={t('settings.friends.steam_game.label')}
+          description={t('settings.friends.steam_game.note')}
           checked={s.showSteamGameOnEpic !== false}
           onChange={(v) => void set('showSteamGameOnEpic', v)}
         />
         <ToggleRow
-          label="Use my Epic account avatar"
-          description="Shows your Epic avatar instead of your last Fortnite outfit. weener briefly signs in as Fortnite's app to read it, which Epic doesn't allow other apps to do."
+          label={t('settings.friends.avatar.label')}
+          description={t('settings.friends.avatar.note')}
           checked={s.epicAvatar !== false}
           onChange={(v) => void set('epicAvatar', v).then(() => call('library.refresh'))}
         />
 
-        <div style={S.group}>Artwork</div>
+        <div style={S.group}>{t('settings.artwork.group')}</div>
         {/* weener's SteamGridDB relay is used by default; your own key only when you choose it
             (user, 2026-12-15: "keep the thing in the settings to bypass the relay") */}
         <ToggleRow
-          label="Use my own SteamGridDB key"
-          description="weener uses its own SteamGridDB key. Turn this on to use yours instead."
+          label={t('settings.artwork.own_key.label')}
+          description={t('settings.artwork.own_key.note')}
           checked={s.sgdbOwnKey === true}
           onChange={(v) => void set('sgdbOwnKey', v).then(() => call('art.refreshAll'))}
         />
         {s.sgdbOwnKey === true ? (
-          <ButtonRow label="SteamGridDB" description={saved || 'Sign in to SteamGridDB with Steam to get your key.'} onClick={() => sgdbSetup()}>
-            Get my key
+          <ButtonRow label="SteamGridDB" description={saved || t('settings.artwork.get_key_note')} onClick={() => sgdbSetup()}>
+            {t('settings.artwork.get_key_button')}
           </ButtonRow>
         ) : null}
         {s.sgdbOwnKey === true && sgdbName !== null ? (
           // No SteamGridDB account yet (user, 2026-12-12: "show a text box with the desired username")
-          <Field below label="Pick a SteamGridDB username" description={sgdbNameMsg || "Choose a username for your new SteamGridDB account."}>
+          <Field below label={t('settings.artwork.username_label')} description={sgdbNameMsg || t('settings.artwork.username_note')}>
             <div style={{ flex: '1 1 auto', minWidth: 0 }}>
-              <TextInput value={sgdbName} placeholder="Username" onChange={(v) => (setSgdbName(v), setSgdbNameMsg(''))} />
+              <TextInput value={sgdbName} placeholder={t('settings.artwork.username_placeholder')} onChange={(v) => (setSgdbName(v), setSgdbNameMsg(''))} />
             </div>
             <Btn primary disabled={!sgdbName.trim()} onClick={() => sgdbSetup(sgdbName.trim())}>
-              Create account
+              {t('settings.artwork.create_account')}
             </Btn>
           </Field>
         ) : null}
         {s.sgdbOwnKey === true ? (
-        <Field below label="SteamGridDB API key" description="Or paste a key from steamgriddb.com → Preferences → API.">
+        <Field below label={t('settings.artwork.api_key_label')} description={t('settings.artwork.api_key_note')}>
           <div style={{ flex: '1 1 auto', minWidth: 0 }}>
-            <TextInput password value={key} placeholder="API key" onChange={(v) => (setKey(v), setSaved(''))} />
+            <TextInput password value={key} placeholder={t('settings.artwork.api_key_placeholder')} onChange={(v) => (setKey(v), setSaved(''))} />
           </div>
-          <Btn onClick={() => void set('steamGridDbKey', key.trim()).then(() => (setSaved('Saved. Art updates with the next library sync.'), call('art.refreshAll')))}>
-            Save
+          <Btn onClick={() => void set('steamGridDbKey', key.trim()).then(() => (setSaved(t('settings.artwork.saved')), call('art.refreshAll')))}>
+            {t('settings.accounts.save')}
           </Btn>
         </Field>
         ) : null}
 
-        <div style={S.group}>Support a creator</div>
+        <div style={S.group}>{t('settings.creator.group')}</div>
         <CreatorSettings />
 
-        <div style={S.group}>Privacy</div>
+        <div style={S.group}>{t('settings.privacy.group')}</div>
         <ToggleRow
-          label="Share usage stats"
-          description="Counts weener players and the Epic games they play on stats.cantv.us, and sends crash reports. Your Epic account's name and ID are never stored."
+          label={t('settings.privacy.stats.label')}
+          description={t('settings.privacy.stats.note')}
           checked={s.shareStats !== false}
           onChange={(v) => void set('shareStats', v)}
         />
 
-        <div style={S.group}>Updates</div>
-        <Field label="Updates" description={"Epic games follow Steam's download schedule and show in Downloads."} focusable={false} />
+        <div style={S.group}>{st('#Settings_Updates_Header', 'Updates')}</div>
+        <Field label={st('#Settings_Updates_Header', 'Updates')} description={t('settings.downloads.note')} focusable={false} />
       </div>
 
       <div style={S.section}>
-        <h2 style={S.heading}>Library</h2>
+        <h2 style={S.heading}>{st('#Settings_Page_Library', 'Library')}</h2>
         <ToggleRow
-          label="Hide Epic games from the Non-Steam tab"
-          description="They have their own Epic Games tab in Big Picture."
+          label={t('settings.library.hide_non_steam.label')}
+          description={t('settings.library.hide_non_steam.note')}
           checked={s.hideEpicInNonSteam !== false}
           onChange={(v) => void set('hideEpicInNonSteam', v)}
         />
         <ToggleRow
-          label="Only show the Restart Steam button when needed"
-          description="It turns orange when Steam needs a restart to finish adding games."
+          label={t('settings.library.restart_only.label')}
+          description={t('settings.library.restart_only.note')}
           checked={s.hideRestartWhenNotNeeded !== false}
           onChange={(v) => void set('hideRestartWhenNotNeeded', v)}
         />
-        <ButtonRow label={refreshing ? 'Updating your Epic library…' : `${games.length} Epic ${games.length === 1 ? 'game' : 'games'} · ${installed} installed`} disabled={refreshing || accounts.length === 0} onClick={() => call('library.refresh')}>
-          Refresh
+        <ButtonRow label={refreshing ? t('settings.library.updating') : tn('settings.library.counts', games.length, { installed: formatNumber(installed) })} disabled={refreshing || accounts.length === 0} onClick={() => call('library.refresh')}>
+          {t('settings.library.refresh')}
         </ButtonRow>
-        <ButtonRow label="Setup guide" description="Import games from the Epic Games Launcher, add accounts and more." onClick={() => openGuide(true)}>
-          Open
+        <ButtonRow label={t('settings.library.guide_label')} description={t('settings.library.guide_note')} onClick={() => openGuide(true)}>
+          {st('#Generic_Open', 'Open')}
         </ButtonRow>
       </div>
 
@@ -726,8 +713,8 @@ function useSteamLogins(): { steamIds: Record<string, string>; steamNames: Recor
  *  Epic account (user, 2026-12-09). With a single saved sign-in, the signed-in Steam account. */
 async function linkToSteam(a: Account, steamIds: Record<string, string>) {
   const opened = await openEpicAccountChooser({
-    title: `Link ${a.displayName}`,
-    subtitle: `Choose a Steam account. Whenever Steam starts signed in to it, weener switches to ${a.displayName}${a.displayName.endsWith('.') ? '' : '.'}`,
+    title: t('settings.link.title', { name: a.displayName }),
+    subtitle: endsOnce(t('settings.link.subtitle', { name: a.displayName }), a.displayName),
     linkSteam: (name) => {
       const sid = steamIds[name.toLowerCase()];
       if (sid) void call('accounts.steamLink', { steamId: sid, id: a.id });
@@ -745,7 +732,7 @@ function steamUser(): { id: string; name: string } {
   try {
     name = w.g_FriendsUIApp.FriendStore.m_self.m_persona.m_strPlayerName || '';
   } catch {}
-  return { id: String((w.App && w.App.m_CurrentUser && w.App.m_CurrentUser.strSteamID) || ''), name: name || 'this Steam account' };
+  return { id: String((w.App && w.App.m_CurrentUser && w.App.m_CurrentUser.strSteamID) || ''), name: name || t('settings.link.this_account') };
 }
 
 
@@ -771,48 +758,48 @@ function Advanced() {
   if (!shown)
     return (
       <div style={S.section}>
-        <ButtonRow label="Advanced" description="Rarely needed options." onClick={() => setShown(true)}>
-          Show
+        <ButtonRow label={st('#Settings_System_Advanced_Header', 'Advanced')} description={t('settings.advanced.note')} onClick={() => setShown(true)}>
+          {t('settings.advanced.show')}
         </ButtonRow>
       </div>
     );
-  const when = info && info.at ? new Date(Number(info.at) * 1000).toLocaleString() : '';
+  const when = info && info.at ? formatDate(Number(info.at) * 1000, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }) : '';
   const undo = () =>
     openModal({
-      title: 'Undo Epic Games Launcher import',
-      description: 'Your imported games move back to the folders they were in (follow them in Downloads), and the Epic Games Launcher follows each game as it arrives and gets its Windows startup back. Keep the launcher closed until the moves finish. The games stay in your Steam library.',
-      okText: 'Undo import',
+      title: t('settings.advanced.undo_label'),
+      description: t('settings.advanced.undo_dialog'),
+      okText: t('settings.advanced.undo_ok'),
       onOK: () =>
         void call('launcher.undoImport', {}, 120000)
-          .then((r: any) => (setMsg(r.moves ? `Moving ${r.moves} game(s) back: follow them in Downloads.` : 'Done: the Epic Games Launcher has its files back.'), setInfo({ canUndo: false })))
+          .then((r: any) => (setMsg(r.moves ? tn('settings.advanced.undo_moving', Number(r.moves)) : t('settings.advanced.undo_done')), setInfo({ canUndo: false })))
           .catch((e: any) => setMsg(String((e && e.message) || e))),
     });
   return (
     <div style={S.section}>
-      <h2 style={S.heading}>Advanced</h2>
+      <h2 style={S.heading}>{st('#Settings_System_Advanced_Header', 'Advanced')}</h2>
       <ButtonRow
-        label="Undo Epic Games Launcher import"
-        description={msg || (info && info.canUndo ? `Imported ${when}: ${info.games} game${info.games === 1 ? '' : 's'} still in Steam's folders. Moves them back and gives the launcher its games and startup back.` : 'Nothing to undo: no import from the Epic Games Launcher on this PC.')}
+        label={t('settings.advanced.undo_label')}
+        description={msg || (info && info.canUndo ? tn('settings.advanced.undo_info', Number(info.games), { when }) : t('settings.advanced.undo_none'))}
         disabled={!info || !info.canUndo}
         onClick={undo}
       >
-        Undo import…
+        {t('settings.advanced.undo_button')}
       </ButtonRow>
       {/* user, 2026-12-14: "add an option in advanced settings in weener to upgrade to all users tho which
           will prompt this": the installer's "everyone on this pc", Windows' administrator prompt */}
       <ButtonRow
-        label="Install for everyone on this PC"
+        label={t('settings.advanced.everyone_label')}
         description={
           everyoneMsg ||
           (everyone && everyone.everyone
-            ? "weener is installed for everyone on this PC."
+            ? t('settings.advanced.everyone_done')
             : everyone && !everyone.available
-              ? "Run weener's installer and choose \u201ceveryone on this PC\u201d."
-              : "Lists weener and your Epic games in Installed apps for every user on this PC. Requires administrator rights.")
+              ? t('settings.advanced.everyone_unavailable')
+              : t('settings.advanced.everyone_note'))
         }
         disabled={!everyone || everyone.everyone || !everyone.available}
         onClick={() => {
-          setEveryoneMsg('Windows is asking for administrator rights…');
+          setEveryoneMsg(t('settings.advanced.everyone_asking'));
           void call('weener.allUsers', {}, 30000)
             .then(async () => {
               // done once the installer's step has run (Windows' prompt waits for the person)
@@ -826,33 +813,32 @@ function Advanced() {
                   return;
                 }
               }
-              setEveryoneMsg("Still installed for you only: Windows didn't give administrator rights. Try again.");
+              setEveryoneMsg(t('settings.advanced.everyone_failed'));
             })
             .catch((e: any) => setEveryoneMsg(String((e && e.message) || e)));
         }}
       >
-        Install for everyone…
+        {t('settings.advanced.everyone_button')}
       </ButtonRow>
       {/* user, 2026-12-13: "in advanced options add a uninstall option", "with a confirm, saying that this
           will delete weener and you will no longer have updating for your egs/third party games" */}
       <ButtonRow
-        label="Uninstall weener"
-        description={uninstallMsg || (canUninstall === false ? "weener's uninstaller isn't in this install: use Windows' Installed apps." : 'Removes weener from Steam. Steam closes and starts again without it.')}
+        label={t('settings.advanced.uninstall_label')}
+        description={uninstallMsg || (canUninstall === false ? t('settings.advanced.uninstall_missing') : t('settings.advanced.uninstall_note'))}
         disabled={!canUninstall}
         onClick={() =>
           openModal({
-            title: 'Uninstall weener?',
-            description:
-              "This deletes weener from Steam. Your Epic games and other games weener added stay in your Steam library, but they no longer install, update or launch through Steam, and Epic friends, chat and cloud saves stop too. The uninstaller asks whether to keep your settings and Epic sign-ins for a reinstall, then closes Steam, removes weener and starts Steam again.",
-            okText: 'Uninstall',
+            title: t('settings.advanced.uninstall_title'),
+            description: t('settings.advanced.uninstall_dialog'),
+            okText: st('#UninstallDialog_Uninstall', 'Uninstall'),
             onOK: () =>
               void call('weener.uninstall', {}, 60000)
-                .then(() => setUninstallMsg("weener's uninstaller is open: choose there what to keep."))
+                .then(() => setUninstallMsg(t('settings.advanced.uninstall_open')))
                 .catch((e: any) => setUninstallMsg(String((e && e.message) || e))),
           })
         }
       >
-        Uninstall…
+        {t('settings.advanced.uninstall_button')}
       </ButtonRow>
     </div>
   );
@@ -870,30 +856,30 @@ function CreatorSettings() {
     await call('settings.set', { key: 'creatorCode', value: c.trim() });
     await call('settings.set', { key: 'creatorCodeAuto', value: a && !!c.trim() });
     if (a && c.trim()) {
-      setNote('Applying…');
+      setNote(t('settings.creator.applying'));
       call('sac.apply', { code: c.trim() })
-        .then((r: any) => setNote(`Supporting ${r.creator} in the Item Shop and at Epic checkout.`))
+        .then((r: any) => setNote(t('settings.creator.applied_to', { creator: r.creator })))
         .catch((e: any) => setNote(String((e && e.message) || e)));
     } else setNote('');
   };
   return (
     <div>
-      <div style={{ ...S.muted, fontSize: 13, margin: '4px 0 8px' }}>Purchases in the Fortnite Item Shop and the Epic Games Store can support a creator. weener can enter the code for you and keep it from expiring.</div>
-      <Field below label="Creator code">
+      <div style={{ ...S.muted, fontSize: 13, margin: '4px 0 8px' }}>{t('settings.creator.intro')}</div>
+      <Field below label={t('settings.creator.code_label')}>
         <div style={{ flex: '1 1 auto', minWidth: 0 }}>
-          <TextInput value={code} placeholder="Creator code" onChange={setCode} />
+          <TextInput value={code} placeholder={t('settings.creator.code_placeholder')} onChange={setCode} />
         </div>
         <Btn disabled={!code.trim()} onClick={() => (setAuto(true), save(code, true))}>
-          Apply
+          {t('settings.creator.apply')}
         </Btn>
         {/* weener's own code, in one click (user, 2026-12-09). */}
-        <Btn onClick={() => (setCode(DEFAULT_CREATOR_CODE), setAuto(true), save(DEFAULT_CREATOR_CODE, true))}>Support weener</Btn>
-        {auto ? <Btn onClick={() => (setAuto(false), save(code, false))}>Stop applying</Btn> : null}
+        <Btn onClick={() => (setCode(DEFAULT_CREATOR_CODE), setAuto(true), save(DEFAULT_CREATOR_CODE, true))}>{t('settings.creator.support_weener')}</Btn>
+        {auto ? <Btn onClick={() => (setAuto(false), save(code, false))}>{t('settings.creator.stop')}</Btn> : null}
       </Field>
-      <Field label={note || (auto ? `Applied automatically: ${code}` : 'Not applied automatically.')} description='Code "golfista" supports weener directly! #ad' focusable={false} />
-      <Field label="Other ways to support weener">
-        <Btn onClick={() => openInSteamBrowser(KOFI_URL)}>Ko-fi</Btn>
-        <Btn onClick={() => openInSteamBrowser(SUPPORT_URL)}>Support page</Btn>
+      <Field label={note || (auto ? t('settings.creator.applied_auto', { code }) : t('settings.creator.not_auto'))} description={t('settings.creator.ad')} focusable={false} />
+      <Field label={t('settings.creator.other_ways')}>
+        <Btn onClick={() => openInSteamBrowser(KOFI_URL)}>{t('settings.creator.kofi')}</Btn>
+        <Btn onClick={() => openInSteamBrowser(SUPPORT_URL)}>{t('settings.creator.support_page')}</Btn>
       </Field>
     </div>
   );
@@ -913,17 +899,16 @@ const CREDIT_URL = 'https://golfista.zip';
  * checks for its own updates; this checks now. A downloaded update is put in place when Steam starts,
  * so the row offers Restart Steam then (the header's Restart Steam button is orange meanwhile).
  */
-/** Steam's own text (its localization), or the English fallback. */
-function steamText(token: string, fallback: string): string {
-  const L = (window as any).LocalizationManager;
-  return (L && L.m_mapTokens instanceof Map && L.m_mapTokens.get(token)) || fallback;
+/** Steam's "Up to date: last checked %1$s" with the time filled in, in Steam's language. */
+function upToDate(at: number): string {
+  return st('#Settings_Updates_UpToDate', 'Up to date: last checked %1$s').replace('%1$s', ago(at));
 }
 
 /** "5 minutes ago", for Steam's "Up to date: last checked %1$s". */
 function ago(at: number): string {
   const s = Math.round(Date.now() / 1000 - at);
-  const f = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
-  if (s < 60) return 'just now';
+  const f = new Intl.RelativeTimeFormat(language().locale, { numeric: 'auto' });
+  if (s < 60) return t('settings.updates.just_now');
   if (s < 3600) return f.format(-Math.round(s / 60), 'minute');
   if (s < 86400) return f.format(-Math.round(s / 3600), 'hour');
   return f.format(-Math.round(s / 86400), 'day');
@@ -977,55 +962,57 @@ export function Updates(props: { steam?: boolean } = {}) {
     await call('update.check').catch(() => {});
     setTimeout(() => void load(), 500);
   };
-  const when = (at: number) => new Date(at * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const when = (at: number) => formatDate(at * 1000, { dateStyle: 'medium', timeStyle: 'short' });
   if (!s) return null;
-  const title = props.steam ? 'weener Updates' : 'Updates';
+  const title = props.steam ? t('settings.updates.steam_title') : st('#Settings_Updates_Header', 'Updates');
   const Row = props.steam ? SteamUpdateRow : ButtonRow;
-  if (!s.enabled) return <Field label={title} description="weener's own updates are off in this build." />;
+  if (!s.enabled) return <Field label={title} description={t('settings.updates.off')} />;
   // a developer install checks too, but only tells: it's updated by reinstalling
   if (s.dev) {
     const l = s.lastCheck;
     const text = s.checking
-      ? 'Checking for updates…'
+      ? t('settings.updates.checking')
       : s.available
-        ? `weener ${s.available.label} is out. This is a developer install: update it by reinstalling.`
+        ? t('settings.updates.dev_available', { label: s.available.label })
         : l && !l.error
-          ? (props.steam ? steamText('Settings_Updates_UpToDate', 'Up to date: last checked %1$s').replace('%1$s', ago(l.at)) + '.' : `weener is up to date (checked ${when(l.at)}).`) + ' Developer install.'
+          ? props.steam
+            ? t('settings.updates.dev_up_to_date_steam', { status: upToDate(l.at) })
+            : t('settings.updates.dev_up_to_date', { when: when(l.at) })
           : l && l.error
-            ? "Couldn't check. Developer install: it doesn't update itself."
-            : "This is a developer install: weener doesn't update itself.";
+            ? t('settings.updates.dev_error')
+            : t('settings.updates.dev_idle');
     return (
       <Row label={title} description={text} disabled={!!s.checking} onClick={() => void check()}>
-        {steamText('Settings_Updates_CheckForUpdates', 'Check For Updates')}
+        {st('#Settings_Updates_CheckForUpdates', 'Check For Updates')}
       </Row>
     );
   }
   if (s.staged)
     return (
-      <Row label={`weener ${s.staged.label} is ready`} description="Restart Steam to update. Nothing restarts until you do." onClick={() => void restartSteam()}>
-        {steamText('RestartSteam', 'Restart Steam')}
+      <Row label={t('settings.updates.ready', { label: s.staged.label })} description={t('settings.updates.ready_note')} onClick={() => void restartSteam()}>
+        {st('#RestartSteam', 'Restart Steam')}
       </Row>
     );
   if (props.steam) {
     const l = s.lastCheck;
-    const text = s.checking ? 'Checking for updates…' : l && l.error ? "Couldn't check. weener tries again on its own." : l ? steamText('Settings_Updates_UpToDate', 'Up to date: last checked %1$s').replace('%1$s', ago(l.at)) : `weener ${s.label}`;
+    const text = s.checking ? t('settings.updates.checking') : l && l.error ? t('settings.updates.steam_error') : l ? upToDate(l.at) : `weener ${s.label}`;
     return (
       <Row label={title} description={text} disabled={!!s.checking} onClick={() => void check()}>
-        {steamText('Settings_Updates_CheckForUpdates', 'Check For Updates')}
+        {st('#Settings_Updates_CheckForUpdates', 'Check For Updates')}
       </Row>
     );
   }
   const last = s.lastCheck;
   const line = s.checking
-    ? 'Checking for updates…'
+    ? t('settings.updates.checking')
     : last && last.error
-      ? `Couldn't check (${last.error}). weener tries again on its own.`
+      ? t('settings.updates.error', { error: last.error })
       : last
-        ? `weener is up to date (checked ${when(last.at)}).`
-        : 'weener checks when Steam starts, every 6 hours, and when Steam checks for its own updates.';
+        ? t('settings.updates.up_to_date', { when: when(last.at) })
+        : t('settings.updates.idle');
   return (
-    <ButtonRow label="Updates" description={asked || last ? line : 'weener checks for updates when Steam starts and every 6 hours. They install the next time Steam starts.'} disabled={!!s.checking} onClick={() => void check()}>
-      Check for updates
+    <ButtonRow label={st('#Settings_Updates_Header', 'Updates')} description={asked || last ? line : t('settings.updates.first_note')} disabled={!!s.checking} onClick={() => void check()}>
+      {t('settings.updates.check_button')}
     </ButtonRow>
   );
 }
@@ -1033,16 +1020,16 @@ export function Updates(props: { steam?: boolean } = {}) {
 function About() {
   return (
     <div style={{ ...S.section, marginBottom: 48 }}>
-      <h2 style={S.heading}>About weener</h2>
-      <ButtonRow label={`weener by ${CREDIT_URL}`} description={`Version ${VERSION_LABEL}`} onClick={() => openInSteamBrowser(CREDIT_URL)}>
-        Visit
+      <h2 style={S.heading}>{t('settings.about.heading')}</h2>
+      <ButtonRow label={t('settings.about.by', { url: CREDIT_URL })} description={t('settings.about.version', { version: VERSION_LABEL })} onClick={() => openInSteamBrowser(CREDIT_URL)}>
+        {t('settings.about.visit')}
       </ButtonRow>
       <Field
-        label="Licence"
-        description="Free software under the GNU General Public License version 3 (GPL-3.0-only), with an additional term that keeps this credit. You may share and change it under that licence; it comes with ABSOLUTELY NO WARRANTY. Not made, endorsed or supported by Valve or Epic Games. Downloads use legendary (GPL-3.0), run as a separate program. fuck tim sweeney"
+        label={t('settings.about.licence_label')}
+        description={t('settings.about.licence_note')}
       >
-        <Btn onClick={() => openInSteamBrowser('https://www.gnu.org/licenses/gpl-3.0.html')}>Licence</Btn>
-        {SOURCE_URL ? <Btn onClick={() => openInSteamBrowser(SOURCE_URL)}>Source code</Btn> : null}
+        <Btn onClick={() => openInSteamBrowser('https://www.gnu.org/licenses/gpl-3.0.html')}>{t('settings.about.licence_button')}</Btn>
+        {SOURCE_URL ? <Btn onClick={() => openInSteamBrowser(SOURCE_URL)}>{t('settings.about.source')}</Btn> : null}
       </Field>
     </div>
   );

@@ -71,9 +71,11 @@ function mergedRemoteClients() {
 }
 /** The other devices Steam lists itself (Downloads → Change Device). */
 export function steamRemoteDevices(): { id: string; name: string }[] {
-  if (steamRemoteClients.length) return steamRemoteClients.map((c) => ({ id: String(c.remote_client_id), name: String(c.remote_client_name || '') }));
-  // Steam's device list not seen (registered before weener's hook): the devices Steam lists on
-  // its games (per_client_data), looked up once a minute.
+  // Steam's connected devices (Downloads' list), and the devices Steam lists on its games
+  // (per_client_data, looked up once a minute): the Downloads list can leave a PC out that Steam
+  // still streams from (the second PC, 2026-12-16: weener gave it its own id, so Stream from it
+  // started nothing).
+  const connected = steamRemoteClients.map((c) => ({ id: String(c.remote_client_id), name: String(c.remote_client_name || '') }));
   if (Date.now() - devicesFromAppsAt > 60000) {
     devicesFromAppsAt = Date.now();
     const seen = new Map<string, string>();
@@ -82,7 +84,7 @@ export function steamRemoteDevices(): { id: string; name: string }[] {
     } catch {}
     devicesFromApps = [...seen].map(([id, name]) => ({ id, name }));
   }
-  return devicesFromApps;
+  return [...connected, ...devicesFromApps.filter((d) => !connected.some((c) => c.id === d.id))];
 }
 let devicesFromApps: { id: string; name: string }[] = [];
 let devicesFromAppsAt = 0;
@@ -336,6 +338,12 @@ export function onAppOverviewChanges(fn: () => void) {
   overviewChangeListeners.add(fn);
   installOverviewChangeHook();
 }
+const overviewBeforeListeners = new Set<(apps: any[]) => void>();
+/** Sees the overviews of each update before Steam's collections do (same call, synchronously). */
+export function beforeAppOverviewChanges(fn: (apps: any[]) => void) {
+  overviewBeforeListeners.add(fn);
+  installOverviewChangeHook();
+}
 function installOverviewChangeHook() {
   const cs = (window as any).collectionStore;
   if (!cs || typeof cs.OnAppOverviewChange !== 'function') {
@@ -349,6 +357,12 @@ function installOverviewChangeHook() {
   // burst, not once per update.
   let pending = false;
   cs.OnAppOverviewChange = function (this: any, ...a: any[]) {
+    if (Array.isArray(a[0]))
+      for (const l of overviewBeforeListeners) {
+        try {
+          l(a[0]);
+        } catch {}
+      }
     const r = orig.apply(this, a);
     if (!pending) {
       pending = true;

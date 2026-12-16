@@ -395,7 +395,7 @@ pub fn backup(data_dir: &Path) -> Result<Option<PathBuf>, String> {
             crate::log(&format!("launcher backup: couldn't copy {}: {e}", f.display()));
             // No half backup left behind (it would look like the newest one).
             let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("Couldn't back up the Epic Games Launcher's files ({e})"));
+            return Err(crate::msg::err("launcherBackupFailed", json!({ "reason": e.to_string() }), format!("Couldn't back up the Epic Games Launcher's files ({e})")));
         }
         list.push(json!({ "copy": name, "original": f.to_string_lossy() }));
     }
@@ -411,7 +411,7 @@ pub fn backup(data_dir: &Path) -> Result<Option<PathBuf>, String> {
 pub fn restore(backup: &Path) -> Result<usize, String> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(backup.join("restore.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     if !close_launcher() {
-        return Err("The Epic Games Launcher is still running; close it and try again".into());
+        return Err(crate::msg::err("launcherRunning", json!({}), "The Epic Games Launcher is still running; close it and try again"));
     }
     let mut n = 0;
     for f in v["files"].as_array().into_iter().flatten() {

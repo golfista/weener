@@ -1,0 +1,13 @@
+{
+  "epic_store": "Epic Games Store",
+  "egs_game": "EGS game",
+  "epic_row": {
+    "owned_by": "Owned by {name}",
+    "store_page": "Store page"
+  },
+  "links": {
+    "steam_store_page": "Steam Store Page",
+    "item_shop": "Item Shop",
+    "view_on_steam": "View on Steam"
+  }
+}

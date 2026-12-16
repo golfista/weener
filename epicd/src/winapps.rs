@@ -29,7 +29,7 @@
 //!
 //! Records in `data\winapps.json`: `startMenu` {AppName: file made}, `noStartMenu` [AppName] (the
 //! install's tick was off), `wants` {AppName: {startMenu, desktop}} (the install dialog's ticks,
-//! used when the game becomes installed). A Start menu shortcut the person deleted isn't made again
+//! used when the game becomes installed), `desktop` {AppName: file made} (kept pointing at the game's id). A Start menu shortcut the person deleted isn't made again
 //! until the game is installed again.
 
 use serde_json::{json, Value};
@@ -230,12 +230,21 @@ fn sync_windows(state: &State, lib: &Value) {
                         let file = free_name(&desk, title);
                         if crate::sys::write_atomic(&file, url_text(game_id, &icon_file, app)).is_ok() {
                             crate::log(&format!("windows: desktop shortcut for {title}"));
+                            rec["desktop"][app] = json!(file.to_string_lossy());
                         }
                     }
                 }
             }
             let off = rec["noStartMenu"].as_array().is_some_and(|l| l.iter().any(|x| x.as_str() == Some(app)));
             let text = url_text(game_id, &icon_file, app);
+            // The desktop shortcut made at install follows the game's id too (Steam's own ids can change:
+            // a clash between PCs, a shortcut made again; review 2026-12-16); left alone once deleted or
+            // changed by the person, and kept after an uninstall, as Steam's are.
+            if let Some(file) = rec.get("desktop").and_then(|m| m.get(app)).and_then(Value::as_str).map(PathBuf::from) {
+                if file.is_file() && is_weeners(&file) && std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+                    let _ = crate::sys::write_atomic(&file, &text);
+                }
+            }
             match rec.get("startMenu").and_then(|m| m.get(app)).and_then(Value::as_str).map(PathBuf::from) {
                 // Made before: kept current (the shared id, the icon); left alone once deleted.
                 Some(file) => {

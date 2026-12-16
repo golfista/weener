@@ -17,9 +17,10 @@ import { steamModules } from '../steam/modules';
 import { useEffect } from '../h';
 import { call } from '../ipc';
 import { epicPictureUrl, prepareEpicPictures } from './avatars';
-import { startEpicSignIn } from './login';
+import { onLoginStatus, loginStatus, startEpicSignIn } from './login';
 import { askAccountOnLaunchEnabled, setAskAccountOnLaunch } from './installs';
 import { epicAccounts, switchEpicAccount } from '../patches/epicAccount';
+import { t } from '../i18n';
 
 interface ChooserMode {
   title?: string;
@@ -36,6 +37,9 @@ interface ChooserMode {
   /** Link mode (user, 2026-12-09): Steam's own tiles (its saved sign-ins); choosing one calls this
    *  with that Steam login name instead of switching anything. No "+", no toggle. */
   linkSteam?: (accountName: string) => void;
+  /** Another PC's accounts (Stream from <PC>): these as tiles; choosing one calls onPick and
+   *  switches nothing here. No "+". */
+  pick?: { accounts: { id: string; displayName: string }[]; onPick: (id: string) => void };
 }
 
 let mode: ChooserMode | null = null;
@@ -69,6 +73,68 @@ function openInBigPicture(url: string) {
  * Opens Steam's Change account window with the Epic accounts. Resolves false (nothing opened) when
  * Steam has fewer than two saved sign-ins, where Steam would restart to its login screen instead.
  */
+/** Steam's restart-as-another-user held back (the Epic account window, and an Epic sign-in started
+ *  from it). */
+function guardRestarts() {
+  const U = (window as any).SteamClient.User;
+  if (restoreRestarts) return;
+  // the undo is set before anything is replaced, so a replacement that fails half way is undone
+  // too, and a function Steam didn't have isn't "restored" as undefined (review 2026-12-15)
+  const kept = ['RestartAsUser', 'RestartToLoginScreen'].map((n) => ({ n, own: Object.prototype.hasOwnProperty.call(U, n), v: U[n] }));
+  restoreRestarts = () => {
+    for (const k of kept) {
+      try {
+        if (k.own) U[k.n] = k.v;
+        else delete U[k.n];
+      } catch {}
+    }
+    restoreRestarts = null;
+  };
+  try {
+    U.RestartAsUser = (...a: any[]) => console.warn('[weener] Steam restart held back in the Epic account window', a.length);
+    U.RestartToLoginScreen = () => console.warn('[weener] Steam login screen held back in the Epic account window');
+  } catch {
+    restoreRestarts();
+  }
+}
+
+/**
+ * An Epic sign-in started from the window's "+": the hold stays until it ends. Steam switched to
+ * another saved Steam account 8 s into such a sign-in in Big Picture (second PC, stable Steam,
+ * 2026-12-15: Steam's own Change account screen, no longer in Epic mode, was most likely still there
+ * under Epic's page, and choosing a tile there restarted Steam as that Steam account).
+ */
+let signInHold: (() => void) | null = null;
+/**
+ * The window Steam brings back by itself while that sign-in runs or just after (Big Picture restores
+ * it from its history when Epic's page is left) comes back in Epic mode, never with Steam's own tiles:
+ * pressing what looked like an Epic account there restarted Steam as a saved Steam account (second
+ * PC, stable Steam, 2026-12-15, user: "it was egs acc").
+ */
+let reopenAs: { m: ChooserMode; until: number } | null = null;
+// Only while Big Picture can still bring it back (leaving Epic's page, which the sign-in's end does at
+// once): Steam's own Change account opened later, on the desktop or in Big Picture, is Steam's (it
+// came up in Epic mode within the minute this was before; user, 2026-12-15, "even out of big picture").
+const REOPEN_AFTER_SIGN_IN = 5 * 1000;
+function holdDuringSignIn() {
+  if (signInHold) signInHold();
+  guardRestarts();
+  let off: (() => void) | null = null;
+  const timer = setTimeout(() => end(), 16 * 60 * 1000);
+  const end = () => {
+    clearTimeout(timer);
+    if (off) off();
+    signInHold = null;
+    if (reopenAs) reopenAs.until = Date.now() + REOPEN_AFTER_SIGN_IN;
+    setTimeout(() => restoreRestarts && !mode && !signInHold && restoreRestarts(), 2000);
+  };
+  signInHold = end;
+  off = onLoginStatus(() => {
+    const s = loginStatus();
+    if (!s || s.state === 'done' || s.state === 'error' || s.state === 'left') end();
+  });
+}
+
 export async function openEpicAccountChooser(m: ChooserMode): Promise<boolean> {
   let steamUsers = 0;
   try {
@@ -79,27 +145,7 @@ export async function openEpicAccountChooser(m: ChooserMode): Promise<boolean> {
   if (steamUsers < 2) return false;
   // Steam's tiles read each picture once: have them drawn first.
   await prepareEpicPictures(epicAccounts().map((a) => a.id));
-  const U = (window as any).SteamClient.User;
-  if (!restoreRestarts) {
-    // the undo is set before anything is replaced, so a replacement that fails half way is undone
-    // too, and a function Steam didn't have isn't "restored" as undefined (review 2026-12-15)
-    const kept = ['RestartAsUser', 'RestartToLoginScreen'].map((n) => ({ n, own: Object.prototype.hasOwnProperty.call(U, n), v: U[n] }));
-    restoreRestarts = () => {
-      for (const k of kept) {
-        try {
-          if (k.own) U[k.n] = k.v;
-          else delete U[k.n];
-        } catch {}
-      }
-      restoreRestarts = null;
-    };
-    try {
-      U.RestartAsUser = (...a: any[]) => console.warn('[weener] Steam restart held back in the Epic account window', a.length);
-      U.RestartToLoginScreen = () => console.warn('[weener] Steam login screen held back in the Epic account window');
-    } catch {
-      restoreRestarts();
-    }
-  }
+  guardRestarts();
   mode = m;
   try {
     (window as any).SteamClient.URL.ExecuteSteamURL('steam://changeuser');
@@ -124,7 +170,7 @@ function endChooser() {
   }
   mode = null;
   closeChooser = null;
-  if (restoreRestarts) setTimeout(() => restoreRestarts && !mode && restoreRestarts(), 500);
+  if (restoreRestarts) setTimeout(() => restoreRestarts && !mode && !signInHold && restoreRestarts(), 500);
 }
 
 /** Steam's window in Epic mode; when it goes away (however it closes) Epic mode and the guard end. */
@@ -160,6 +206,27 @@ function chooserPart(type: any, props: any, create: any): any {
     );
     return create(type, { ...props, children: [tiles, ...props.children.slice(1)] });
   }
+  if (first && first.props && first.props.user && m.pick) {
+    const pick = m.pick;
+    const tiles = pick.accounts.map((a) =>
+      create(
+        first.type,
+        {
+          ...first.props,
+          user: { accountName: a.id, personaName: a.displayName, avatarUrl: epicPictureUrl(a.id) || '', rememberPassword: true, hasPin: false },
+          activationHandling: {
+            onActivate: () => {
+              m.chosen = true;
+              if (closeChooser) closeChooser();
+              pick.onPick(a.id);
+            },
+          },
+        },
+        'pick-' + a.id,
+      ),
+    );
+    return create(type, { ...props, children: [tiles, ...props.children.slice(1)] });
+  }
   if (first && first.props && first.props.user) {
     const tiles = epicAccounts()
       .filter((a) => (m.includeActive || !a.active) && (!m.only || m.only.includes(a.id)))
@@ -187,10 +254,15 @@ function chooserPart(type: any, props: any, create: any): any {
   }
   // "+": add an Epic account.
   if (typeof props.onShowSignInForAccount === 'function' && Object.keys(props).length === 1) {
-    if (m.linkSteam) return null;
+    if (m.linkSteam || m.pick) return null;
     return create(type, {
       onShowSignInForAccount: () => {
         const bp = inBigPicture();
+        // (the way it looked, without what it was opened for: a launch waiting on it was cancelled)
+        // (the hold first: ending a previous one shortens reopenAs, which must be the new one's after;
+        // review 2026-12-16)
+        holdDuringSignIn();
+        reopenAs = { m: { title: m.title, subtitle: m.subtitle, only: m.only, includeActive: m.includeActive }, until: Infinity };
         if (closeChooser) closeChooser();
         if (bp) startEpicSignIn(true, openInBigPicture);
         else startEpicSignIn(true);
@@ -198,7 +270,7 @@ function chooserPart(type: any, props: any, create: any): any {
     });
   }
   // A tile's remove action would act on Steam's saved sign-ins: not for Epic tiles.
-  if (props.role === 'button' && 'onSecondaryButton' in props) {
+  if ('onSecondaryButton' in props && (props.role === 'button' || typeof props.onActivate === 'function')) {
     return create(type, { ...props, onSecondaryButton: undefined, onSecondaryActionDescription: undefined });
   }
   // The toggle: weener's "Choose the Epic account when launching".
@@ -206,7 +278,7 @@ function chooserPart(type: any, props: any, create: any): any {
     if (m.linkSteam) return null;
     return create(type, {
       ...props,
-      label: 'Ask which Epic account to use when launching a game',
+      label: t('account.chooser.askOnLaunch'),
       checked: askAccountOnLaunchEnabled(),
       onChange: (v: boolean) => {
         setAskAccountOnLaunch(!!v);
@@ -221,7 +293,14 @@ export const epicAccountChooserPatch: JsxPatch = {
   id: 'epic-account-chooser',
   hosts: true,
   apply(type, props, key, create) {
-    if (!mode || !props) return;
+    if (!props) return;
+    if (!mode) {
+      const isWindow = typeof props.strTitle === 'string' && typeof props.onNewUser === 'function' && typeof props.onCancel === 'function' && !props.__weenerEpic;
+      if (!isWindow || !reopenAs || Date.now() > reopenAs.until || !inBigPicture()) return;
+      mode = { ...reopenAs.m };
+      guardRestarts();
+      void prepareEpicPictures(epicAccounts().map((x) => x.id));
+    }
     const part = chooserPart(type, props, create);
     if (part === undefined) return;
     return part && part.key == null && key != null ? create(part.type, part.props, key) : part;

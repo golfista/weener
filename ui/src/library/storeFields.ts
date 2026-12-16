@@ -20,6 +20,7 @@
 // inside Steam's lookups never throws.
 
 import { call, on } from '../ipc';
+import { asSteamToken, t } from '../i18n';
 import { allEpicGames, onInstalledChanged } from '../epic/state';
 import { onAppOverviewChanges } from '../steam/clienthooks';
 
@@ -248,32 +249,30 @@ export function startStoreFields() {
 // version, or ProtonDB's (user, 2026-12-15: the game page must say the rating comes from ProtonDB).
 // Each line is a localization token weener adds to Steam's own table.
 const deckLists = new Map<string, any[]>();
-function tierName(t: string) {
-  return t.charAt(0).toUpperCase() + t.slice(1);
-}
-function deckText(r: Rec): { key: string; text: string } | null {
+const TIERS = ['platinum', 'gold', 'silver', 'bronze', 'borked'] as const;
+/** The token of the line under Details (weener's text, in Steam's language, added to Steam's table). */
+function deckToken(r: Rec): string | null {
   const d = r.deck;
   if (!d) return null;
-  if (d.source === 'valve') return { key: 'weener_deck_valve', text: "Valve's rating of this game's Steam version. The Epic version itself has not been tested by Valve." };
-  const tier = String(d.tier || '').toLowerCase();
-  if (!/^[a-z]{3,12}$/.test(tier)) return null;
-  const note = tier === 'silver' || tier === 'bronze' ? ' It runs, but may need tweaks.' : tier === 'borked' ? ' It does not run.' : '';
-  return { key: 'weener_deck_protondb_' + tier, text: `Rated ${tierName(tier)} by ProtonDB players, not by Valve.${note}` };
+  if (d.source === 'valve') return asSteamToken('deck.valve');
+  const tier = String(d.tier || '').toLowerCase() as (typeof TIERS)[number];
+  if (!TIERS.includes(tier)) return null;
+  const name = t(`deck.tier.${tier}`);
+  if (tier === 'silver' || tier === 'bronze') return asSteamToken('deck.protondb_tweaks', { tier: name }, tier);
+  if (tier === 'borked') return asSteamToken('deck.protondb_borked', { tier: name }, tier);
+  return asSteamToken('deck.protondb', { tier: name }, tier);
 }
 /** `vecDeckCompatTestResults` of an Epic game's app details, or undefined (Steam's own value stands). */
 export function epicDeckResults(appId: number): any[] | undefined {
   try {
     const r = recs.get(appId);
-    const t = r && deckText(r);
-    if (!t) return undefined;
-    const L: any = (window as any).LocalizationManager;
-    const map = L && L.m_mapTokens instanceof Map ? (L.m_mapTokens as Map<string, string>) : null;
-    if (!map) return undefined;
-    if (map.get(t.key) !== t.text) map.set(t.key, t.text);
-    let list = deckLists.get(t.key);
+    const token = r && deckToken(r);
+    if (!token) return undefined;
+    const key = token;
+    let list = deckLists.get(key);
     if (!list) {
-      list = [{ test_result: 1, test_loc_token: '#' + t.key }];
-      deckLists.set(t.key, list);
+      list = [{ test_result: 1, test_loc_token: token }];
+      deckLists.set(key, list);
     }
     return list;
   } catch {

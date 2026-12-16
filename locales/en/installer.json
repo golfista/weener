@@ -1,0 +1,111 @@
+{
+  "meta": {
+    "decimal": "."
+  },
+  "window": {
+    "setup_title": "weener setup",
+    "uninstall_title": "uninstall weener",
+    "tagline": "epic games in steam"
+  },
+  "ui": {
+    "install": "install",
+    "scope_all": "everyone on this pc",
+    "scope_all_hint": "like steam · asks for administrator rights",
+    "scope_me": "just me",
+    "scope_me_hint": "no administrator rights",
+    "uninstall": "uninstall weener",
+    "keep_data": "keep my settings and epic sign-ins (for reinstalling later)",
+    "uninstall_note": "your epic games stay installed. steam closes for a moment.",
+    "keep_it": "keep it",
+    "starting": "starting…",
+    "error_title": "that didn't work",
+    "retry": "try again",
+    "close": "close",
+    "close_countdown": "close ({seconds})",
+    "denied": "windows didn't give administrator rights. try again, or pick “just me”."
+  },
+  "note": {
+    "steam_missing": "steam isn't installed for this windows user. {link}, start it once, then run this again.",
+    "get_steam": "get steam",
+    "install_pinned": "installs weener {version} into your steam folder. steam closes for a moment.",
+    "install_web": "downloads the newest weener (about 12 mb) and installs it into your steam folder. steam closes for a moment.",
+    "install_latest": "installs the newest weener into your steam folder. steam closes for a moment.",
+    "legal": "free and open source: {license} · not affiliated with valve or epic games",
+    "license": "gpl-3.0"
+  },
+  "step": {
+    "find_newest": "finding the newest weener",
+    "download_weener": "downloading weener {version}",
+    "legendary_here": "legendary is already here",
+    "download_legendary": "downloading legendary",
+    "check_legendary": "checking legendary",
+    "close_steam": "closing steam",
+    "install_weener": "installing weener",
+    "get_newest": "getting the newest weener",
+    "add_games": "adding your games",
+    "finish": "finishing up",
+    "start_steam": "starting steam",
+    "remove_weener": "removing weener",
+    "hand_links": "handing epic's links back"
+  },
+  "detail": {
+    "legendary": "the open-source epic client weener uses for downloads",
+    "steam_returns": "it comes back at the end",
+    "signed": "signed release, sha-256 checked",
+    "games": "fortnite, rocket league, fall guys",
+    "links": "com.epicgames.launcher:// goes back to the epic games launcher",
+    "progress": "{got} of {total} mb",
+    "speed_mb": "{n} mb/s",
+    "speed_kb": "{n} kb/s",
+    "eta_minutes": "{minutes} min {seconds} s left",
+    "eta_seconds": "{seconds} s left",
+    "demo": "demo: nothing is changed"
+  },
+  "done": {
+    "installed": "weener is installed",
+    "installed_note": "steam is starting. a short guide opens to sign in to epic.",
+    "installed_newest_note": "weener {version} (the newest). steam is starting: a short guide opens to sign in to epic.",
+    "service_warning": "epic games are listed in installed apps for you only: {error}",
+    "uninstalled": "weener is uninstalled",
+    "uninstalled_note": "steam is starting without it. your epic games are still on disk."
+  },
+  "error": {
+    "no_files": "this setup was built without weener's files. download it again from github.",
+    "foreign_dll": "your steam folder has a secur32.dll that isn't weener's. setup won't replace another program's file.",
+    "legendary_hash": "legendary's download didn't match its known sha-256, so it wasn't used. try again later.",
+    "save_legendary": "couldn't save legendary: {error}",
+    "install_legendary": "couldn't install legendary: {error}",
+    "write_file": "couldn't write {path}: {error}",
+    "replace_file": "couldn't replace {path}: {error}",
+    "no_steam_to_remove": "steam wasn't found, so there's nothing to remove from it.",
+    "remove_dll": "couldn't remove secur32.dll: {error}",
+    "remove_path": "couldn't remove {path}: {error}",
+    "remove_folder": "couldn't remove the weener folder: {error}",
+    "steam_wont_close": "steam didn't close within 90 seconds. close it (steam menu → exit) and try again.",
+    "no_service": "this setup was built without weener's service",
+    "create_dir": "couldn't create {path}: {error}",
+    "service_setup": "the service couldn't be set up ({detail})",
+    "github_unreachable": "couldn't reach github: {error}",
+    "github_answer": "github's answer: {error}",
+    "no_zip": "the newest release has no zip",
+    "zip_address": "the zip's address isn't github's",
+    "no_digest": "github sent no sha-256 for the zip",
+    "zip_mismatch": "the download doesn't match github's sha-256; nothing was installed. try again.",
+    "not_a_zip": "the download isn't a zip: {error}",
+    "zip_missing_file": "{name} isn't in the download",
+    "zip_file_big": "{name} in the download is too big",
+    "unsigned": "the release isn't signed ({error}); nothing was installed.",
+    "signature_bad": "the release's signature isn't good ({reason}); nothing was installed.",
+    "version_mismatch": "the release's signed version doesn't match its tag; nothing was installed.",
+    "not_listed": "the signed release doesn't list {name}; nothing was installed.",
+    "file_mismatch": "{name} doesn't match the release's signature; nothing was installed.",
+    "download_failed": "download failed: {error}",
+    "download_too_big": "the download is bigger than weener's files can be; nothing was installed."
+  },
+  "dialog": {
+    "title": "weener setup",
+    "admin_uninstall": "weener is installed for everyone on this pc, so removing it needs administrator rights. nothing was changed.",
+    "admin_service": "setting up weener's service needs administrator rights. nothing was changed.",
+    "no_webview": "weener's setup needs Microsoft Edge WebView2, which this PC doesn't have yet ({error}).\n\nIts download page opens now: install it, then run weener's setup again."
+  }
+}

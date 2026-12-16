@@ -15,6 +15,7 @@
 
 import type { JsxPatch } from '../steam/jsxhook';
 import { isEpicApp } from '../epic/state';
+import { formatNumber, steamText, t } from '../i18n';
 
 const EPIC_COLOR = '#f2f2f2';
 const ours = new WeakSet<object>();
@@ -34,16 +35,27 @@ interface BarCtx {
 let bar: BarCtx | null = null;
 const wrappers = new WeakMap<Function, Function>();
 
-/** Steam's size text: 1024-based, two decimals ("644.44 GB", "1,015.16 MB"). */
-export function formatSize(bytes: number): string {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+/** Steam's own unit texts ("%1$s GB", translated by Steam); a unit it has no text for keeps the plain symbol. */
+const STEAM_UNITS = ['AppDetails_WorkshopFileSizeBytes', 'AppDetails_WorkshopFileSizeKb', 'AppDetails_WorkshopFileSizeMb', 'AppDetails_WorkshopFileSizeGb'];
+const UNIT_SYMBOLS = ['B', 'KB', 'MB', 'GB', 'TB'];
+
+/**
+ * Steam's size text: 1024-based ("644.44 GB", "1,015.16 MB"), in Steam's number format. `digits` fixes the
+ * decimals (Storage: 2); without it they shrink with the size ("1.25 GB", "12.5 GB", "123 GB": Steam's
+ * launch error) and bytes read Steam's "%1$s bytes".
+ */
+export function formatSize(bytes: number, digits?: number): string {
   let v = Math.max(0, bytes);
   let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
+  while (v >= 1024 && i < UNIT_SYMBOLS.length - 1) {
     v /= 1024;
     i++;
   }
-  return `${v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${units[i]}`;
+  const d = digits !== undefined ? digits : i === 0 ? 0 : v >= 100 ? 0 : v >= 10 ? 1 : 2;
+  const num = formatNumber(v, { minimumFractionDigits: d, maximumFractionDigits: d });
+  // Storage's bar keeps the plain "B" for bytes; the launch error uses Steam's own word
+  const token = STEAM_UNITS[i] && (i > 0 || digits === undefined) ? steamText('#' + STEAM_UNITS[i], num) : '';
+  return token && !token.startsWith('#') ? token : `${num} ${UNIT_SYMBOLS[i]}`;
 }
 
 function epicBytes(folder: any): number {
@@ -107,7 +119,7 @@ export const storageBarPatch: JsxPatch = {
       bar.legendDone = true;
       const g = kids[0];
       const [swatch, label, size] = g.props.children;
-      const sizeEl = (bytes: number, k: any) => create(size.type, { ...size.props, children: [' ', formatSize(bytes), ' '] }, k);
+      const sizeEl = (bytes: number, k: any) => create(size.type, { ...size.props, children: [' ', formatSize(bytes, 2), ' '] }, k);
       const games = create(g.type, { ...g.props, children: [swatch, label, sizeEl(Math.max(0, bar.games - bar.epic), size.key)] }, g.key);
       const epic = create(
         g.type,
@@ -115,7 +127,7 @@ export const storageBarPatch: JsxPatch = {
           ...g.props,
           children: [
             create(swatch.type, { ...swatch.props, style: { ...(swatch.props.style || {}), background: EPIC_COLOR } }, 'swatch'),
-            create(label.type, { ...label.props, children: [' ', 'Epic Games', ' '] }, 'label'),
+            create(label.type, { ...label.props, children: [' ', t('downloads.storage.epicSegment'), ' '] }, 'label'),
             sizeEl(bar.epic, 'size'),
           ],
         },

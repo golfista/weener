@@ -1,0 +1,111 @@
+{
+  "meta": {
+    "decimal": ","
+  },
+  "window": {
+    "setup_title": "instalador de weener",
+    "uninstall_title": "desinstalar weener",
+    "tagline": "juegos de epic en steam"
+  },
+  "ui": {
+    "install": "instalar",
+    "scope_all": "todos en este equipo",
+    "scope_all_hint": "como steam · pide permisos de administrador",
+    "scope_me": "solo yo",
+    "scope_me_hint": "sin permisos de administrador",
+    "uninstall": "desinstalar weener",
+    "keep_data": "conservar mi configuración y mis inicios de sesión de epic (para reinstalar después)",
+    "uninstall_note": "tus juegos de epic siguen instalados. steam se cierra un momento.",
+    "keep_it": "conservarlo",
+    "starting": "iniciando…",
+    "error_title": "eso no funcionó",
+    "retry": "reintentar",
+    "close": "cerrar",
+    "close_countdown": "cerrar ({seconds})",
+    "denied": "windows no dio permisos de administrador. inténtalo de nuevo o elige «solo yo»."
+  },
+  "note": {
+    "steam_missing": "steam no está instalado para este usuario de windows. {link}, ábrelo una vez y vuelve a ejecutar esto.",
+    "get_steam": "descarga steam",
+    "install_pinned": "instala weener {version} en tu carpeta de steam. steam se cierra un momento.",
+    "install_web": "descarga el weener más reciente (unos 12 mb) y lo instala en tu carpeta de steam. steam se cierra un momento.",
+    "install_latest": "instala el weener más reciente en tu carpeta de steam. steam se cierra un momento.",
+    "legal": "gratis y de código abierto: {license} · sin relación con valve ni epic games",
+    "license": "gpl-3.0"
+  },
+  "step": {
+    "find_newest": "buscando el weener más reciente",
+    "download_weener": "descargando weener {version}",
+    "legendary_here": "legendary ya está aquí",
+    "download_legendary": "descargando legendary",
+    "check_legendary": "verificando legendary",
+    "close_steam": "cerrando steam",
+    "install_weener": "instalando weener",
+    "get_newest": "obteniendo el weener más reciente",
+    "add_games": "agregando tus juegos",
+    "finish": "terminando",
+    "start_steam": "iniciando steam",
+    "remove_weener": "quitando weener",
+    "hand_links": "devolviendo los enlaces de epic"
+  },
+  "detail": {
+    "legendary": "el cliente de epic de código abierto que weener usa para las descargas",
+    "steam_returns": "vuelve al final",
+    "signed": "versión firmada, sha-256 verificado",
+    "games": "fortnite, rocket league, fall guys",
+    "links": "com.epicgames.launcher:// vuelve al launcher de epic games",
+    "progress": "{got} de {total} mb",
+    "speed_mb": "{n} mb/s",
+    "speed_kb": "{n} kb/s",
+    "eta_minutes": "faltan {minutes} min {seconds} s",
+    "eta_seconds": "faltan {seconds} s",
+    "demo": "demo: no se cambia nada"
+  },
+  "done": {
+    "installed": "weener está instalado",
+    "installed_note": "steam se está iniciando. se abre una guía corta para iniciar sesión en epic.",
+    "installed_newest_note": "weener {version} (el más reciente). steam se está iniciando: se abre una guía corta para iniciar sesión en epic.",
+    "service_warning": "los juegos de epic aparecen en aplicaciones instaladas solo para ti: {error}",
+    "uninstalled": "weener está desinstalado",
+    "uninstalled_note": "steam se está iniciando sin weener. tus juegos de epic siguen en el disco."
+  },
+  "error": {
+    "no_files": "este instalador se creó sin los archivos de weener. vuelve a descargarlo desde github.",
+    "foreign_dll": "tu carpeta de steam tiene un secur32.dll que no es de weener. el instalador no reemplaza archivos de otros programas.",
+    "legendary_hash": "la descarga de legendary no coincide con su sha-256 conocido, así que no se usó. inténtalo más tarde.",
+    "save_legendary": "no se pudo guardar legendary: {error}",
+    "install_legendary": "no se pudo instalar legendary: {error}",
+    "write_file": "no se pudo escribir {path}: {error}",
+    "replace_file": "no se pudo reemplazar {path}: {error}",
+    "no_steam_to_remove": "no se encontró steam, así que no hay nada que quitar.",
+    "remove_dll": "no se pudo quitar secur32.dll: {error}",
+    "remove_path": "no se pudo quitar {path}: {error}",
+    "remove_folder": "no se pudo quitar la carpeta de weener: {error}",
+    "steam_wont_close": "steam no se cerró en 90 segundos. ciérralo (menú steam → salir) e inténtalo de nuevo.",
+    "no_service": "este instalador se creó sin el servicio de weener",
+    "create_dir": "no se pudo crear {path}: {error}",
+    "service_setup": "no se pudo configurar el servicio ({detail})",
+    "github_unreachable": "no se pudo conectar con github: {error}",
+    "github_answer": "respuesta de github: {error}",
+    "no_zip": "la versión más reciente no tiene zip",
+    "zip_address": "la dirección del zip no es de github",
+    "no_digest": "github no envió el sha-256 del zip",
+    "zip_mismatch": "la descarga no coincide con el sha-256 de github; no se instaló nada. inténtalo de nuevo.",
+    "not_a_zip": "la descarga no es un zip: {error}",
+    "zip_missing_file": "{name} no está en la descarga",
+    "zip_file_big": "{name} de la descarga es demasiado grande",
+    "unsigned": "la versión no está firmada ({error}); no se instaló nada.",
+    "signature_bad": "la firma de la versión no es válida ({reason}); no se instaló nada.",
+    "version_mismatch": "la versión firmada no coincide con su etiqueta; no se instaló nada.",
+    "not_listed": "la versión firmada no incluye {name}; no se instaló nada.",
+    "file_mismatch": "{name} no coincide con la firma de la versión; no se instaló nada.",
+    "download_failed": "falló la descarga: {error}",
+    "download_too_big": "la descarga supera el tamaño máximo de los archivos de weener; no se instaló nada."
+  },
+  "dialog": {
+    "title": "instalador de weener",
+    "admin_uninstall": "weener está instalado para todos en este equipo, así que quitarlo requiere permisos de administrador. no se cambió nada.",
+    "admin_service": "configurar el servicio de weener requiere permisos de administrador. no se cambió nada.",
+    "no_webview": "el instalador de weener necesita Microsoft Edge WebView2, que este equipo aún no tiene ({error}).\n\nAhora se abre su página de descarga: instálalo y vuelve a ejecutar el instalador de weener."
+  }
+}

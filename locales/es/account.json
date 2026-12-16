@@ -1,0 +1,68 @@
+{
+  "epicAccount": "Cuenta de Epic",
+  "menu": {
+    "signInAgain": "Volver a iniciar sesión...",
+    "signInStore": "Iniciar sesión en Epic Games Store...",
+    "rewards": "Saldo de Epic Rewards",
+    "redeem": "Canjear",
+    "signInEpic": "Iniciar sesión con Epic Games...",
+    "setupGuide": "Guía de configuración...",
+    "epicStore": "Epic Games Store",
+    "addAccounts": "Agregar cuentas..."
+  },
+  "chooser": {
+    "subtitle": "Selecciona una cuenta de Epic o inicia sesión con otras credenciales",
+    "current": "Cuenta actual",
+    "switchTitle": "Cambiar de cuenta",
+    "switchText": "{game} pertenece a otra de tus cuentas de Epic. Cambia a esa cuenta para jugar.",
+    "thisGame": "Este juego",
+    "playGame": "Jugar",
+    "playText": "Elige la cuenta de Epic con la que quieres jugar.",
+    "streamText": "Elige la cuenta de Epic con la que jugar en {device}.",
+    "askOnLaunch": "Preguntar qué cuenta de Epic usar al iniciar un juego"
+  },
+  "signOut": {
+    "title": "Cerrar sesión de la cuenta de Epic",
+    "description": "¿Cerrar la sesión de {name}? Sus juegos saldrán de tu biblioteca hasta que vuelvas a iniciar sesión.",
+    "ok": "Cerrar sesión"
+  },
+  "addFriend": {
+    "description": "Ingresa el nombre visible de Epic de la persona que quieres agregar. Recibirá una solicitud de amistad de tu cuenta de Epic.",
+    "ok": "Enviar invitación",
+    "placeholder": "Nombre visible de Epic"
+  },
+  "bp": {
+    "signIn": "Iniciar sesión en Epic Games",
+    "redeemDetails": "Canjea un código o una tarjeta de regalo",
+    "accountDetails": "Datos personales, conexiones, contraseña y seguridad",
+    "signOutOf": "Cerrar sesión de {name}"
+  },
+  "terms": {
+    "privacy": {
+      "title": "¿Aceptar la Política de privacidad actualizada de Epic?",
+      "description": "Epic no terminará de iniciar sesión en esta cuenta hasta que aceptes la Política de privacidad actualizada de Epic. Si la aceptas aquí, queda registrado en Epic igual que si la aceptas en epicgames.com.",
+      "read": "Leer la Política de privacidad"
+    },
+    "eula": {
+      "title": "¿Aceptar el Contrato de licencia de usuario final actualizado de Epic?",
+      "description": "Epic no terminará de iniciar sesión en esta cuenta hasta que aceptes el Contrato de licencia de usuario final actualizado de Epic. Si lo aceptas aquí, queda registrado en Epic igual que si lo aceptas en epicgames.com.",
+      "read": "Leer el Contrato de licencia de usuario final"
+    },
+    "other": {
+      "title": "Epic necesita que esta cuenta acepte los términos actualizados",
+      "description": "Epic no terminará de iniciar sesión en esta cuenta hasta que aceptes los términos actualizados de Epic. Si los aceptas aquí, queda registrado en Epic igual que si los aceptas en epicgames.com.",
+      "read": "Leer los términos"
+    }
+  },
+  "fallback": {
+    "accountDetails": "Detalles de la cuenta: {value}",
+    "walletMenu": "Ver mi cartera {value}",
+    "walletBalance": "Saldo actual: {value}",
+    "currentAccount": "Cuenta: {value}",
+    "friendsOnline": "Ver lista de amigos ({value} en línea)",
+    "friends": "Ver lista de amigos",
+    "signOut": "Cerrar sesión",
+    "changeAccount": "Cambiar de cuenta",
+    "play": "Jugar {value}"
+  }
+}

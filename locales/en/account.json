@@ -1,0 +1,68 @@
+{
+  "epicAccount": "Epic account",
+  "menu": {
+    "signInAgain": "Sign in again...",
+    "signInStore": "Sign in to Epic Games Store...",
+    "rewards": "Epic Rewards Balance",
+    "redeem": "Redeem",
+    "signInEpic": "Sign in with Epic Games...",
+    "setupGuide": "Setup guide...",
+    "epicStore": "Epic Games Store",
+    "addAccounts": "Add accounts..."
+  },
+  "chooser": {
+    "subtitle": "Select an Epic account or sign in with new credentials",
+    "current": "Current account",
+    "switchTitle": "Switch account",
+    "switchText": "{game} is owned by another of your Epic accounts. Switch to it to play.",
+    "thisGame": "This game",
+    "playGame": "Play game",
+    "playText": "Choose the Epic account to play with.",
+    "streamText": "Choose the Epic account to play with on {device}.",
+    "askOnLaunch": "Ask which Epic account to use when launching a game"
+  },
+  "signOut": {
+    "title": "Sign out of Epic account",
+    "description": "Sign out of {name}? Its games leave your library until you sign in again.",
+    "ok": "Sign out"
+  },
+  "addFriend": {
+    "description": "Enter the Epic display name of the person you want to add. They get a friend request from your Epic account.",
+    "ok": "Send Invite",
+    "placeholder": "Epic display name"
+  },
+  "bp": {
+    "signIn": "Sign in to Epic Games",
+    "redeemDetails": "Redeem a code or a gift card",
+    "accountDetails": "Personal, Connections, Password & Security",
+    "signOutOf": "Sign Out of {name}"
+  },
+  "terms": {
+    "privacy": {
+      "title": "Accept Epic’s updated Privacy Policy?",
+      "description": "Epic won’t finish signing in this account until it accepts Epic’s updated Privacy Policy. Accepting here records it with Epic, the same as accepting on epicgames.com.",
+      "read": "Read Privacy Policy"
+    },
+    "eula": {
+      "title": "Accept Epic’s updated End User License Agreement?",
+      "description": "Epic won’t finish signing in this account until it accepts Epic’s updated End User License Agreement. Accepting here records it with Epic, the same as accepting on epicgames.com.",
+      "read": "Read End User License Agreement"
+    },
+    "other": {
+      "title": "Epic needs this account to accept updated terms",
+      "description": "Epic won’t finish signing in this account until it accepts Epic’s updated terms. Accepting here records it with Epic, the same as accepting on epicgames.com.",
+      "read": "Read terms"
+    }
+  },
+  "fallback": {
+    "accountDetails": "Account Details: {value}",
+    "walletMenu": "View My Wallet {value}",
+    "walletBalance": "Current Balance: {value}",
+    "currentAccount": "Account: {value}",
+    "friendsOnline": "View Friends List ({value} Online)",
+    "friends": "View Friends List",
+    "signOut": "Sign Out",
+    "changeAccount": "Change Account",
+    "play": "Play {value}"
+  }
+}

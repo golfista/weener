@@ -15,6 +15,7 @@ import type { JsxPatch } from '../steam/jsxhook';
 import { epicCollectionId } from '../library/sync';
 import { allEpicGames, isEpicApp } from '../epic/state';
 import { call, on } from '../ipc';
+import { t } from '../i18n';
 
 let hideEpic = true;
 const loadSetting = () =>
@@ -165,7 +166,7 @@ export const bigPictureLibraryPatch: JsxPatch = {
     const count = () => (collection.visibleApps ? collection.visibleApps.length : 0);
     const tab = {
       id: TAB_ID,
-      title: 'Epic Games',
+      title: t('library.bp_tab'),
       renderTabAddon: () => {
         const el = nonSteam.renderTabAddon ? nonSteam.renderTabAddon() : null;
         return el && el.props && 'count' in el.props ? create(el.type, { ...el.props, count: count() }) : null;

@@ -250,6 +250,48 @@ impl Cdp {
         self.call_for(method, params, session, Duration::from_secs(15))
     }
 
+    /// Sends several requests to one session back to back, then collects the answers in order
+    /// (one round trip instead of one per request: at Steam's start the UI document runs Steam's
+    /// code within ~0.1 s of appearing, and the bundle has to be registered before that).
+    pub fn call_batch(&self, calls: &[(&str, Value)], session: &str, timeout: Duration) -> Vec<Result<Value, String>> {
+        let mut waits = Vec::new();
+        for (method, params) in calls {
+            if self.is_closed() {
+                waits.push(Err("CDP pipe closed".to_string()));
+                continue;
+            }
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let msg = json!({ "id": id, "method": method, "params": params, "sessionId": session });
+            let (tx, rx) = mpsc::channel();
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+            self.router.lock().unwrap_or_else(|e| e.into_inner()).own_call(id, method);
+            let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            match write_frame(&mut w, &msg) {
+                Ok(()) => waits.push(Ok((id, rx, method.to_string()))),
+                Err(e) => {
+                    self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    waits.push(Err(format!("write failed: {e}")));
+                }
+            }
+        }
+        let until = std::time::Instant::now() + timeout;
+        waits
+            .into_iter()
+            .map(|w| {
+                let (id, rx, method) = w?;
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                let reply = rx.recv_timeout(left).map_err(|_| {
+                    self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    if self.is_closed() { "CDP pipe closed".to_string() } else { format!("timeout waiting for {method}") }
+                })?;
+                match reply.get("error") {
+                    Some(err) => Err(format!("{method} failed: {err}")),
+                    None => Ok(reply.get("result").cloned().unwrap_or(Value::Null)),
+                }
+            })
+            .collect()
+    }
+
     /// `call` with its own wait for the answer (mouse input in a never-shown page is answered slowly).
     pub fn call_for(&self, method: &str, params: Value, session: Option<&str>, timeout: Duration) -> Result<Value, String> {
         let mut msg = json!({ "method": method, "params": params });

@@ -1,0 +1,214 @@
+{
+  "page": {
+    "free_games": "Free games",
+    "load_error": "This page couldn't load. Restart Steam to try again.",
+    "intro": "Your Epic Games accounts, inside Steam. Games from every signed-in account are in your library; installs and play use the active account.",
+    "backend_missing": "The Epic backend (legendary) is missing from the weener folder. Reinstall weener."
+  },
+  "accounts": {
+    "heading": "Epic accounts",
+    "status_needs_sign_in": "Epic signed this account out. Sign in again to play, install and update its games.",
+    "status_active": "Active · used for installs and play",
+    "status_signed_in": "Signed in",
+    "counts_one": "{count} game · {installed} installed",
+    "counts_other": "{count} games · {installed} installed",
+    "counts_loading": "Library loading…",
+    "linked": "Linked to {names}",
+    "linked_fallback": "a Steam account",
+    "edit_nickname": "Edit nickname",
+    "save": "Save",
+    "sign_in_again": "Sign in again",
+    "switch": "Switch",
+    "link": "Link",
+    "unlink": "Unlink",
+    "sign_out": "Sign out",
+    "adding": "Adding an Epic account…",
+    "waiting_note": "Sign in to Epic in Steam's browser. Cancel, or leaving the sign-in, goes back to {name}.",
+    "waiting_fallback": "your account",
+    "add_another": "Add another Epic account",
+    "none_yet": "No Epic accounts yet",
+    "add_note": "Epic's sign-in opens in Steam's browser.",
+    "add_button": "Add Epic account",
+    "sign_in_button": "Sign in with Epic Games",
+    "launcher_label": "Use the Epic Games Launcher's account",
+    "launcher_note": "You'll need to sign in to the Epic Games Launcher again.",
+    "launcher_button": "Use its account"
+  },
+  "login": {
+    "waiting": "Sign in to Epic in Steam's browser…",
+    "signing_in": "Signing in…",
+    "already": "{name} was already signed in.",
+    "done": "Signed in as {name}.",
+    "failed": "Sign-in failed"
+  },
+  "link": {
+    "title": "Link {name}",
+    "subtitle": "Choose a Steam account. Whenever Steam starts signed in to it, weener switches to {name}.",
+    "this_account": "this Steam account"
+  },
+  "pills": {
+    "group": "Account pills",
+    "label": "Order and visibility",
+    "note": "Drag to change the order. Untick to hide.",
+    "left": "Left",
+    "middle": "Middle",
+    "right": "Right",
+    "show": "Show",
+    "drag": "Drag to reorder",
+    "move_left": "Move left",
+    "move_right": "Move right"
+  },
+  "balance": {
+    "label": "Show Epic wallet balance",
+    "note": "Shown next to your Epic account."
+  },
+  "playing": {
+    "group": "Playing",
+    "ask_account": {
+      "label": "Ask which Epic account to use when launching",
+      "note": "When more than one of your Epic accounts owns the game."
+    },
+    "cloud": {
+      "label": "Enable Epic cloud saves for games that support it",
+      "note": "You can turn this off for a single game in its Properties."
+    }
+  },
+  "friends": {
+    "group": "Friends & status",
+    "spacewar": {
+      "label": "Show Steam friends that I'm in game",
+      "note": "Your Steam friends see you in game while you play an Epic game (shown as Spacewar)."
+    },
+    "in_steam": {
+      "label": "Show \"In Steam\" in my Epic status",
+      "note": "Your Epic friends see \"Online - In Steam\" while Steam is open."
+    },
+    "steam_game": {
+      "label": "Show my Steam game on Epic",
+      "note": "Your Epic friends see the Steam game you're playing."
+    },
+    "avatar": {
+      "label": "Use my Epic account avatar",
+      "note": "Shows your Epic avatar instead of your last Fortnite outfit. weener briefly signs in as Fortnite's app to read it, which Epic doesn't allow other apps to do."
+    }
+  },
+  "artwork": {
+    "group": "Artwork",
+    "own_key": {
+      "label": "Use my own SteamGridDB key",
+      "note": "weener uses its own SteamGridDB key. Turn this on to use yours instead."
+    },
+    "signing_in": "Signing in to SteamGridDB with Steam…",
+    "set_up": "SteamGridDB is set up with your own key.",
+    "get_key_note": "Sign in to SteamGridDB with Steam to get your key.",
+    "get_key_button": "Get my key",
+    "username_label": "Pick a SteamGridDB username",
+    "username_note": "Choose a username for your new SteamGridDB account.",
+    "username_placeholder": "Username",
+    "create_account": "Create account",
+    "api_key_label": "SteamGridDB API key",
+    "api_key_note": "Or paste a key from steamgriddb.com → Preferences → API.",
+    "api_key_placeholder": "API key",
+    "saved": "Saved. Art updates with the next library sync."
+  },
+  "creator": {
+    "group": "Support a creator",
+    "intro": "Purchases in the Fortnite Item Shop and the Epic Games Store can support a creator. weener can enter the code for you and keep it from expiring.",
+    "code_label": "Creator code",
+    "code_placeholder": "Creator code",
+    "apply": "Apply",
+    "support_weener": "Support weener",
+    "stop": "Stop applying",
+    "applying": "Applying…",
+    "applied_to": "Supporting {creator} in the Item Shop and at Epic checkout.",
+    "applied_auto": "Applied automatically: {code}",
+    "not_auto": "Not applied automatically.",
+    "ad": "Code \"golfista\" supports weener directly! #ad",
+    "other_ways": "Other ways to support weener",
+    "kofi": "Ko-fi",
+    "support_page": "Support page"
+  },
+  "privacy": {
+    "group": "Privacy",
+    "stats": {
+      "label": "Share usage stats",
+      "note": "Counts weener players and the Epic games they play on stats.cantv.us, and sends crash reports. Your Epic account's name and ID are never stored."
+    }
+  },
+  "downloads": {
+    "note": "Epic games follow Steam's download schedule and show in Downloads."
+  },
+  "library": {
+    "hide_non_steam": {
+      "label": "Hide Epic games from the Non-Steam tab",
+      "note": "They have their own Epic Games tab in Big Picture."
+    },
+    "restart_only": {
+      "label": "Only show the Restart Steam button when needed",
+      "note": "It turns orange when Steam needs a restart to finish adding games."
+    },
+    "updating": "Updating your Epic library…",
+    "counts_one": "{count} Epic game · {installed} installed",
+    "counts_other": "{count} Epic games · {installed} installed",
+    "refresh": "Refresh",
+    "guide_label": "Setup guide",
+    "guide_note": "Import games from the Epic Games Launcher, add accounts and more."
+  },
+  "advanced": {
+    "note": "Rarely needed options.",
+    "show": "Show",
+    "undo_label": "Undo Epic Games Launcher import",
+    "undo_info_one": "Imported {when}: {count} game still in Steam's folders. Moves it back and gives the launcher its games and startup back.",
+    "undo_info_other": "Imported {when}: {count} games still in Steam's folders. Moves them back and gives the launcher its games and startup back.",
+    "undo_none": "Nothing to undo: no import from the Epic Games Launcher on this PC.",
+    "undo_button": "Undo import…",
+    "undo_dialog": "Your imported games move back to the folders they were in (follow them in Downloads), and the Epic Games Launcher follows each game as it arrives and gets its Windows startup back. Keep the launcher closed until the moves finish. The games stay in your Steam library.",
+    "undo_ok": "Undo import",
+    "undo_moving_one": "Moving {count} game back: follow it in Downloads.",
+    "undo_moving_other": "Moving {count} games back: follow them in Downloads.",
+    "undo_done": "Done: the Epic Games Launcher has its files back.",
+    "everyone_label": "Install for everyone on this PC",
+    "everyone_done": "weener is installed for everyone on this PC.",
+    "everyone_unavailable": "Run weener's installer and choose “everyone on this PC”.",
+    "everyone_note": "Lists weener and your Epic games in Installed apps for every user on this PC. Requires administrator rights.",
+    "everyone_asking": "Windows is asking for administrator rights…",
+    "everyone_failed": "Still installed for you only: Windows didn't give administrator rights. Try again.",
+    "everyone_button": "Install for everyone…",
+    "uninstall_label": "Uninstall weener",
+    "uninstall_note": "Removes weener from Steam. Steam closes and starts again without it.",
+    "uninstall_missing": "weener's uninstaller isn't in this install: use Windows' Installed apps.",
+    "uninstall_button": "Uninstall…",
+    "uninstall_title": "Uninstall weener?",
+    "uninstall_dialog": "This deletes weener from Steam. Your Epic games and other games weener added stay in your Steam library, but they no longer install, update or launch through Steam, and Epic friends, chat and cloud saves stop too. The uninstaller asks whether to keep your settings and Epic sign-ins for a reinstall, then closes Steam, removes weener and starts Steam again.",
+    "uninstall_open": "weener's uninstaller is open: choose there what to keep."
+  },
+  "updates": {
+    "steam_title": "weener Updates",
+    "off": "weener's own updates are off in this build.",
+    "checking": "Checking for updates…",
+    "just_now": "just now",
+    "dev_available": "weener {label} is out. This is a developer install: update it by reinstalling.",
+    "dev_up_to_date": "weener is up to date (checked {when}). Developer install.",
+    "dev_up_to_date_steam": "{status}. Developer install.",
+    "dev_error": "Couldn't check. Developer install: it doesn't update itself.",
+    "dev_idle": "This is a developer install: weener doesn't update itself.",
+    "ready": "weener {label} is ready",
+    "ready_note": "Restart Steam to update. Nothing restarts until you do.",
+    "steam_error": "Couldn't check. weener tries again on its own.",
+    "error": "Couldn't check ({error}). weener tries again on its own.",
+    "up_to_date": "weener is up to date (checked {when}).",
+    "idle": "weener checks when Steam starts, every 6 hours, and when Steam checks for its own updates.",
+    "first_note": "weener checks for updates when Steam starts and every 6 hours. They install the next time Steam starts.",
+    "check_button": "Check for updates"
+  },
+  "about": {
+    "heading": "About weener",
+    "by": "weener by {url}",
+    "version": "Version {version}",
+    "visit": "Visit",
+    "licence_label": "Licence",
+    "licence_note": "Free software under the GNU General Public License version 3 (GPL-3.0-only), with an additional term that keeps this credit. You may share and change it under that licence; it comes with ABSOLUTELY NO WARRANTY. Not made, endorsed or supported by Valve or Epic Games. Downloads use legendary (GPL-3.0), run as a separate program. fuck tim sweeney",
+    "licence_button": "Licence",
+    "source": "Source code"
+  }
+}

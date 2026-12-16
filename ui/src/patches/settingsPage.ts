@@ -12,10 +12,11 @@ import type { JsxPatch } from '../steam/jsxhook';
 import { WeenerPage } from '../pages/WeenerPage';
 import { FreeGamesPage } from '../pages/FreeGamesPage';
 import { withBoundary } from './boundary';
+import { steamText, t } from '../i18n';
 
 /** weener's own page: a throw shows a line instead of blanking Steam's Settings window (review 2026-12-15). */
 function pageBoundary(create: (t: any, p: any, k?: any) => any, id: string, page: any) {
-  return withBoundary(create, id, page, () => create('div', { style: { padding: '24px 0', color: '#8b929a' }, children: "This page couldn't load. Restart Steam to try again." }));
+  return withBoundary(create, id, page, () => create('div', { style: { padding: '24px 0', color: '#8b929a' }, children: t('settings.page.load_error') }));
 }
 
 let settingsRoot = '/settings';
@@ -108,7 +109,7 @@ export const settingsPagePatch: JsxPatch = {
     if (i < 0) i = at('/accessibility');
     const page = { visible: true, title: 'weener', icon: icon(create), route: weenerSettingsRoute(), content: pageBoundary(create, 'weener-settings-page', create(WeenerPage, { inSettings: true })) };
     // its own page right under weener's (user, 2026-12-13: "this will be a tab under weener settings")
-    const free = { visible: true, title: 'Free games', icon: giftIcon(create), route: settingsRoot + '/weener-free', content: pageBoundary(create, 'weener-free-games-page', create(FreeGamesPage, {})) };
+    const free = { visible: true, title: t('settings.page.free_games'), icon: giftIcon(create), route: settingsRoot + '/weener-free', content: pageBoundary(create, 'weener-free-games-page', create(FreeGamesPage, {})) };
     const next = [...pages];
     next.splice(i >= 0 ? i + 1 : next.length, 0, page, free);
     // Desktop Settings hands Steam's setter in; Big Picture passes none (then nothing is kept:
@@ -126,6 +127,12 @@ export const settingsPagePatch: JsxPatch = {
   },
 };
 
+/** The title of Steam's Settings window in Steam's language ("Steam Settings"; Steam's own token, so it matches in every language). */
+function settingsWindowTitle(): string {
+  const s = steamText('#Settings_Title');
+  return s.startsWith('#') ? 'Steam Settings' : s;
+}
+
 /**
  * Opens Steam's Settings window on one of its pages by the route's ending (e.g. '/storage'), and
  * resolves with that window once it shows (null if it didn't within 8 s).
@@ -138,7 +145,7 @@ export function openSteamSettingsPage(ending: string): Promise<Window | null> {
   return new Promise((resolve) => {
     const go = () => {
       const pm = (window as any).g_PopupManager;
-      const w: Window | undefined = pm && [...pm.m_mapPopups.values()].map((p: any) => p && p.m_popup && p.m_popup.window).find((x: any) => x && x.document && x.document.title === 'Steam Settings');
+      const w: Window | undefined = pm && [...pm.m_mapPopups.values()].map((p: any) => p && p.m_popup && p.m_popup.window).find((x: any) => x && x.document && x.document.title === settingsWindowTitle());
       if (desktopNavigate && w) {
         try {
           desktopNavigate(settingsRoot + ending);

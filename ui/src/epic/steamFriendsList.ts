@@ -15,6 +15,7 @@ import { call } from '../ipc';
 import { openInSteamBrowser } from '../steam/router';
 import { addInviteToChat, prepareEpicChat, setEpicDndReader, setEpicResolver, setSenderResolver, noteInviteSent } from './steamChat';
 import { allEpicGames } from './state';
+import { t } from '../i18n';
 
 /** Steam reads a player's picture from its persona (avatar_url / _medium / _full). */
 function setPicture(persona: any, url: string | undefined) {
@@ -680,11 +681,11 @@ export function updateEpicFriend(f: { id: string; name: string; lastOnline?: num
   ps.m_unGamePlayedAppID = 0;
   ps.m_gameid = playing ? (sc ? sc.gameid : '1') : '0';
   ps.__epicAppId = playing && sc ? sc.appId : 0;
-  ps.m_strGameExtraInfo = playing ? (sc ? sc.title : f.productName || 'Epic game') : '';
+  ps.m_strGameExtraInfo = playing ? (sc ? sc.title : f.productName || t('friends.name.game')) : '';
   // The game's icon and name in Steam's rows (Steam has no app info for a shortcut).
   const icon = playing && sc ? sc.icon : undefined;
   // A game not in your library: its name as Epic sends it (never the raw product id).
-  const gname = playing ? (sc ? sc.title : f.productName || 'Epic game') : '';
+  const gname = playing ? (sc ? sc.title : f.productName || t('friends.name.game')) : '';
   pl.__epicGame = { icon: icon || '', name: gname, status: playing ? f.status || '' : '' };
   richPresenceFrom(pl);
   // The hover card's data (Steam fetches it from Steam's community site): the game's art, the
@@ -939,7 +940,7 @@ function epicNotificationIcon(pl: any, create: (t: any, p: any, k?: any) => any)
   const kind = String(pl.__epicPlatform || '');
   const main = kind === 'mobile' ? phoneLogo(create, 16, 'phone') : kind ? platformLogo(create, kind, 16, 'platform') : null;
   return create('span', {
-    title: main ? PLATFORM_NAMES[kind] || (kind === 'mobile' ? 'Phone' : kind) : 'Epic Games',
+    title: main ? PLATFORM_NAMES[kind] || (kind === 'mobile' ? t('friends.platform.phone') : kind) : 'Epic Games',
     style: { display: 'inline-block', width: 16, height: 16, opacity: 0.9 },
     children: main || platformLogo(create, 'epic', 16, 'epic'),
   });
@@ -1268,9 +1269,9 @@ export const epicFriendMenuPatch: JsxPatch = {
       const inThisParty = partyChat || partyMemberIds.has(id);
       return create(steamReact().Fragment, {
         children: [
-          !partyChat && !partyMemberIds.has(id) && item('invite', 'Invite to Party', 'social.inviteToParty'),
-          !partyChat && !partyMemberIds.has(id) && item('ask', 'Ask to Join Party', 'social.askToJoin'),
-          inThisParty && item('leave', 'Leave Party', 'social.leaveParty'),
+          !partyChat && !partyMemberIds.has(id) && item('invite', t('friends.party.invite'), 'social.inviteToParty'),
+          !partyChat && !partyMemberIds.has(id) && item('ask', t('friends.party.ask'), 'social.askToJoin'),
+          inThisParty && item('leave', t('friends.party.leave'), 'social.leaveParty'),
           create(type, { ...props, __weenerParty: true }, 'send'),
         ].filter(Boolean),
       }, key);
@@ -1292,7 +1293,7 @@ const PARTY_GROUP_ID = -910; // a group id Steam never uses
 /** A stand-in player for the party's chat ("Party Chat", Fortnite's icon), opening the party tab. */
 function partyChatPlayer(partyId: string): number {
   const key = 'party:' + partyId;
-  const aid = ensureEpicStranger(key, 'Party Chat');
+  const aid = ensureEpicStranger(key, t('friends.party.chat'));
   const pl = byAccount.get(aid);
   if (pl && !pl.__partyChat) {
     pl.__partyChat = true;
@@ -1350,12 +1351,12 @@ export function setEpicParty(party: { id: string; members: Array<{ id: string; n
     const main = (window as any).friendStore.m_FriendsUIFriendStore.FriendGroupStore;
     const sample = (main.user_groups && main.user_groups[0]) || main.m_groupAllFriends;
     const C = sample.constructor;
-    partyGroup = new C('Fortnite Party', PARTY_GROUP_ID);
+    partyGroup = new C(t('friends.party.group'), PARTY_GROUP_ID);
     partyGroup.m_bModifiable = false;
     partyGroup.m_bAcceptsGroupRemovals = false;
     map.set(PARTY_GROUP_ID, partyGroup);
   }
-  const want = new Set(others.map((m) => (byAccount.has(fakeAccountId(m.id)) ? fakeAccountId(m.id) : ensureEpicStranger(m.id, m.name || 'Epic player'))));
+  const want = new Set(others.map((m) => (byAccount.has(fakeAccountId(m.id)) ? fakeAccountId(m.id) : ensureEpicStranger(m.id, m.name || t('friends.name.player')))));
   // "Party Chat" as the group's first row: opens the party conversation in Steam's chat window.
   if (party) want.add(partyChatPlayer(party.id));
   for (const aid of [...partyGroup.m_rgAccountIDMembers]) if (!want.has(aid)) partyGroup.RemoveMember(aid);
@@ -1540,7 +1541,7 @@ export const epicAddFriendPatch: JsxPatch = {
   },
 };
 
-setSenderResolver((epicId: string) => (byAccount.has(fakeAccountId(epicId)) ? fakeAccountId(epicId) : ensureEpicStranger(epicId, 'Epic player')));
+setSenderResolver((epicId: string) => (byAccount.has(fakeAccountId(epicId)) ? fakeAccountId(epicId) : ensureEpicStranger(epicId, t('friends.name.player'))));
 
 /** Epic's own Do Not Disturb (kept on this PC; epicd publishes Epic's "dnd" status). */
 export function epicDnd(): boolean {

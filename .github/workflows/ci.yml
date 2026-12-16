@@ -17,6 +17,8 @@ jobs:
       - name: UI bundle (embedded in epicd)
         working-directory: ui
         run: |
+          bun ../tools/locales.mjs check
+          bun ../tools/locales.mjs build
           bunx --bun tsc --noEmit -p .
           bun run build
       - uses: dtolnay/rust-toolchain@stable

@@ -8,6 +8,8 @@
 // exe and name never change after creation, so its appid (and playtime, collections) stays
 // stable.
 
+import { isLocalApp } from '../steam/localApp';
+import { iconSetNow } from './icons';
 import { call } from '../ipc';
 import { readAccount, writeAccount } from '../steam/accountStorage';
 import { applySearchAliases } from './searchAliases';
@@ -34,9 +36,18 @@ interface ShortcutEntry {
 const status: any = { running: false, last: null, errors: [] as string[] };
 export const syncStatus = status;
 
+/**
+ * A shortcut on this PC. Another PC's shortcut on the same Steam account (same shared id, "Stream
+ * from <PC>") is no shortcut here: taken for this PC's, it kept weener from adding the game's own
+ * (Play showed only "Stream from" the main PC, no device arrow; second PC, 2026-12-15: "it showed
+ * steam but no arrow to change it to the local pc").
+ */
+const isLocal = isLocalApp;
+
 function overview(appId: number) {
   try {
-    return appStore.GetAppOverviewByAppID(appId);
+    const o = appStore.GetAppOverviewByAppID(appId);
+    return isLocal(o) ? o : null;
   } catch {
     return null;
   }
@@ -76,6 +87,67 @@ function shortcutDetails(appId: number): Promise<{ exe: string; options: string 
       done(null);
     }
   });
+}
+
+/** Each shortcut's program and launch options this session (they never change for an id). */
+const detailsCache = new Map<number, { exe: string; options: string } | null>();
+async function cachedDetails(appId: number) {
+  if (detailsCache.has(appId)) return detailsCache.get(appId)!;
+  const d = await shortcutDetails(appId);
+  if (d) detailsCache.set(appId, d);
+  return d;
+}
+
+/** This PC's shortcuts, once Steam has loaded them (their number unchanged for 2 s, at most 30 s). */
+async function localShortcuts(): Promise<any[]> {
+  const list = () => ((window as any).appStore?.allApps || []).filter((o: any) => o && o.app_type === 1073741824 && isLocal(o));
+  let last = -1;
+  let since = Date.now();
+  const end = Date.now() + 30000;
+  while (Date.now() < end) {
+    const n = list().length;
+    if (n !== last) {
+      last = n;
+      since = Date.now();
+    } else if (n > 0 && Date.now() - since >= 2000) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return list();
+}
+
+/**
+ * weener's shortcut on this PC for each Epic game (AppName → app id), found by what it runs
+ * (`epicd.exe` with `launch <AppName>`), not by the id weener recorded: Steam keeps shortcut ids
+ * unique across all PCs signed in to one Steam account and gives a shortcut whose id another PC
+ * already uses a new random one at start (second PC, 2026-12-16: its recorded ids had become the main
+ * PC's, so the sync waited on them and would have made every game again). The id Steam gave is the
+ * game's id here (user, 2026-12-16: Steam's own ids, not preset ones).
+ */
+async function weenerShortcutsHere(): Promise<{ ids: Map<string, number[]>; unresolved: Set<string> }> {
+  const ids = new Map<string, number[]>();
+  /** Names of this PC's shortcuts Steam didn't describe in time: maybe weener's, so not made again. */
+  const unresolved = new Set<string>();
+  const mine = await localShortcuts();
+  await pool(mine, 8, async (o: any) => {
+    let d = await cachedDetails(o.appid);
+    if (!d && !notWeeners.has(o.appid)) d = await cachedDetails(o.appid); // (one more try: 4 s each)
+    if (!d) {
+      if (o.display_name) unresolved.add(o.display_name);
+      return;
+    }
+    const m = /epicd\.exe/i.test(d.exe) ? /^\s*launch\s+(\S+)/.exec(d.options) : null;
+    if (!m) return;
+    ids.set(m[1], [...(ids.get(m[1]) || []), o.appid]);
+  });
+  return { ids, unresolved };
+}
+
+/** Of a game's shortcuts here, the one weener recorded if it's among them (it has the person's Steam
+ * history), else the lowest id, so every run picks the same one (review 2026-12-16). */
+function pickHere(candidates: number[] | undefined, recorded: number | undefined): number | undefined {
+  if (!candidates || !candidates.length) return undefined;
+  if (recorded !== undefined && candidates.includes(recorded)) return recorded;
+  return Math.min(...candidates);
 }
 
 async function waitForOverview(appId: number, ms = 15000) {
@@ -227,7 +299,11 @@ async function applyArt(appId: number, appName: string, ready?: any): Promise<st
       // Point the shortcut at weener's file once; an updated icon moves it to the file's other name
       // (`repoint`: Steam redraws an icon only when its path changes). An icon the user picked in
       // Properties stays theirs (epicd sees it in shortcuts.vdf and doesn't repoint).
-      if (a.first || saved.repoint) SteamClient.Apps.SetShortcutIcon(appId, saved.path);
+      if (a.first || saved.repoint) {
+        SteamClient.Apps.SetShortcutIcon(appId, saved.path);
+        // shown now, not after Steam's next start (icons.ts)
+        iconSetNow(appId, png, 'png');
+      }
       kinds[kind] = a.fp;
       continue;
     }
@@ -585,6 +661,9 @@ export async function syncLibrary(): Promise<void> {
     };
     const flushTimer = setInterval(() => void flush(), 1500);
 
+    // weener's shortcuts as they really are on this PC; a recorded id that isn't this PC's follows it.
+    const here = await weenerShortcutsHere();
+    const adopted: { appId: number; title: string }[] = [];
     let waitedForSteam = false;
     // Pass 1: every game in Steam's library and in the collection, right away. Games that need a new
     // shortcut are added several at a time (Steam takes ~200 ms to show each one; one by one, 177 new
@@ -598,6 +677,32 @@ export async function syncLibrary(): Promise<void> {
         let entry: ShortcutEntry | undefined = map[g.appName];
         // An entry saved without Steam's app id is no entry.
         if (entry && typeof entry.appId !== 'number') entry = undefined;
+        const local = pickHere(here.ids.get(g.appName), entry && !entry.removed ? entry.appId : undefined);
+        if (local !== undefined && (!entry || entry.removed || entry.appId !== local)) {
+          if (entry && !entry.removed) console.log(`[weener] ${g.title}: this PC's shortcut is ${local}, not ${entry.appId}`);
+          entry = { appId: local, removed: false };
+          map[g.appName] = { ...(map[g.appName] || {}), ...entry };
+          await call('shortcuts.set', { appName: g.appName, entry });
+          status.adopted = (status.adopted || 0) + 1;
+          adopted.push({ appId: local, title: g.title });
+        }
+        // A recorded id that another PC's shortcut has now (and no shortcut of this game here): no
+        // wait for it, it isn't coming.
+        const elsewhere = (id: number) => {
+          try {
+            const o = appStore.GetAppOverviewByAppID(id);
+            return !!o && !isLocal(o);
+          } catch {
+            return false;
+          }
+        };
+        if (entry && local === undefined && elsewhere(entry.appId)) {
+          // A shortcut of that name here that Steam didn't describe in time may be this game's:
+          // nothing is made this run (a duplicate, then the real one removed as a leftover; review
+          // 2026-12-16). The next sync looks again.
+          if (here.unresolved.has(g.title)) return;
+          entry = undefined;
+        }
         // Steam may still be loading shortcuts (just after a start or a restart): the first known one
         // that's missing gets up to 30 s, later ones 5 s, before it counts as gone and is made again
         // (a second "Fortnite" appeared after a Restart Steam; second-PC tester, 2026-12-09).
@@ -606,6 +711,9 @@ export async function syncLibrary(): Promise<void> {
           waitedForSteam = true;
         }
         if (entry && entry.removed) entry = undefined;
+        // A shortcut of this name here that Steam didn't describe in time may be this game's: none is
+        // made this run (review 2026-12-16), the next sync looks again.
+        if ((!entry || !overview(entry.appId)) && here.unresolved.has(g.title)) return;
         if (!create && (!entry || !overview(entry.appId))) {
           fresh.push(g);
           return;
@@ -640,6 +748,15 @@ export async function syncLibrary(): Promise<void> {
       clearInterval(flushTimer);
     }
     await flush();
+    // Steam doesn't write the id it gave a clashing shortcut back to its file, so the clash and a new
+    // random id came back at every start. Steam writes its whole shortcut list whenever one changes:
+    // one unchanged-name update keeps the ids it gave (and the next start has no clash).
+    if (adopted.length) {
+      try {
+        SteamClient.Apps.SetShortcutName(adopted[0].appId, adopted[0].title);
+        status.persisted = adopted.length;
+      } catch {}
+    }
     // Leftover weener shortcuts: same name as an Epic game, pointing at weener's epicd.exe, but not
     // the one weener recorded for it (a sync cut off between AddShortcut and saving its id left one
     // with no launch options). Removed, as only weener makes shortcuts to epicd.exe.
@@ -648,8 +765,11 @@ export async function syncLibrary(): Promise<void> {
       const titles = new Set(games.map((g) => g.title));
       const all: any[] = (window as any).appStore && (window as any).appStore.allApps ? (window as any).appStore.allApps : [];
       for (const o of all) {
-        if (!o || !o.appid || mine.has(o.appid) || !titles.has(o.display_name) || !(o.appid > 0x7fffffff)) continue;
-        const exe = await shortcutExe(o.appid);
+        if (!o || !o.appid || mine.has(o.appid) || !titles.has(o.display_name) || !(o.appid > 0x7fffffff) || !isLocal(o)) continue;
+        // (not one Steam didn't describe at the start of this sync: it may be the game's own, not adopted yet)
+        if (here.unresolved.has(o.display_name)) continue;
+        const d = await cachedDetails(o.appid);
+        const exe = d && d.exe;
         if (exe && /epicd\.exe/i.test(exe)) {
           console.warn('[weener] removing a leftover shortcut', o.appid, o.display_name);
           SteamClient.Apps.RemoveShortcut(o.appid);
@@ -660,15 +780,15 @@ export async function syncLibrary(): Promise<void> {
     // signed-in account's library and not installed): removed like any game that left the library
     // (user, 2026-12-15, the second PC: ~192 shortcuts of an account no longer signed in there, with
     // no EPIC badge, still counted in the EPIC GAMES collection). If the account comes back, they're
-    // made again with the same ids.
+    // made again, with new ids from Steam (Steam's own ids since 2026-12-16).
     try {
       const mine = new Set(Object.values(map as Record<string, ShortcutEntry>).map((e) => e && e.appId).concat(ready.map((r) => r.appId)));
       const inLibrary = new Set(games.map((g) => g.appName));
       const all: any[] = (window as any).appStore && (window as any).appStore.allApps ? (window as any).appStore.allApps : [];
       // the person's own shortcuts are asked about once a session (a shortcut's exe doesn't change)
-      const candidates = all.filter((o) => o && o.appid > 0x7fffffff && !mine.has(o.appid) && o.app_type === 1073741824 && !notWeeners.has(o.appid));
+      const candidates = all.filter((o) => o && o.appid > 0x7fffffff && !mine.has(o.appid) && o.app_type === 1073741824 && isLocal(o) && !notWeeners.has(o.appid));
       await pool(candidates, 8, async (o: any) => {
-        const d = await shortcutDetails(o.appid);
+        const d = await cachedDetails(o.appid);
         if (d && !/epicd\.exe/i.test(d.exe)) notWeeners.add(o.appid);
         const m = d && /epicd\.exe/i.test(d.exe) ? /^\s*launch\s+(\S+)/.exec(d.options) : null;
         if (!m || inLibrary.has(m[1])) return;
@@ -679,8 +799,8 @@ export async function syncLibrary(): Promise<void> {
     } catch {}
     // Games no longer in the Epic library (an account signed out, or items that aren't games,
     // such as Unreal Engine assets) leave Steam's library too, as a lost licence does for a Steam
-    // game. A shortcut's app id comes from its exe and name, so if the game comes back it gets the
-    // same id (screenshots and Steam play time stay with it).
+    // game. If the game comes back, Steam gives its new shortcut a new id (Steam's own ids since
+    // 2026-12-16): Steam's play time and screenshots under the old id stay with that id.
     const current = new Set(games.map((g) => g.appName));
     for (const [appName, entry] of Object.entries(map as Record<string, ShortcutEntry>)) {
       if (current.has(appName) || !entry || entry.removed || typeof entry.appId !== 'number') continue;

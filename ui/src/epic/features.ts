@@ -16,6 +16,7 @@ import { epicGame, isEpicApp } from './state';
 import { EPIC_LOGO_PATH } from './logo';
 import { useEffect, useState } from '../h';
 import { steamReact } from '../steam/modules';
+import { t } from '../i18n';
 
 /** Epic store tag id -> Steam store categories. */
 const TAG_CATEGORIES: Record<string, number[]> = {
@@ -110,28 +111,27 @@ function yesView(overview: any): any {
   return v;
 }
 
-const LABEL = 'EGS game';
 // The Epic logo as a white image the size of Steam's feature icons (52×32, drawn centred).
 const LOGO_URL =
   'data:image/svg+xml;charset=utf-8,' +
   encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="52" height="32" viewBox="-10 -1.5 44 27.08"><path fill="#ffffff" d="${EPIC_LOGO_PATH}"/></svg>`);
 
 /** Steam's Single-Player row with the Epic logo and "EGS game". */
-function asEpicRow(el: any, steamLabel: string, depth = 0): any {
+function asEpicRow(el: any, steamLabel: string, label: string, depth = 0): any {
   if (!el || typeof el !== 'object' || depth > 5) return el;
-  if (Array.isArray(el)) return el.map((c) => asEpicRow(c, steamLabel, depth + 1));
+  if (Array.isArray(el)) return el.map((c) => asEpicRow(c, steamLabel, label, depth + 1));
   const p = el.props;
   if (!p) return el;
   const React = steamReact();
   const next: any = {};
   if (el.type === 'img') {
     next.src = LOGO_URL;
-    next.alt = LABEL;
+    next.alt = label;
   }
-  if (p.toolTipContent === steamLabel) next.toolTipContent = LABEL;
+  if (p.toolTipContent === steamLabel) next.toolTipContent = label;
   let kids = p.children;
-  if (kids === steamLabel) kids = LABEL;
-  else if (kids !== undefined) kids = asEpicRow(kids, steamLabel, depth + 1);
+  if (kids === steamLabel) kids = label;
+  else if (kids !== undefined) kids = asEpicRow(kids, steamLabel, label, depth + 1);
   if (kids !== p.children) next.children = kids;
   return Object.keys(next).length ? React.cloneElement(el, next) : el;
 }
@@ -157,8 +157,9 @@ function EpicFeature(pp: { __type: any; __props: any; __create: any }) {
       const steamProps = { ...props, feature: SINGLE_PLAYER_FEATURE, overview: yesView(props.overview) };
       const out = type.prototype.render.call({ props: steamProps, state: {}, context: {} });
       const lm = (window as any).LocalizationManager;
-      const label = String((lm && lm.LocalizeString && lm.LocalizeString('#AppDetails_Feature_SinglePlayer')) || '');
-      return asEpicRow(out, label);
+      // Steam's row is found by its own (localized) Single-Player text, then named in weener's text
+      const steamLabel = String((lm && lm.LocalizeString && lm.LocalizeString('#AppDetails_Feature_SinglePlayer')) || '');
+      return asEpicRow(out, steamLabel, t('gamepage.egs_game'));
     } catch (e) {
       console.warn('[weener] EGS game row', e);
       return null;

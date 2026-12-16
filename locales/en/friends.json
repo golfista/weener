@@ -1,0 +1,57 @@
+{
+  "window": {
+    "title": "Epic Friends",
+    "addFriend": {
+      "title": "Add a Friend",
+      "description": "Enter the Epic display name of the person you want to add. They get a friend request from your Epic account.",
+      "placeholder": "Epic display name",
+      "send": "Send Invite",
+      "cancel": "Cancel"
+    }
+  },
+  "status": {
+    "online": "Online",
+    "offline": "Offline",
+    "away": "Away",
+    "inGame": "In game"
+  },
+  "chat": {
+    "start": "This is the start of the chat. Messages saved for 30 days.",
+    "reportingOff": "Text reporting is off",
+    "inputPlaceholder": "Text reporting off",
+    "you": "You",
+    "today": "Today",
+    "yesterday": "Yesterday",
+    "invitedYou": "{name} invited you to play Fortnite",
+    "join": "Join"
+  },
+  "toast": {
+    "invite": "Invited you to play Fortnite"
+  },
+  "party": {
+    "group": "Fortnite Party",
+    "chat": "Party Chat",
+    "invite": "Invite to Party",
+    "ask": "Ask to Join Party",
+    "leave": "Leave Party"
+  },
+  "name": {
+    "friend": "Epic friend",
+    "user": "Epic user",
+    "player": "Epic player",
+    "game": "Epic game"
+  },
+  "platform": {
+    "phone": "Phone"
+  },
+  "creator": {
+    "title": "Support a creator",
+    "description": "Your Item Shop purchases can support a creator.",
+    "apply": "Apply",
+    "notNow": "Not now",
+    "code": "Creator code",
+    "supportsWeener": "Code \"{code}\" supports weener directly! #ad",
+    "remember": "Remember it and apply it automatically (refreshed so it doesn’t expire)",
+    "applying": "Applying…"
+  }
+}

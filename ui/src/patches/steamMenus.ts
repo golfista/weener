@@ -14,6 +14,7 @@ import { VERSION_LABEL } from '../version';
 /** The menus' entry for weener's settings page: "weener <version>" (user, 2026-12-10, instead of "weener Settings"). */
 const MENU_LABEL = `weener ${VERSION_LABEL}`;
 import { openInSteamBrowser } from '../steam/router';
+import { t } from '../i18n';
 import { openEpicFriends, epicOnlineCount } from '../epic/friendsWindow';
 import { epicAccounts } from './epicAccount';
 import { openWeenerSettings } from './settingsPage';
@@ -60,7 +61,7 @@ export const steamMenusPatch: JsxPatch = {
     // Store tab dropdown.
     if (props.title === 'Store Supernav') {
       if (items.some((i) => i && i.__weenerEpic)) return;
-      const next = [...items, { name: 'Epic Games Store', children: 'Epic Games Store', onClick: () => openInSteamBrowser('https://store.epicgames.com/'), __weenerEpic: true }];
+      const next = [...items, { name: 'Epic Games Store', children: t('library.menu.epic_store'), onClick: () => openInSteamBrowser('https://store.epicgames.com/'), __weenerEpic: true }];
       return create(type, { ...props, menuItems: next, __weenerMenus: true }, key);
     }
 
@@ -99,7 +100,8 @@ export const steamMenusPatch: JsxPatch = {
         next.push(it);
         if (it && it.steamURL === 'steam://open/friends') {
           const n = epicOnlineCount();
-          const label = loc('#Menu_ViewFriendsList', n).replace(/^View Friends List/, 'View Epic Friends List') || `View Epic Friends List (${n} Online)`;
+          // weener's own text: Steam's wording can't be edited into "Epic" in every language
+          const label = t('library.menu.epic_friends', { count: n });
           next.push({ name: 'View Epic Friends List', children: label, onClick: openEpicWindow });
         }
       }

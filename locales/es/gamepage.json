@@ -1,0 +1,13 @@
+{
+  "epic_store": "Epic Games Store",
+  "egs_game": "Juego de EGS",
+  "epic_row": {
+    "owned_by": "Pertenece a {name}",
+    "store_page": "Página de la tienda"
+  },
+  "links": {
+    "steam_store_page": "Página de la tienda de Steam",
+    "item_shop": "Tienda de objetos",
+    "view_on_steam": "Ver en Steam"
+  }
+}

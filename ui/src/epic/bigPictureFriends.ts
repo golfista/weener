@@ -15,6 +15,7 @@ import type { JsxPatch } from '../steam/jsxhook';
 import { epicChatsView, epicWindowContext, setEpicSubTabOpener } from './steamFriendsList';
 import { EPIC_LOGO_PATH } from './logo';
 import { steamReact } from '../steam/modules';
+import { t } from '../i18n';
 
 /** The Epic sub-tab's id (Steam's own: Favorites 0, Friends 1, Groups 2, Chats 3). */
 export const EPIC_SUBTAB = 4;
@@ -99,7 +100,7 @@ export const bigPictureEpicSubTabPatch: JsxPatch = {
     installSubTabSwitching();
     const epic = {
       eTab: EPIC_SUBTAB,
-      strTabContentTitle: 'Epic Friends',
+      strTabContentTitle: t('friends.window.title'),
       tabElement: epicTabIcon(create),
       tabContentElement: create(EpicSubTab, { el: friends.tabContentElement }, 'epic-subtab'),
     };

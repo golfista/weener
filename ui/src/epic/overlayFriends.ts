@@ -12,6 +12,7 @@ import { useEffect, useState } from '../h';
 import { EPIC_LOGO_PATH } from './logo';
 import { epicFriendsInOverlayOpen, onEpicOverlayChanged, toggleEpicFriendsInOverlay } from './friendsWindow';
 import { isEpicApp } from './state';
+import { t } from '../i18n';
 
 const FRIENDS = 'FriendsList';
 // Steam hides these for non-Steam shortcuts (`buttonVisible: app => !app.BIsShortcut()`); Epic games
@@ -83,14 +84,14 @@ export const overlayEpicFriendsPatch: JsxPatch = {
     const marked = (el: any) => el && el.props && typeof el.props.className === 'string' && el.props.className.includes(MARK);
     // Its button: the Epic logo (and the label in the toolbar's compact form).
     if ('svgicon' in props && marked({ props })) {
-      const kids = props.children && props.children.type === 'span' ? create('span', { ...props.children.props, children: 'Epic Friends' }) : props.children;
+      const kids = props.children && props.children.type === 'span' ? create('span', { ...props.children.props, children: t('friends.window.title') }) : props.children;
       return create(type, { ...props, // A plain icon like Steam's: the button's own CSS sizes and colours it.
       svgicon: () => create('svg', { xmlns: 'http://www.w3.org/2000/svg', viewBox: '-2 -1 28 26', fill: 'currentColor', children: create('path', { d: EPIC_LOGO_PATH }) }), children: kids }, key);
     }
     // Its tooltip.
     if (props.toolTipContent && Array.isArray(props.children) && marked(props.children[0])) {
       const tip = props.toolTipContent;
-      return create(type, { ...props, toolTipContent: create('div', { className: tip && tip.props ? tip.props.className : undefined, children: 'Epic Friends' }) }, key);
+      return create(type, { ...props, toolTipContent: create('div', { className: tip && tip.props ? tip.props.className : undefined, children: t('friends.window.title') }) }, key);
     }
   },
 };

@@ -49,7 +49,7 @@ impl Site {
             .collect::<Vec<_>>()
             .join("; ");
         if cookie.is_empty() {
-            return Err("Steam's browser isn't signed in to fortnite.com".into());
+            return Err(crate::msg::err("sacNotSignedIn", json!({}), "Steam's browser isn't signed in to fortnite.com"));
         }
         // Steam's own browser identity (its cookies go with it).
         let ua = state.cdp.call("Browser.getVersion", json!({}), None).ok().and_then(|v| v["userAgent"].as_str().map(str::to_string)).unwrap_or_default();
@@ -62,7 +62,7 @@ impl Site {
         let status = r.status().as_u16();
         let text = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
         if status != 200 {
-            return Err(format!("fortnite.com answered HTTP {status}"));
+            return Err(crate::msg::err("sacHttp", json!({ "status": status }), format!("fortnite.com answered HTTP {status}")));
         }
         serde_json::from_str::<Vec<Value>>(text.lines().next().unwrap_or("")).map_err(|_| "unexpected answer from fortnite.com".to_string())
     }
@@ -82,7 +82,7 @@ impl Site {
         let status = r.status().as_u16();
         let text = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
         if status != 200 {
-            return Err(format!("fortnite.com answered HTTP {status}"));
+            return Err(crate::msg::err("sacHttp", json!({ "status": status }), format!("fortnite.com answered HTTP {status}")));
         }
         serde_json::from_str::<Vec<Value>>(text.lines().next().unwrap_or("")).map_err(|_| "unexpected answer from fortnite.com".to_string())
     }
@@ -140,7 +140,7 @@ fn renew_session(state: &Arc<State>) {
 pub fn apply(state: &Arc<State>, code: &str) -> Result<String, String> {
     let code = code.trim();
     if code.is_empty() {
-        return Err("no creator code".into());
+        return Err(crate::msg::err("sacNoCode", json!({}), "no creator code"));
     }
     // One at a time: the site's form toggles when a code is submitted twice, so two applies running side by
     // side (after a sign-in, the daily one, the UI's) could leave the code removed (review 2026-12-15, 2.7).
@@ -152,7 +152,7 @@ pub fn apply(state: &Arc<State>, code: &str) -> Result<String, String> {
 fn apply_on(site: &Site, code: &str) -> Result<String, String> {
     let v = site.get(&format!("/item-shop/resources/support-a-creator/validate.data?creatorCode={}&_routes=routes%2Fitem-shop.resources.support-a-creator.validate", enc(code)))?;
     if field(&v, "success") != Some(Value::Bool(true)) {
-        return Err(format!("\"{code}\" isn't a creator code"));
+        return Err(crate::msg::err("sacNotACode", json!({ "code": code }), format!("\"{code}\" isn't a creator code")));
     }
     // Submitting the code the account already supports takes it off (the site's form is a
     // toggle then): a refresh is take-off + put-back, each with a fresh token.
@@ -161,7 +161,7 @@ fn apply_on(site: &Site, code: &str) -> Result<String, String> {
         let same = now.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(code));
         let r = site.post("/item-shop/support-a-creator/submit.data", &[("creatorCode", code), ("csrfToken", &token)])?;
         if field(&r, "success") != Some(Value::Bool(true)) {
-            return Err("fortnite.com didn't accept the code".into());
+            return Err(crate::msg::err("sacRejected", json!({}), "fortnite.com didn't accept the code"));
         }
         let (_, after) = site.status()?;
         if let Some(a) = after.filter(|a| a.eq_ignore_ascii_case(code)) {
@@ -169,7 +169,7 @@ fn apply_on(site: &Site, code: &str) -> Result<String, String> {
             return Ok(a);
         }
     }
-    Err("fortnite.com didn't keep the code".into())
+    Err(crate::msg::err("sacNotKept", json!({}), "fortnite.com didn't keep the code"))
 }
 
 #[cfg(test)]

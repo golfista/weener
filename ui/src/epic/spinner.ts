@@ -4,12 +4,13 @@
 // spins in any Steam window without a stylesheet.
 
 import { h } from '../h';
+import { t } from '../i18n';
 
 export function Spinner(props: { size?: number; color?: string }) {
   const s = props.size || 16;
   return h(
     'svg',
-    { width: s, height: s, viewBox: '0 0 24 24', role: 'progressbar', 'aria-label': 'Loading', style: { flex: 'none', verticalAlign: 'middle' } },
+    { width: s, height: s, viewBox: '0 0 24 24', role: 'progressbar', 'aria-label': t('library.loading'), style: { flex: 'none', verticalAlign: 'middle' } },
     h('circle', { cx: 12, cy: 12, r: 9.5, fill: 'none', stroke: 'rgba(255,255,255,0.18)', strokeWidth: 3 }),
     h(
       'path',

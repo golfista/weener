@@ -52,6 +52,12 @@ pub struct Job {
     pub eta_secs: u64,
     pub percent: f64,
     pub error: Option<String>,
+    /// The id of the failure's translated text and its values (msg.rs; locales errors.json), next to `error`
+    /// (English). Not `error_code`, which is Steam's numeric EAppUpdateError.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_params: Option<Value>,
     pub added_at: u64,
     pub started_at: u64,
     pub finished_at: u64,
@@ -98,6 +104,24 @@ pub struct Job {
     pub launch_when_complete: bool,
     #[serde(skip)]
     pid: Option<u32>,
+}
+
+impl Job {
+    /// Sets the failure shown in Downloads from a message that may carry a code (msg.rs): the English text in
+    /// `error`, its id and values next to it.
+    fn set_error(&mut self, s: &str) {
+        let (english, coded) = crate::msg::split(s);
+        self.error = Some(english);
+        (self.error_id, self.error_params) = match coded {
+            Some((code, params)) => (Some(code), Some(params)),
+            None => (None, None),
+        };
+    }
+    fn clear_error(&mut self) {
+        self.error = None;
+        self.error_id = None;
+        self.error_params = None;
+    }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -244,6 +268,8 @@ pub fn new_job(app_name: &str, title: &str, app_id: u64, account: &str, kind: &s
         eta_secs: 0,
         percent: 0.0,
         error: None,
+        error_id: None,
+        error_params: None,
         added_at: crate::accounts::now(),
         started_at: 0,
         finished_at: 0,
@@ -345,7 +371,7 @@ pub(crate) fn with_job<R>(state: &State, id: u64, f: impl FnOnce(&mut Job) -> R)
 fn run_job(state: &Arc<State>, id: u64) {
     let Some(job) = with_job(state, id, |j| {
         j.state = "running".into();
-        j.error = None;
+        j.clear_error();
         j.error_code = 0;
         j.space_needed = 0;
         if j.started_at == 0 {
@@ -444,7 +470,7 @@ fn run_job(state: &Arc<State>, id: u64) {
             if let Some(dir) = job.move_from.clone().map(std::path::PathBuf::from).filter(|d| d.is_dir()) {
                 if let Err(e) = delete_dir(state, id, &dir, job.total_bytes.max(1)) {
                     log(&format!("job {id}: couldn't delete {}: {e}", dir.display()));
-                    with_job(state, id, |j| (j.state = "error".into(), j.error = Some(format!("couldn't delete the game's files: {e}"))));
+                    with_job(state, id, |j| (j.state = "error".into(), j.set_error(&crate::msg::err("deleteFailed", json!({ "reason": e.to_string() }), format!("couldn't delete the game's files: {e}")))));
                     publish(state);
                     crate::rpc::refresh_library_async(state.clone());
                     return;
@@ -489,7 +515,7 @@ fn run_job(state: &Arc<State>, id: u64) {
                 // copy_dir removes a half copy itself, and never a folder that was there before the
                 // job (review 2026-12-15 B1: a failed move deleted the folder it collided with).
                 if let Err(e) = copy_dir(state, id, &src, &dest, job.total_bytes.max(1)) {
-                    with_job(state, id, |j| (j.state = "error".into(), j.error = Some(format!("couldn't copy the game: {e}"))));
+                    with_job(state, id, |j| (j.state = "error".into(), j.set_error(&crate::msg::err("copyFailed", json!({ "reason": e.to_string() }), format!("couldn't copy the game: {e}")))));
                     publish(state);
                     return;
                 }
@@ -521,7 +547,7 @@ fn run_job(state: &Arc<State>, id: u64) {
     let mut run = match run_legendary(state, id, &args, &cfg, with_job(state, id, |j| (j.lan_bytes, j.lan_bytes)).unwrap_or((0, 0))) {
         Ok(r) => r,
         Err(e) => {
-            with_job(state, id, |j| (j.state = "error".into(), j.error = Some(e)));
+            with_job(state, id, |j| (j.state = "error".into(), j.set_error(&e)));
             publish(state);
             return;
         }
@@ -655,7 +681,7 @@ fn run_job(state: &Arc<State>, id: u64) {
                 j.net_retries += 1;
                 if j.net_retries > MAX_NET_RETRIES {
                     // 20 tries in a row without getting further: a real failure, shown as one.
-                    j.error = Some("Content servers unreachable".into());
+                    j.set_error(&crate::msg::err("contentServers", json!({}), "Content servers unreachable"));
                     j.error_code = ERR_NO_CONNECTION;
                     log(&format!("job {id}: still no connection after {MAX_NET_RETRIES} tries; stopped"));
                     return;
@@ -663,7 +689,7 @@ fn run_job(state: &Arc<State>, id: u64) {
                 let wait = net_retry_after(j.net_retries);
                 j.state = "paused".into();
                 j.error_code = ERR_NO_CONNECTION;
-                j.error = Some(format!("Content servers unreachable; trying again in {wait} s"));
+                j.set_error(&crate::msg::err("contentServersRetry", json!({ "seconds": wait }), format!("Content servers unreachable; trying again in {wait} s")));
                 j.retry_at = crate::accounts::now() + wait;
                 log(&format!("job {id}: network failure; trying again in {wait} s"));
             });
@@ -782,7 +808,7 @@ fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::
                 full = true;
                 let left = reserve.as_ref().map(|r| r.still_to_write()).filter(|&n| n > 0).unwrap_or_else(|| part.total_bytes.saturating_sub(part.written_bytes));
                 log(&format!("job {id}: the drive filled up during the download ({line}); stopping"));
-                out_of_space(state, id, left, "Not enough free disk space: the drive filled up during the download".into());
+                out_of_space(state, id, left, crate::msg::err("diskFilled", json!({}), "Not enough free disk space: the drive filled up during the download"));
                 kill_tree(pid);
             }
             with_job(state, id, |j| {
@@ -816,7 +842,8 @@ fn run_legendary(state: &Arc<State>, id: u64, args: &[String], cfg: &std::path::
         last_err = failures.join("; ");
     }
     if let Some(need) = failures.iter().find_map(|f| crate::space::refusal_need(f)) {
-        out_of_space(state, id, need, format!("Not enough free disk space ({})", failures.iter().find(|f| f.contains("disk space")).map(|f| f.trim_start_matches("Not enough available disk space!").trim().to_string()).unwrap_or_default()));
+        let detail = failures.iter().find(|f| f.contains("disk space")).map(|f| f.trim_start_matches("Not enough available disk space!").trim().to_string()).unwrap_or_default();
+        out_of_space(state, id, need, crate::msg::err("diskSpace", json!({ "detail": detail }), format!("Not enough free disk space ({detail})")));
     }
     Ok(Run { tail, last_err, exit_ok: status.as_ref().map(|s| s.success()).unwrap_or(false), code: status.ok().and_then(|s| s.code()) })
 }
@@ -828,7 +855,7 @@ fn out_of_space(state: &State, id: u64, need: u64, msg: String) {
     with_job(state, id, |j| {
         if j.state == "running" {
             j.state = "paused".into();
-            j.error = Some(msg);
+            j.set_error(&msg);
             j.error_code = crate::space::ERR_DISK_FULL;
             j.space_needed = need;
             j.net_bps = 0;
@@ -847,7 +874,7 @@ fn retry_when_due(state: &State) {
         if j.state == "paused" && j.error_code == ERR_NO_CONNECTION && j.retry_at <= now {
             log(&format!("network: trying {} again (attempt {})", j.app_name, j.net_retries + 1));
             j.state = "queued".into();
-            j.error = None;
+            j.clear_error();
             j.error_code = 0;
             j.retry_at = 0;
             changed = true;
@@ -868,7 +895,7 @@ fn retry_when_room(state: &State) {
             log(&format!("disk space: {app} has room now ({} MB free); starting again", free / 1_000_000));
             with_job(state, id, |j| {
                 j.state = "queued".into();
-                j.error = None;
+                j.clear_error();
                 j.error_code = 0;
                 j.space_needed = 0;
             });
@@ -1060,7 +1087,7 @@ pub fn resume(state: &State, app_id: u64) {
     // (also a DLC change waiting for Steam's update hours: Steam's UPDATE starts it)
     if let Some(j) = state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter_mut().find(|j| j.app_id == app_id && (j.state == "paused" || j.state == "error" || j.state == "scheduled")) {
         j.state = "queued".into();
-        j.error = None;
+        j.clear_error();
         j.error_code = 0;
         j.space_needed = 0;
     }

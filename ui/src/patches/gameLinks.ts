@@ -18,6 +18,7 @@ import { epicDlcById } from '../epic/dlc';
 import { onSteamTwins, steamTwinOf } from '../epic/news';
 import { steamTooltip } from '../steam/restart';
 import { PLATFORM_LOGO_PATHS } from '../epic/logo';
+import { t } from '../i18n';
 
 /** The Steam store page of an Epic game's Steam version (its "twin"), in Steam's own store. */
 export function steamStoreUrl(steamAppId: number): string {
@@ -59,8 +60,8 @@ function steamLinks(l: EpicLinks | null | undefined, twin: number): any[] {
   const out: any[] = [];
   if (l.store) out.push({ label: loc('#AppDetails_Links_Store', 'Store Page'), url: l.store });
   // The same game on Steam (user, 2026-12-15: "add a steam store page button")
-  if (twin) out.push({ label: 'Steam Store Page', url: steamStoreUrl(twin) });
-  if (l.dlc) out.push({ label: l.dlcLabel || loc('#AppDetails_Links_DLC', 'DLC'), url: l.dlc });
+  if (twin) out.push({ label: t('gamepage.links.steam_store_page'), url: steamStoreUrl(twin) });
+  if (l.dlc) out.push({ label: (l.dlcLabel === 'Item Shop' ? t('gamepage.links.item_shop') : l.dlcLabel) || loc('#AppDetails_Links_DLC', 'DLC'), url: l.dlc });
   // Like Steam's Support link, always there: the publisher's page, else Epic's help site.
   out.push({ label: loc('#AppDetails_Link_Support', 'Support'), url: l.support || 'https://www.epicgames.com/help/' });
   return out;
@@ -194,7 +195,7 @@ export const steamTwinDeveloperPatch: JsxPatch = {
       'button',
       {
         type: 'button',
-        'aria-label': 'View on Steam',
+        'aria-label': t('gamepage.links.view_on_steam'),
         className: 'weener-view-on-steam',
         onClick: (e: any) => {
           e.preventDefault();
@@ -215,7 +216,7 @@ export const steamTwinDeveloperPatch: JsxPatch = {
       'b',
     );
     const Tip = steamTooltip();
-    const icon = Tip ? create(Tip, { toolTipContent: 'View on Steam', direction: 'top', children: button }, 'steam') : create('span', { title: 'View on Steam', style: { display: 'flex' }, children: button }, 'steam');
+    const icon = Tip ? create(Tip, { toolTipContent: t('gamepage.links.view_on_steam'), direction: 'top', children: button }, 'steam') : create('span', { title: t('gamepage.links.view_on_steam'), style: { display: 'flex' }, children: button }, 'steam');
     // the row and the icon side by side, the icon centred on the text: Steam's row has an 8 px gap
     // under it, which moves to the pair (centred with it, the icon sat 4 px low)
     const css = create('style', { children: '.weener-association-row > :first-child { margin-bottom: 0 !important; }' }, 'css');

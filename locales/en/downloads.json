@@ -1,0 +1,15 @@
+{
+  "storage": {
+    "epicSegment": "Epic Games",
+    "epicOnly": "Epic Games only",
+    "steamOnly": "Steam games only"
+  },
+  "button": {
+    "switch": "Switch"
+  },
+  "move": {
+    "unknownApp": "App {id}",
+    "unknownError": "Unknown error",
+    "failedLine": "- {name} : {error}"
+  }
+}

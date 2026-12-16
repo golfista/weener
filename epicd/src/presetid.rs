@@ -12,6 +12,26 @@
 use std::collections::HashSet;
 
 /// The preset shortcut appid of an Epic game, from its catalog namespace and item id.
+/// Preset ids are off (user, 2026-12-16: Steam's own ids, "if you can make it act as a steam game with
+/// sync on collections, favorites and such with that, then sure"): Steam keeps a shortcut id unique
+/// across every PC signed in to one Steam account and gives a clashing one a new random id at every
+/// start, so the same id on two of the person's PCs broke one of them (agents/preset-ids.md). New
+/// games keep the id Steam gives them; ids already applied stay. The formula still recognises them.
+pub const ENABLED: bool = false;
+
+/// A new shortcut id for a file written while Steam is closed (seed.rs): random like Steam's own (top
+/// bit set, at least 0x80001388, which Steam keeps), and none of `taken`.
+pub fn random_id(taken: &[u32]) -> u32 {
+    loop {
+        let mut b = [0u8; 4];
+        let _ = getrandom::getrandom(&mut b);
+        let id = 0x8000_0000 | (u32::from_le_bytes(b) & 0x7fff_ffff);
+        if id >= 0x8000_1388 && !taken.contains(&id) {
+            return id;
+        }
+    }
+}
+
 pub fn preset_id(namespace: &str, catalog_item_id: &str) -> u32 {
     let key = format!("weener:{}:{}", namespace.to_lowercase(), catalog_item_id.to_lowercase());
     let id = 0x8000_0000 | (fnv1a(key.as_bytes()) & 0x7fff_ffff);

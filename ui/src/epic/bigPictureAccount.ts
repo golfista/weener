@@ -40,6 +40,8 @@ import {
 import { learnSteamClass } from '../steam/classes';
 import { startEpicSignIn } from './login';
 import { epicBalanceShown, usePillPrefs } from './pillPrefs';
+import { steamAround, steamOr } from '../patches/epicAccount';
+import { t } from '../i18n';
 import { settingsParts } from '../steam/settingsParts';
 
 const EPIC_STORE_URL = 'https://store.epicgames.com/';
@@ -114,7 +116,7 @@ function EpicHeaderAvatar(p: { type: any; props: any }) {
     return create(p.type, {
       ...p.props,
       id: 'header_profile_epic',
-      description: 'Sign in to Epic Games',
+      description: t('account.bp.signIn'),
       onActivate: () => startEpicSignIn(false, openInBigPicture),
       children: create('div', { className: cls, style: { display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#ffffff', background: 'transparent' }, children: plus }),
     });
@@ -133,7 +135,7 @@ function EpicHeaderAvatar(p: { type: any; props: any }) {
   return create(p.type, {
     ...p.props,
     id: 'header_profile_epic',
-    description: 'Epic account',
+    description: t('account.epicAccount'),
     onActivate: (e: any) => {
       setEpicMode(true);
       refreshEpicBalance();
@@ -170,6 +172,24 @@ let hiddenMenus: any = null;
 function openHiddenMenu(i: number) {
   const b = hiddenMenus && hiddenMenus.querySelectorAll('button')[i];
   if (b) b.click();
+}
+/** Big Picture's account page in Epic mode with its Change Account menu open (the account switcher
+ *  after an account is added, when Steam's Change account window can't open). */
+export function openBigPictureAccountSwitcher() {
+  setEpicMode(true);
+  refreshEpicBalance();
+  hiddenMenus = null;
+  try {
+    (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance.Navigator.Account();
+  } catch {
+    return;
+  }
+  const t0 = Date.now();
+  const tick = () => {
+    if (hiddenMenus && hiddenMenus.isConnected) return openHiddenMenu(1);
+    if (Date.now() - t0 < 4000) setTimeout(tick, 150);
+  };
+  setTimeout(tick, 150);
 }
 let optionLabelType: any = null;
 let amountClass = '-hjN0N-oUHA-';
@@ -216,7 +236,7 @@ function epicRow(type: any, props: any, create: any): any {
     // own button in the row's own column (ButtonField draws its fieldChildren after its button, so
     // the controller goes down to it).
     const Btn = settingsParts().Button;
-    const store = Btn ? create(Btn, { onClick: () => openInBigPicture(EPIC_STORE_URL), style: { marginTop: 8 }, children: 'Epic Games Store' }, 'store') : undefined;
+    const store = Btn ? create(Btn, { onClick: () => openInBigPicture(EPIC_STORE_URL), style: { marginTop: 8 }, children: t('account.menu.epicStore') }, 'store') : undefined;
     return create(type, { ...props, label, disabled: false, onClick: () => openInBigPicture(epicProfileUrl(active.id)), fieldChildren: store });
   }
   // Your Status: the Epic status (1 Online, 3 Away, 7 Invisible, 0 Offline).
@@ -235,16 +255,15 @@ function epicRow(type: any, props: any, create: any): any {
   if ('details' in props && typeof props.label === 'string') {
     if (props.label === loc('UserManagement_AddFunds')) {
       const b = epicBalance();
-      const text = loc('UserManagement_WalletBalance') || 'Current Balance: %1$s';
-      const [before, after = ''] = text.split('%1$s');
+      const [before, after] = steamAround('#UserManagement_WalletBalance', 'account.fallback.walletBalance');
       const details = b && b.total && epicBalanceShown() ? create('span', { children: [before, create('span', { className: amountClass, children: b.total }, 'b'), after] }) : props.details;
       return create(type, { ...props, details, onClick: () => openInBigPicture(EPIC_WALLET_URL) });
     }
     if (props.label === loc('UserManagement_Privacy')) {
-      return create(type, { ...props, label: 'Redeem', details: 'Redeem a code or a gift card', onClick: () => openInBigPicture(EPIC_REDEEM_URL) });
+      return create(type, { ...props, label: t('account.menu.redeem'), details: t('account.bp.redeemDetails'), onClick: () => openInBigPicture(EPIC_REDEEM_URL) });
     }
     if (props.label === loc('UserManagement_AccountDetails')) {
-      return create(type, { ...props, details: 'Personal, Connections, Password & Security', onClick: () => openInBigPicture(EPIC_ACCOUNT_URL) });
+      return create(type, { ...props, details: t('account.bp.accountDetails'), onClick: () => openInBigPicture(EPIC_ACCOUNT_URL) });
     }
   }
   // Friend Code: no Epic counterpart.
@@ -255,7 +274,7 @@ function epicRow(type: any, props: any, create: any): any {
   if (props.accessibilityId === 'SignOutOrChangeUser' && props.children && props.children.props) {
     const box = props.children;
     const [signOut, change] = [].concat(box.props.children || []).filter((c: any) => c && c.type) as any[];
-    const [before, after = ''] = (loc('UserManagement_CurrentAccount') || 'Account: %1$s').split('%1$s');
+    const [before, after] = steamAround('#UserManagement_CurrentAccount', 'account.fallback.currentAccount');
     const label = create('div', { children: [before, create('span', { className: amountClass, children: active.displayName }, 'n'), after] });
     const menus = dropdownType
       ? create('div', {
@@ -264,17 +283,17 @@ function epicRow(type: any, props: any, create: any): any {
           children: [
             create(dropdownType, {
               label: '',
-              rgOptions: [{ data: 'signout', label: optionLabelType ? create(optionLabelType, { title: `Sign Out of ${active.displayName}` }) : `Sign Out of ${active.displayName}` }],
+              rgOptions: [{ data: 'signout', label: optionLabelType ? create(optionLabelType, { title: t('account.bp.signOutOf', { name: active.displayName }) }) : t('account.bp.signOutOf', { name: active.displayName }) }],
               selectedOption: null,
               onChange: (e: any) => e && e.data === 'signout' && void call('accounts.remove', { id: active.id }).catch((err: any) => console.warn('[weener] sign out', err)),
-              menuLabel: loc('SignOut_Title') || 'Sign Out',
+              menuLabel: steamOr('#SignOut_Title', 'account.fallback.signOut'),
             }, 'so'),
             create(dropdownType, {
               label: '',
               rgOptions: epicAccounts().map((a) => ({ data: a.id, label: optionLabelType ? create(optionLabelType, { title: a.displayName }) : a.displayName })),
               selectedOption: active.id,
               onChange: (e: any) => e && e.data && void switchEpicAccount(String(e.data)).catch((err) => console.warn('[weener] switch', err)),
-              menuLabel: loc('ChangeUser') || 'Change Account',
+              menuLabel: steamOr('#ChangeUser', 'account.fallback.changeAccount'),
             }, 'ca'),
           ],
         }, 'menus')

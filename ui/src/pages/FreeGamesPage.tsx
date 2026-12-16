@@ -11,11 +11,13 @@
 
 import { h, useEffect, useState } from '../h';
 import { call, on } from '../ipc';
+import { epicdMessage } from '../epicdText';
 import { openInSteamBrowser } from '../steam/router';
 import { Btn, ButtonRow, Field, ToggleRow } from './WeenerPage';
 import { hiddenByWeener, unhideFree } from '../epic/freeHider';
 import { hiddenUnplayed, unhideUnplayed } from '../epic/unplayedHider';
 import { epicGameByName } from '../epic/state';
+import { t, tn, steamText, formatDate, formatNumber } from '../i18n';
 
 type Result = { title: string; state: 'claimed' | 'owned' | 'needsYou' | 'unavailable' | 'failed'; detail?: string; at: number };
 type Account = { id: string; name: string; on: boolean; active?: boolean; results?: Record<string, Result> };
@@ -109,22 +111,37 @@ async function signInStoreFor(id: string, prev: string | undefined) {
 }
 
 function when(ms: number): string {
-  return new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  return formatDate(ms, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+/** Steam's own text (translated by Steam), or weener's English when Steam's table isn't there. */
+function steamOr(token: string, fallback: string): string {
+  const s = steamText(token);
+  return s && s !== token ? s : fallback;
+}
+/** Steam's name for its Hidden collection ("Hidden"). */
+const hiddenName = () => steamOr('#GameList_Category_Hidden', 'Hidden');
+
+/** A length of time: "under a minute", "12 min", "5 h", "3 days". */
+function span(a: number): string {
+  if (a < 60_000) return t('freegames.time.lessThanMinute');
+  if (a < 3600_000) return t('freegames.time.minutes', { count: formatNumber(Math.round(a / 60_000)) });
+  if (a < 48 * 3600_000) return t('freegames.time.hours', { count: formatNumber(Math.round(a / 3600_000)) });
+  return tn('freegames.time.days', Math.round(a / 86_400_000));
 }
 
 /** "in 3 days", "in 5 h", "12 min ago", "just now". */
 function rel(ms: number, now: number): string {
   const d = ms - now;
   const a = Math.abs(d);
-  if (a < 60_000) return d >= 0 ? 'in under a minute' : 'just now';
-  const t = a < 3600_000 ? `${Math.round(a / 60_000)} min` : a < 48 * 3600_000 ? `${Math.round(a / 3600_000)} h` : `${Math.round(a / 86_400_000)} days`;
-  return d >= 0 ? `in ${t}` : `${t} ago`;
+  if (a < 60_000 && d < 0) return t('freegames.time.justNow');
+  return d >= 0 ? t('freegames.time.in', { time: span(a) }) : t('freegames.time.ago', { time: span(a) });
 }
 
 function price(cents: number | undefined, currency: string | undefined): string | null {
   if (!cents || cents <= 0) return null;
   try {
-    return new Intl.NumberFormat(undefined, { style: 'currency', currency: currency || 'USD' }).format(cents / 100);
+    return formatNumber(cents / 100, { style: 'currency', currency: currency || 'USD' });
   } catch {
     return `$${(cents / 100).toFixed(2)}`;
   }
@@ -138,18 +155,19 @@ function epicArt(url: string | null | undefined): string | null {
 
 /** One account's state for a game, short, with its colour. */
 function stateOf(r: Result | undefined, accountOn: boolean): { text: string; color?: string } {
-  if (!r) return accountOn ? { text: 'Not claimed yet' } : { text: 'Off for this account' };
+  if (!r) return accountOn ? { text: t('freegames.state.notClaimedYet') } : { text: t('freegames.state.offForAccount') };
   switch (r.state) {
     case 'claimed':
-      return { text: 'Claimed', color: S.ok };
+      return { text: t('freegames.state.claimed'), color: S.ok };
     case 'owned':
-      return { text: 'In library', color: S.ok };
+      return { text: t('freegames.state.inLibrary'), color: S.ok };
     case 'unavailable':
-      return { text: 'Not available for this account' };
+      return { text: t('freegames.state.unavailable') };
     case 'needsYou':
-      return { text: r.detail === SIGN_IN ? 'Needs a store sign-in' : `Needs you: ${r.detail || 'open it to finish'}`, color: S.warn };
+      // (epicd's detail text is English)
+      return { text: r.detail === SIGN_IN ? t('freegames.state.needsSignIn') : r.detail ? t('freegames.state.needsYou', { detail: r.detail }) : t('freegames.state.needsYouOpen'), color: S.warn };
     case 'failed':
-      return { text: 'Didn’t work, weener tries again later', color: S.bad };
+      return { text: t('freegames.state.failed'), color: S.bad };
   }
   return { text: '' };
 }
@@ -186,7 +204,7 @@ function LibraryArt(props: { appName: string }) {
   return (
     <img
       src={src}
-      title="Open in your library"
+      title={t('freegames.art.open')}
       onClick={(e: any) => {
         e && e.stopPropagation && e.stopPropagation();
         open();
@@ -224,14 +242,14 @@ export function FreeGamesPage() {
     const f = () => redraw((n) => n + 1);
     finishListeners.add(f);
     // relative times ("in 5 min") and what the hider did since
-    const t = setInterval(() => {
+    const timer = setInterval(() => {
       setHidden(hiddenByWeener());
       setUnplayed(hiddenUnplayed());
       f();
     }, 30_000);
     return () => {
       finishListeners.delete(f);
-      clearInterval(t);
+      clearInterval(timer);
     };
   }, []);
   const load = () => {
@@ -286,12 +304,12 @@ export function FreeGamesPage() {
 
   // ---- what weener is doing ----
   let headline: string;
-  if (!enabled) headline = 'The free games claimer is off';
-  else if (addon && addon.state === 'downloading') headline = 'Getting the free games claimer…';
-  else if (addon && addon.state === 'error') headline = `The free games claimer isn't working: ${addon.error || 'unknown error'}`;
-  else if (addon && !addonUp) headline = 'Starting the free games claimer…';
-  else if (st?.running) headline = st.doing || 'Claiming…';
-  else if (st?.waiting) headline = `Waiting: ${st.waiting}`;
+  if (!enabled) headline = t('freegames.headline.off');
+  else if (addon && addon.state === 'downloading') headline = t('freegames.headline.getting');
+  else if (addon && addon.state === 'error') headline = t('freegames.headline.error', { error: epicdMessage(addon) || t('freegames.headline.unknownError') });
+  else if (addon && !addonUp) headline = t('freegames.headline.starting');
+  else if (st?.running) headline = st.doing || t('freegames.headline.claiming');
+  else if (st?.waiting) headline = t('freegames.headline.waiting', { reason: st.waiting });
   else {
     // left to weener (not tried yet, or retried later) and left to the person (a captcha, a sign-in)
     let auto = 0;
@@ -304,24 +322,26 @@ export function FreeGamesPage() {
         else auto++;
       }
     headline = !list
-      ? 'Checking…'
+      ? t('freegames.headline.checking')
       : auto
-        ? `${auto} ${auto === 1 ? 'claim' : 'claims'} to go${you ? `, ${you} ${you === 1 ? 'needs' : 'need'} you` : ''}`
+        ? you
+          ? t('freegames.headline.join', { first: tn('freegames.headline.toGo', auto), second: tn('freegames.headline.needYou', you) })
+          : tn('freegames.headline.toGo', auto)
         : you
-          ? `${you} ${you === 1 ? 'claim needs' : 'claims need'} you (below)`
+          ? tn('freegames.headline.needYouBelow', you)
           : current.length
-            ? 'Every free game is claimed'
-            : 'Nothing to claim right now';
+            ? t('freegames.headline.allClaimed')
+            : t('freegames.headline.nothing');
   }
   const claimingNow = (!!st?.running && !/^next account/i.test(st.doing || '')) || (enabled && !addonUp);
   const times: string[] = [];
-  if (st?.lastCheck) times.push(`Last checked ${rel(st.lastCheck, now)}`);
-  if (enabled && !st?.running && st?.nextCheck && st.nextCheck > now) times.push(`next check ${rel(st.nextCheck, now)}`);
+  if (st?.lastCheck) times.push(t('freegames.status.lastChecked', { time: rel(st.lastCheck, now) }));
+  if (enabled && !st?.running && st?.nextCheck && st.nextCheck > now) times.push(t('freegames.status.nextCheck', { time: rel(st.nextCheck, now) }));
   const statusLine = [
     times.length ? times.join(' · ') + '.' : '',
-    enabled && st?.waiting && !st.running ? 'weener claims once you stop playing and the PC is idle, or now with Claim now.' : '',
-    enabled ? 'Accounts are claimed one at a time, a few minutes apart.' : '',
-    enabled && addon?.version ? `Claimer add-on ${addon.version}.` : '',
+    enabled && st?.waiting && !st.running ? t('freegames.status.waiting') : '',
+    enabled ? t('freegames.status.oneAtATime') : '',
+    enabled && addon?.version ? t('freegames.status.addonVersion', { version: addon.version }) : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -331,12 +351,12 @@ export function FreeGamesPage() {
   for (const s of scored) counts[s.verdict] = (counts[s.verdict] || 0) + 1;
   const byScore = [...scored].sort((a, b) => (a.score ?? 101) - (b.score ?? 101) || String(a.title).localeCompare(String(b.title)));
   // quality.rs's signals, named (its texts are bare: "62% of 16 reviews", "3.8 / 5", "$19.99")
-  const named: Record<string, string> = { steam: 'Steam ', opencritic: 'critics ', epic: 'Epic rating ', price: 'normally ' };
+  // (the signals' own texts come from epicd in English)
   const signalsText = (it: Scored | undefined) =>
     it && Array.isArray(it.signals)
       ? it.signals
           .filter((s) => s.what)
-          .map((s) => (s.source === 'opencritic' ? s.what : (named[s.source || ''] || '') + s.what))
+          .map((s) => (s.source === 'steam' ? t('freegames.signal.steam', { what: s.what! }) : s.source === 'epic' ? t('freegames.signal.epic', { what: s.what! }) : s.source === 'price' ? t('freegames.signal.price', { what: s.what! }) : s.what))
           .join(' · ')
       : '';
 
@@ -356,10 +376,10 @@ export function FreeGamesPage() {
             <Art src={epicArt(g.image)} />
             <div style={{ minWidth: 0 }}>
               <div style={S.muted}>
-                Free until {when(g.end)}
+                {t('freegames.now.freeUntil', { date: when(g.end) })}
               </div>
               <div style={{ ...S.muted, marginBottom: 2 }}>
-                {rel(g.end, now).replace(/^in /, '')} left{was ? ` · normally ${was}` : ''}
+                {was ? t('freegames.time.leftNormally', { time: span(Math.abs(g.end - now)), price: was }) : t('freegames.time.left', { time: span(Math.abs(g.end - now)) })}
               </div>
               {accounts.map((a) => {
                 const s = stateOf(resultFor(a, g), enabled && !off.includes(a.id));
@@ -376,10 +396,10 @@ export function FreeGamesPage() {
       >
         {needing.map((a) => (
           <Btn key={a.id} primary onClick={() => void finishInBrowser(a, active ? { id: active.id, name: active.name } : undefined, g)}>
-            Finish for {a.name}
+            {t('freegames.now.finishFor', { name: a.name })}
           </Btn>
         ))}
-        {g.slug ? <Btn onClick={() => openInSteamBrowser(epicPage(g))}>Store page</Btn> : null}
+        {g.slug ? <Btn onClick={() => openInSteamBrowser(epicPage(g))}>{steamOr('#AppDetails_Link_Store', 'Store page')}</Btn> : null}
       </Field>
     );
   };
@@ -387,8 +407,8 @@ export function FreeGamesPage() {
   return (
     <div>
       <ToggleRow
-        label="Claim free games automatically (add-on)"
-        description="An optional add-on adds Epic's free games to every signed-in Epic account, and Steam's free-to-keep games to your Steam account, as soon as they're out. It isn't part of weener's open source: turning this on downloads it from weener's server, and weener runs it only with weener's signature. It waits while you play or the PC is busy, and leaves a captcha or an age check to you. Only free orders are completed; payment details are never touched."
+        label={t('freegames.claimer.label')}
+        description={t('freegames.claimer.description')}
         checked={enabled}
         onChange={(v) => void set('freeGamesClaimer', v)}
       />
@@ -396,39 +416,39 @@ export function FreeGamesPage() {
         {/* usable while a pass waits between accounts: the rest of the pass then skips the idle check */}
         {enabled ? (
           <Btn primary={!claimingNow} disabled={claimingNow} onClick={() => void call('free.claimNow')}>
-            {!addonUp ? 'Claim now' : claimingNow ? 'Claiming…' : 'Claim now'}
+            {!addonUp ? t('freegames.claim.now') : claimingNow ? t('freegames.claim.claiming') : t('freegames.claim.now')}
           </Btn>
         ) : null}
       </Field>
       {finishing ? (
         <ButtonRow
           key="finishing"
-          label={`Finishing ${finishing.title} as ${finishing.name}`}
-          description={finishing.prevName ? `When you're done in Steam's browser, switch back to ${finishing.prevName}; weener checks the game again.` : "When you're done in Steam's browser, weener checks the game again."}
+          label={t('freegames.finishing.label', { game: finishing.title, account: finishing.name })}
+          description={finishing.prevName ? t('freegames.finishing.descriptionBack', { name: finishing.prevName }) : t('freegames.finishing.description')}
           onClick={() => void switchBack()}
         >
-          {finishing.prevName ? `Switch back to ${finishing.prevName}` : 'Done'}
+          {finishing.prevName ? t('freegames.finishing.switchBack', { name: finishing.prevName }) : steamOr('#Button_Done', 'Done')}
         </ButtonRow>
       ) : null}
       {needsStore.map((a) => (
         <ButtonRow
           key={'si' + a.id}
-          label={`${a.name} needs one sign-in to the Epic Games Store`}
-          description="weener switches to this account, opens Epic's store sign-in, and switches back once you're signed in. After that it claims for this account by itself."
+          label={t('freegames.storeSignIn.label', { name: a.name })}
+          description={t('freegames.storeSignIn.description')}
           disabled={storeSignInFor === a.id}
           onClick={() => void signInStoreFor(a.id, active && active.id)}
         >
-          {storeSignInFor === a.id ? 'Waiting for the sign-in…' : `Sign in for ${a.name}`}
+          {storeSignInFor === a.id ? t('freegames.storeSignIn.waiting') : t('freegames.storeSignIn.button', { name: a.name })}
         </ButtonRow>
       ))}
 
       <div style={S.section}>
-        <Heading>Free now</Heading>
-        {!list ? <Field label="Loading the giveaways…" focusable /> : null}
-        {list && !current.length && !steamGames.length ? <Field label="Nothing is free right now" description={upcoming.length ? `The next giveaway starts ${rel(upcoming[0].start, now)}.` : undefined} focusable /> : null}
+        <Heading>{t('freegames.now.heading')}</Heading>
+        {!list ? <Field label={t('freegames.now.loading')} focusable /> : null}
+        {list && !current.length && !steamGames.length ? <Field label={t('freegames.now.nothing')} description={upcoming.length ? t('freegames.now.nextStarts', { time: rel(upcoming[0].start, now) }) : undefined} focusable /> : null}
         {current.map(epicRow)}
         {steamGames.map((g) => {
-          const s = steamOn ? stateOf(st?.steam && st.steam[String(g.appid)], enabled) : { text: 'Off for Steam', color: undefined };
+          const s = steamOn ? stateOf(st?.steam && st.steam[String(g.appid)], enabled) : { text: t('freegames.steam.off'), color: undefined };
           return (
             <Field
               key={'s' + g.appid}
@@ -437,7 +457,7 @@ export function FreeGamesPage() {
                 <div style={S.card}>
                   <Art src={`https://cdn.akamai.steamstatic.com/steam/apps/${g.appid}/header.jpg`} />
                   <div>
-                    <div style={S.muted}>Steam · free to keep{g.originalPrice ? ` · normally ${g.originalPrice}` : ''}</div>
+                    <div style={S.muted}>{g.originalPrice ? t('freegames.steam.freeToKeepNormally', { price: g.originalPrice }) : t('freegames.steam.freeToKeep')}</div>
                     <div style={{ ...S.muted, marginTop: 3 }}>
                       <Dot color={s.color} />
                       {s.text}
@@ -446,7 +466,7 @@ export function FreeGamesPage() {
                 </div>
               }
             >
-              <Btn onClick={() => /^https:\/\/store\.steampowered\.com\//.test(g.link) && openInSteamBrowser(g.link)}>Store page</Btn>
+              <Btn onClick={() => /^https:\/\/store\.steampowered\.com\//.test(g.link) && openInSteamBrowser(g.link)}>{steamOr('#AppDetails_Link_Store', 'Store page')}</Btn>
             </Field>
           );
         })}
@@ -454,7 +474,7 @@ export function FreeGamesPage() {
 
       {upcoming.length ? (
         <div style={S.section}>
-          <Heading>Coming up</Heading>
+          <Heading>{t('freegames.upcoming.heading')}</Heading>
           {upcoming.map((g) => (
             <Field
               key={g.ns + g.id}
@@ -463,8 +483,8 @@ export function FreeGamesPage() {
                 <div style={S.card}>
                   <Art src={epicArt(g.image)} />
                   <div style={S.muted}>
-                    Free from {when(g.start)} ({rel(g.start, now)}) to {when(g.end)}
-                    {enabled ? <div style={{ marginTop: 3 }}>weener claims it once it starts.</div> : null}
+                    {t('freegames.upcoming.range', { from: when(g.start), relative: rel(g.start, now), to: when(g.end) })}
+                    {enabled ? <div style={{ marginTop: 3 }}>{t('freegames.upcoming.willClaim')}</div> : null}
                   </div>
                 </div>
               }
@@ -476,18 +496,12 @@ export function FreeGamesPage() {
 
       {enabled ? (
         <div style={S.section}>
-          <Heading>Accounts</Heading>
+          <Heading>{t('freegames.accounts.heading')}</Heading>
           {accounts.map((a) => (
             <ToggleRow
               key={a.id}
-              label={`Claim for ${a.name}`}
-              description={
-                needsStore.includes(a)
-                  ? 'Epic account · needs one sign-in to the Epic Games Store first (above)'
-                  : a.active
-                    ? 'Epic account · active'
-                    : "Epic account · claimed in the background with this account's own store sign-in"
-              }
+              label={t('freegames.accounts.claimFor', { name: a.name })}
+              description={needsStore.includes(a) ? t('freegames.accounts.needsStore') : a.active ? t('freegames.accounts.active') : t('freegames.accounts.background')}
               checked={!off.includes(a.id)}
               onChange={(v) =>
                 void call('settings.get').then((s: any) => {
@@ -498,32 +512,32 @@ export function FreeGamesPage() {
               }
             />
           ))}
-          {st && !accounts.length ? <Field label="No Epic account is signed in" description="Add one on weener's page; its free games are claimed from then on." focusable /> : null}
-          <ToggleRow label="Claim Steam's free-to-keep games" description="For the Steam account you're signed in to. Never free weekends or free-to-play games." checked={steamOn} onChange={(v) => void set('freeGamesSteam', v)} />
+          {st && !accounts.length ? <Field label={t('freegames.accounts.noneLabel')} description={t('freegames.accounts.noneDescription')} focusable /> : null}
+          <ToggleRow label={t('freegames.accounts.steamLabel')} description={t('freegames.accounts.steamDescription')} checked={steamOn} onChange={(v) => void set('freeGamesSteam', v)} />
         </div>
       ) : null}
 
       <div style={S.section}>
-        <Heading>Hiding free games</Heading>
+        <Heading>{t('freegames.hide.heading')}</Heading>
         <ToggleRow
-          label="Hide low-quality free games"
-          description="Free Epic games you never installed or played are hidden in Steam's library when their score is low: Steam's reviews, critics (OpenCritic), Epic's player rating, whether the game is on Steam, and its normal price. Games you bought are never hidden. Hidden games go into Steam's Hidden collection; turning this off shows them again."
+          label={t('freegames.hide.slopLabel')}
+          description={t('freegames.hide.slopDescription', { hidden: hiddenName() })}
           checked={hiderOn}
           onChange={(v) => void set('freeGamesHideSlop', v)}
         />
         <ToggleRow
-          label="Hide free games you've never played"
-          description="Free Epic games (claimed or $0, bought by none of your accounts) with no play time that aren't installed go into Steam's Hidden collection, whatever their score. A game comes back once you install or play it, and one you unhide stays shown. Turning this off shows them all again."
+          label={t('freegames.hide.unplayedLabel')}
+          description={t('freegames.hide.unplayedDescription', { hidden: hiddenName() })}
           checked={settings.freeGamesHideUnplayed !== false}
           onChange={(v) => void set('freeGamesHideUnplayed', v)}
         />
         {settings.freeGamesHideUnplayed !== false && Object.keys(unplayed).length ? (
           <ButtonRow
-            label={`${Object.keys(unplayed).length} never-played free ${Object.keys(unplayed).length === 1 ? 'game' : 'games'} hidden`}
-            description="In Steam's Hidden collection (Library → Hidden). Show them all again by turning the switch off."
+            label={tn('freegames.hide.unplayedCount', Object.keys(unplayed).length)}
+            description={t('freegames.hide.unplayedCountDescription', { hidden: hiddenName() })}
             onClick={() => setShowUnplayed(!showUnplayed)}
           >
-            {showUnplayed ? 'Hide list' : 'Show list'}
+            {showUnplayed ? t('freegames.hide.hideList') : t('freegames.hide.showList')}
           </ButtonRow>
         ) : null}
         {showUnplayed && settings.freeGamesHideUnplayed !== false
@@ -534,7 +548,7 @@ export function FreeGamesPage() {
                 description={
                   <div style={{ ...S.card, alignItems: 'center' }}>
                     <LibraryArt appName={app} />
-                    <div>Never played · hidden by weener</div>
+                    <div>{t('freegames.hide.neverPlayed')}</div>
                   </div>
                 }
                 onClick={() => {
@@ -542,20 +556,20 @@ export function FreeGamesPage() {
                   setUnplayed(hiddenUnplayed());
                 }}
               >
-                Unhide
+                {t('freegames.hide.unhide')}
               </ButtonRow>
             ))
           : null}
         {hiderOn && st?.hiderNeeds && st.hiderNeeds.length ? (
           <Field
-            label="Some games wait for an account's order history"
-            description={`weener hides only games no signed-in account bought, so a game waits until the order history of every account that owns it is read. Still missing: ${st.hiderNeeds.join(', ')}${st.hiderNeeds.every((n) => needsStore.some((a) => a.name === n)) ? ' (the sign-in above reads it).' : ' (one sign-in to the Epic Games Store for that account).'}`}
+            label={t('freegames.hide.needsLabel')}
+            description={t(st.hiderNeeds.every((n) => needsStore.some((a) => a.name === n)) ? 'freegames.hide.needsDescription' : 'freegames.hide.needsDescriptionSignIn', { names: st.hiderNeeds.join(', ') })}
             focusable
           />
         ) : null}
         {scored.length ? (
-          <Field label={`${scored.length} free ${scored.length === 1 ? 'game' : 'games'} scored`} description={`${counts.hide} below the line (60 of 100) · ${counts.keep} kept · ${counts.unknown} without enough to go on (never hidden)`}>
-            <Btn onClick={() => setShowScores(!showScores)}>{showScores ? 'Hide scores' : 'Show scores'}</Btn>
+          <Field label={tn('freegames.hide.scored', scored.length)} description={t('freegames.hide.scoredSummary', { hide: counts.hide, keep: counts.keep, unknown: counts.unknown })}>
+            <Btn onClick={() => setShowScores(!showScores)}>{showScores ? t('freegames.hide.hideScores') : t('freegames.hide.showScores')}</Btn>
           </Field>
         ) : null}
         {Object.keys(hidden).map((app) => {
@@ -573,7 +587,7 @@ export function FreeGamesPage() {
               description={
                 <div style={{ ...S.card, alignItems: 'center' }}>
                   <LibraryArt appName={app} />
-                  <div>{`Hidden by weener${it && it.score != null ? ` · score ${Math.round(it.score)}` : ''}${why ? ' · ' + why : ''}`}</div>
+                  <div>{[t('freegames.hide.hiddenBy'), it && it.score != null ? t('freegames.hide.score', { score: Math.round(it.score) }) : '', why].filter(Boolean).join(' · ')}</div>
                 </div>
               }
               onClick={() => {
@@ -581,7 +595,7 @@ export function FreeGamesPage() {
                 setHidden(hiddenByWeener());
               }}
             >
-              Unhide
+              {t('freegames.hide.unhide')}
             </ButtonRow>
           );
         })}
@@ -590,7 +604,7 @@ export function FreeGamesPage() {
               .filter((it) => !hidden[it.appName])
               .map((it) => {
                 const why = signalsText(it);
-                const tag = it.verdict === 'hide' ? 'Low score, not hidden (you unhid it, or it waits for an order history)' : it.verdict === 'keep' ? 'Kept' : 'Not enough to go on';
+                const tag = it.verdict === 'hide' ? t('freegames.hide.tagLow') : it.verdict === 'keep' ? t('freegames.hide.tagKept') : t('freegames.hide.tagUnknown');
                 return (
                   <Field
                     key={'q' + it.appName}
@@ -603,7 +617,7 @@ export function FreeGamesPage() {
                     description={
                       <div style={{ ...S.card, alignItems: 'center' }}>
                         <LibraryArt appName={it.appName} />
-                        <div>{`${tag}${it.score != null ? ` · score ${Math.round(it.score)}` : ''}${why ? ' · ' + why : ''}`}</div>
+                        <div>{[tag, it.score != null ? t('freegames.hide.score', { score: Math.round(it.score) }) : '', why].filter(Boolean).join(' · ')}</div>
                       </div>
                     }
                     focusable

@@ -262,10 +262,34 @@ impl Lan {
     }
 
     /// From the UI: Steam's setting, the Steam account and its friends, and the user's PCs.
+    /// Settings from the UI. A part it leaves out (its devices before Steam's cloud storage is open,
+    /// its friends before Steam's friends list is) keeps what was there: an empty list sent early
+    /// made the user's other PC a stranger for a few seconds after each start (2026-12-15).
     pub fn configure(&self, p: &Value) {
-        self.apply_settings(p);
+        let mut merged = self
+            .settings_file
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        // Another Steam account signed in: the last one's PCs and friends aren't this one's (review
+        // 2026-12-16: they stayed trusted until the new account's lists arrived).
+        let new_id = p["steamId"].as_str().filter(|s| !s.is_empty());
+        if new_id.is_some_and(|id| merged["steamId"].as_str().is_some_and(|old| !old.is_empty() && old != id)) {
+            if let Some(m) = merged.as_object_mut() {
+                m.remove("devices");
+                m.remove("friends");
+            }
+        }
+        for (k, v) in p.as_object().into_iter().flatten() {
+            if !v.is_null() {
+                merged[k] = v.clone();
+            }
+        }
+        self.apply_settings(&merged);
         if let Some(f) = &self.settings_file {
-            let _ = crate::sys::write_atomic(f, p.to_string());
+            let _ = crate::sys::write_atomic(f, merged.to_string());
         }
     }
 
@@ -847,11 +871,21 @@ fn local_state(lan: &Lan, state: &State) -> Value {
         .filter(|g| g["owners"].as_array().is_some_and(|o| !o.is_empty()))
         .map(|g| {
             let app = g["appName"].as_str().unwrap_or("");
-            json!({ "appName": app, "installed": g["installed"].is_object(), "version": g["installed"]["version"], "appId": shortcuts[app]["appId"] })
+            json!({ "appName": app, "installed": g["installed"].is_object(), "version": g["installed"]["version"], "appId": shortcuts[app]["appId"], "owners": g["owners"] })
         })
         .collect();
     let uploads: Vec<Upload> = lan.uploads.lock().unwrap().values().cloned().collect();
-    json!({ "name": lan.name, "jobs": crate::jobs::snapshot(state)["jobs"], "games": games, "uploads": uploads, "mode": lan.mode() })
+    // The Epic accounts signed in here (another PC's "Stream from <this PC>" asks which one plays)
+    let nicks = crate::accounts::nicknames(&state.data_dir);
+    let accounts: Vec<Value> = state
+        .accounts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .list
+        .iter()
+        .map(|a| json!({ "id": a.id, "displayName": crate::accounts::shown_name(&nicks, &a.id, &a.display_name), "active": a.active }))
+        .collect();
+    json!({ "name": lan.name, "jobs": crate::jobs::snapshot(state)["jobs"], "games": games, "uploads": uploads, "mode": lan.mode(), "accounts": accounts })
 }
 
 /// Steam's actions from another of the user's PCs (Downloads → Change Device, Install on). Installs
@@ -880,6 +914,22 @@ fn act(lan: &Lan, state: &Arc<State>, p: &Value) -> Result<Value, String> {
             Some(())
         }
         "stopTransfer" => Some(lan.stop_transfer()),
+        // Streamed from another of the user's PCs, which asked which Epic account plays: that one
+        // becomes active here and the launcher doesn't ask again (user, 2026-12-15: "can you make it
+        // show locally in the pc that's about to stream").
+        "streamAccount" => {
+            // (no account: that PC's own setting is off; this one plays as it would and doesn't ask)
+            let id = p["extra"].as_str().unwrap_or("");
+            if !id.is_empty() {
+                let here = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).list.iter().map(|a| (a.id.clone(), a.active)).find(|(a, _)| a == id);
+                let Some((_, active)) = here else { return Err("account not signed in here".into()) };
+                if !active {
+                    crate::rpc::call_local(state, "accounts.setActive", &json!({ "id": id }))?;
+                }
+            }
+            crate::rpc::call_local(state, "launch.asked", &json!({ "appName": app }))?;
+            Some(())
+        }
         "install" | "uninstall" | "update" => Some(state.emit("lan.request", json!({ "action": action, "appName": app }))),
         _ => return Err("unknown action".into()),
     };

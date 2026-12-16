@@ -84,7 +84,11 @@ fn set_status(state: &State, s: &'static str, version: Option<String>, error: Op
 /// `{ state: off|downloading|starting|running|error, version, error }` for the Free games page.
 pub fn state_json() -> Value {
     let st = STATUS.lock().unwrap_or_else(|e| e.into_inner());
-    json!({ "state": st.state, "version": st.version, "error": st.error })
+    let mut v = json!({ "state": st.state, "version": st.version, "error": null });
+    if let Some(e) = &st.error {
+        crate::msg::put(&mut v, "error", e);
+    }
+    v
 }
 
 /// What the add-on last said it's doing (running, doing, waiting, lastCheck, nextCheck), while it runs.
@@ -262,7 +266,7 @@ pub fn start(state: Arc<State>) {
             };
             crashes.retain(|t| t.elapsed() < Duration::from_secs(3600));
             if crashes.len() >= 4 {
-                set_status(&state, "error", Some(m.version.clone()), Some("the add-on stopped several times; trying again later".into()));
+                set_status(&state, "error", Some(m.version.clone()), Some(crate::msg::err("addonStopped", json!({}), "the add-on stopped several times; trying again later")));
                 sleep_or_wake(Duration::from_secs(30 * 60));
                 crashes.clear();
                 continue;

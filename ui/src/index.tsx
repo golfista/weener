@@ -22,7 +22,10 @@ import { startFortniteOverlayPosition } from './epic/fortniteOverlay';
 import { steamMenusPatch } from './patches/steamMenus';
 import { applyPreorderDates, epicControllerInfoPatch, epicFeaturesPatch, epicInfoClosedPatch } from './epic/features'; // the Item Shop's Support-A-Creator prompt (watches Steam's browser)
 import { call, ipcEndpoint, on } from './ipc';
-import { installJsxHook, patchStats, profilePatches, registerPatch, setPatchesOff } from './steam/jsxhook';
+import { language, loadLanguage } from './i18n';
+import { acrossPcsStatus, startAcrossPcs } from './library/acrossPcs';
+import { startIcons } from './library/icons';
+import { bootProfile, installJsxHook, patchStats, profilePatches, registerPatch, setPatchesOff } from './steam/jsxhook';
 import { waitForSteamModules } from './steam/modules';
 import { steamChunkExports, steamModuleSource, steamModules } from './steam/modules';
 import { openLaunchAccountWindow } from './patches/epicAccount';
@@ -85,6 +88,8 @@ import { VERSION_LABEL as VERSION } from './version';
   if (window.__weener && window.__weener.bootedAt) return;
   const state: any = (window.__weener = {
     version: VERSION,
+    /** weener's language (Steam's): folder, locale for dates and numbers, pseudo (dev). */
+    language,
     ipc: ipcEndpoint,
     call,
     on,
@@ -92,6 +97,8 @@ import { VERSION_LABEL as VERSION } from './version';
     /** Where Steam's modules came from: 'vite' (beta) or 'webpack, N modules ran' (stable client). */
     steamModules: steamModuleSource,
     sync: syncStatus,
+    /** One Epic game across the person's PCs (library/acrossPcs.ts). */
+    acrossPcs: acrossPcsStatus,
     clientTrace,
     downloadDebug,
     lanDevices,
@@ -137,6 +144,7 @@ import { VERSION_LABEL as VERSION } from './version';
       return out;
     },
     profilePatches,
+    bootProfile,
     mobxTrace,
     mobxRecoveries,
     openGuide,
@@ -149,6 +157,8 @@ import { VERSION_LABEL as VERSION } from './version';
     launchTest: { emitGameActionStart, emitGameActionTaskFor, emitGameActionEnd, setEpicLaunchActions, emitDownloadComplete, emitFriendMessage },
     bootedAt: Date.now(),
   });
+  // Steam's language for weener's texts (its locale list is read at once; the exact name follows).
+  void loadLanguage();
   // Safety net against Steam's MobX getting stuck mid-batch (Steam would stop redrawing).
   startMobxGuard();
   // weener's first-run guide (once, after Steam has settled).
@@ -256,7 +266,9 @@ import { VERSION_LABEL as VERSION } from './version';
       state.react = mods.React.version;
       state.readyAt = Date.now();
       console.log(`[weener] ${VERSION} ready (React ${mods.React.version})`);
-      call('hello', { ui: VERSION }).catch(() => {});
+      // Said again until epicd hears it (its way in can arrive a moment after the UI at Steam's start).
+      const hello = (tries = 0) => call('hello', { ui: VERSION }, 5000).catch(() => tries < 30 && setTimeout(() => hello(tries + 1), 1000));
+      hello();
       // Steam's settings controls for weener's Settings page, once Steam has run its chunks.
       setTimeout(() => void loadSettingsParts(), 5000);
       // Keep Steam's library in step with the Epic library: now, and whenever it changes.
@@ -277,6 +289,10 @@ import { VERSION_LABEL as VERSION } from './version';
       };
       steamLogin();
       startEpicAppCalls();
+      // Each PC's copy of an Epic game together: one row, collections in step (acrossPcs.ts).
+      startAcrossPcs();
+      // List icons without a Steam restart (icons.ts).
+      startIcons();
       startEpicLaunches();
       // weener's own view of the library first (downloads, installs, Play), then Steam's shortcuts.
       // A change that arrives during a sync runs one more sync after it instead of being dropped

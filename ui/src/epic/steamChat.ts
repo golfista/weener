@@ -12,6 +12,7 @@ import { steamReact } from '../steam/modules';
 import { anyEpicGameRunning } from './launching';
 import type { JsxPatch } from '../steam/jsxhook';
 import { epicLogo } from './logo';
+import { t } from '../i18n';
 
 const prepared = new Map<number, any>(); // stand-in account id → FriendChat
 
@@ -245,7 +246,7 @@ export const epicChatMarkPatch: JsxPatch = {
   },
 };
 
-const EPIC_CHAT_CSS =
+const epicChatCss = () =>
   '.weener-epic-chat .inviteAnotherFriendButton, .weener-epic-chat .FriendChatTypingNotification { display: none !important; }' +
   // Voice: Steam's own disabled voice box (what Steam shows where voice isn't available), so the
   // entry row keeps Steam's layout; it takes no clicks.
@@ -254,7 +255,7 @@ const EPIC_CHAT_CSS =
   ' .weener-epic-chat .KRQYA30hbUE- > svg { display: none !important; }' +
   ' .weener-epic-chat .KRQYA30hbUE-::after { content: "+"; font-size: 26px; line-height: 1; font-weight: 300; color: currentColor; }' +
   // Epic's own notice at the top of a conversation (user, 2026-12-08): Epic doesn't record text chats.
-  ' .weener-epic-chat .chatHistory::before { content: "Text reporting is off"; display: block; text-align: center; color: #8b929a; font-size: 12px; letter-spacing: 0.3px; padding: 14px 0 6px; }';
+  ' .weener-epic-chat .chatHistory::before { content: ' + JSON.stringify(t('friends.chat.reportingOff')) + '; display: block; text-align: center; color: #8b929a; font-size: 12px; letter-spacing: 0.3px; padding: 14px 0 6px; }';
 setInterval(() => {
   const pm = (window as any).g_PopupManager;
   for (const p of pm ? pm.GetPopups() : []) {
@@ -266,7 +267,8 @@ setInterval(() => {
       st.id = 'weener-epic-chat-css';
       d.head.appendChild(st);
     }
-    if (st.textContent !== EPIC_CHAT_CSS) st.textContent = EPIC_CHAT_CSS;
+    const css = epicChatCss();
+    if (st.textContent !== css) st.textContent = css;
   }
 }, 1000);
 
@@ -477,8 +479,8 @@ export const epicEmbedMenuPatch: JsxPatch = {
     const id = embedEpicId;
     const n = embedIndex++;
     const epicItems: [string, string][] = [
-      ['Invite to Party', 'social.inviteToParty'],
-      ['Ask to Join Party', 'social.askToJoin'],
+      [t('friends.party.invite'), 'social.inviteToParty'],
+      [t('friends.party.ask'), 'social.askToJoin'],
     ];
     if (n >= epicItems.length) return null;
     const [text, rpc] = epicItems[n];

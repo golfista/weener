@@ -12,7 +12,8 @@
 import { call, on } from '../ipc';
 import { setExtraRemoteClients, setLanHooks, setRemoteDevices, setRemoteEpicDownloads, steamRemoteDevices } from '../steam/clienthooks';
 import { epicGame, epicGameByName } from './state';
-import { enableAllEpic, epicDownloadsOf, installHere, setUploads, stopEpicTransfer } from './installs';
+import { askAccountOnLaunchEnabled, enableAllEpic, epicDownloadsOf, installHere, setUploads, stopEpicTransfer } from './installs';
+import { chooseAccountForStream } from '../patches/epicAccount';
 
 declare const SteamClient: any;
 
@@ -22,6 +23,8 @@ interface PeerGame {
   version?: string;
   /** The game's Steam shortcut id on that PC (Stream from <PC>). */
   appId?: number;
+  /** The Epic accounts there that own it. */
+  owners?: string[];
 }
 interface PeerState {
   name: string;
@@ -29,6 +32,8 @@ interface PeerState {
   games: PeerGame[];
   uploads: any[];
   mode: number;
+  /** The Epic accounts signed in there. */
+  accounts?: { id: string; displayName: string; active?: boolean }[];
 }
 /** One of the user's other PCs as a Steam device. */
 export interface Device {
@@ -133,21 +138,28 @@ let lastConfig = '';
 let lastSent = 0;
 function configure() {
   const w = window as any;
-  let mode = 0;
+  // (Steam's settings and signed-in user not loaded yet: left out like the lists below; a 0 and an
+  // empty id sent at start turned the local network off for its first seconds)
+  let mode: number | undefined;
   try {
-    mode = Number(w.settingsStore.clientSettings.download_peer_content) || 0;
+    const cs = w.settingsStore && w.settingsStore.clientSettings;
+    if (cs && 'download_peer_content' in cs) mode = Number(cs.download_peer_content) || 0;
   } catch {}
-  const steamId = String((w.App && w.App.m_CurrentUser && w.App.m_CurrentUser.strSteamID) || '');
-  const friends: string[] = [];
+  const steamId = String((w.App && w.App.m_CurrentUser && w.App.m_CurrentUser.strSteamID) || '') || undefined;
+  let friends: string[] | undefined = [];
   try {
-    for (const f of w.friendStore.allFriends || []) {
+    // (not loaded yet: left out, epicd keeps the list it has)
+    if (!(w.friendStore && Array.isArray(w.friendStore.allFriends) && w.friendStore.allFriends.length)) friends = undefined;
+    for (const f of (friends && w.friendStore.allFriends) || []) {
       const acc = Number(f.accountid ?? f.m_unAccountID);
-      if (acc > 0 && acc < 3_900_000_000) friends.push((76561197960265728n + BigInt(acc)).toString());
+      if (acc > 0 && acc < 3_900_000_000) friends!.push((76561197960265728n + BigInt(acc)).toString());
     }
   } catch {}
-  const list = storedDevices();
-  const devicesCfg = Object.entries(list).map(([id, d]) => ({ id, pk: d.pk }));
-  const cfg = JSON.stringify({ mode, steamId, friends: friends.sort(), devices: devicesCfg });
+  // The user's PCs only once Steam's cloud storage is open: before, the list read as empty and wiped
+  // epicd's for a few seconds after each start, refusing the user's other PC (second PC, 2026-12-15:
+  // "<PC>'s state: not allowed" right after every UI reload). Left out, epicd keeps the list it has.
+  const devicesCfg = cloud() ? Object.entries(storedDevices()).map(([id, d]) => ({ id, pk: d.pk })) : undefined;
+  const cfg = JSON.stringify({ mode, steamId, friends: friends && friends.sort(), devices: devicesCfg });
   // Unchanged settings are sent again every 30 s too: a restarted epicd gets them back.
   if (cfg === lastConfig && Date.now() - lastSent < 30000) return;
   lastConfig = cfg;
@@ -162,8 +174,10 @@ function weenerClientId(peerId: string): string {
   return BigInt('0x' + peerId.slice(0, 15)).toString();
 }
 
+let lastPeers: any = null;
 function applyPeers(p: any) {
   if (!p || p.available === false) return;
+  lastPeers = p;
   if (!me && p.id) {
     me = { id: p.id, pk: p.pk, name: p.name };
     void ensureCloud().catch(() => {});
@@ -236,7 +250,60 @@ export function startLan() {
         const theirs = d && d.state ? (d.state.games || []).find((x) => x.appName === g!.appName) : undefined;
         const id = theirs && theirs.appId ? Number(theirs.appId) : Number(appid);
         if (g) console.log('[weener] stream', g.appName, 'from', d ? d.name : clientId, 'as', id);
-        return origStream.call(apps, id, clientId, ...rest);
+        // (each step kept in __weenerStreamTrace: a pick that started nothing, 2026-12-15)
+        const trace = (step: string, extra?: any) => {
+          const w = window as any;
+          (w.__weenerStreamTrace = w.__weenerStreamTrace || []).push({ t: Date.now(), step, extra });
+          if (w.__weenerStreamTrace.length > 50) w.__weenerStreamTrace.shift();
+        };
+        trace('asked', { id, clientId: String(clientId), rest });
+        const go = () => {
+          try {
+            const r = origStream.call(apps, id, clientId, ...rest);
+            trace('streamGame', { result: String(r) });
+            if (r && typeof r.then === 'function') r.then((v: any) => trace('streamGame done', String(JSON.stringify(v))), (e: any) => trace('streamGame failed', String(e)));
+            return r;
+          } catch (e) {
+            trace('streamGame threw', String(e));
+          }
+        };
+        // "Choose the Epic account when launching": asked here, before the stream starts; that PC
+        // makes the pick active and its launcher doesn't ask on its own screen.
+        const owners = (theirs && theirs.owners) || [];
+        const accounts = d && d.state && d.state.accounts ? d.state.accounts.filter((a) => owners.includes(a.id)) : [];
+        if (g && d && accounts.length >= 2) {
+          // (account '': that PC keeps its own choice of account and just doesn't ask)
+          const send = (account: string) => {
+            let done = false;
+            trace('picked', { hasAccount: !!account });
+            const finish = () => {
+              trace('finish', { done });
+              if (done) return;
+              done = true;
+              off();
+              go();
+            };
+            // That PC's answer starts the stream. A failed switch there still streams (with the account
+            // it has, as Steam would) but is noted; the wait allows for that PC's account switch, which
+            // can take a while (review 2026-12-16: 8 s could start before it finished).
+            const off = on('lan.streamAccount', (r: any) => {
+              if (!r || r.appName !== g.appName) return;
+              if (r.ok === false) {
+                trace('account not switched there');
+                console.warn(`[weener] stream: ${d.name} didn't switch to the chosen Epic account; it plays with its own`);
+              }
+              finish();
+            });
+            setTimeout(finish, 20000);
+            void call('lan.streamAccount', { device: d.peerId, appName: g.appName, account }).catch(finish);
+          };
+          // This PC's setting decides: off, that PC plays with its active account and doesn't ask on
+          // its own screen either.
+          if (!askAccountOnLaunchEnabled()) send('');
+          else chooseAccountForStream(g.appId, d.name, accounts, (id) => (id ? send(id) : go()));
+          return;
+        }
+        return go();
       };
       w.__weener = true;
       apps.StreamGame = w;
@@ -260,6 +327,9 @@ export function startLan() {
     }
   } catch {}
   on('lan.peers', applyPeers);
+  // Steam's device ids can come after the first peer list (Steam still loading its games): matched
+  // again every 30 s, so a PC Steam streams from gets Steam's id, not weener's.
+  setInterval(() => lastPeers && applyPeers(lastPeers), 30000);
   on('lan.uploads', (u) => setUploads(u || []));
   // Steam's actions from another of the user's PCs that run through this PC's own flow.
   on('lan.request', (r: any) => {

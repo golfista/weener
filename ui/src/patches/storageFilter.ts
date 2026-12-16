@@ -8,6 +8,7 @@
 import type { JsxPatch } from '../steam/jsxhook';
 import { isEpicApp } from '../epic/state';
 import { steamReact } from '../steam/modules';
+import { t } from '../i18n';
 
 const EPIC_ONLY = 9001;
 const STEAM_ONLY = 9002;
@@ -76,7 +77,7 @@ export const storageFilterPatch: JsxPatch = {
     if (!props || props.__weener) return;
     if (isStorageSort(props)) {
       const cb = props.onSortChangeCallback;
-      const rgOptions = [...props.rgOptions, { data: EPIC_ONLY, label: 'Epic Games only' }, { data: STEAM_ONLY, label: 'Steam games only' }];
+      const rgOptions = [...props.rgOptions, { data: EPIC_ONLY, label: t('downloads.storage.epicOnly') }, { data: STEAM_ONLY, label: t('downloads.storage.steamOnly') }];
       return create(type, {
         ...props,
         __weener: true,

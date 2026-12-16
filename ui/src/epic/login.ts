@@ -9,6 +9,7 @@
 
 import { call, on } from '../ipc';
 import { mainHistory, navigate, openInSteamBrowser } from '../steam/router';
+import { steamText, t } from '../i18n';
 
 export interface LoginStatus {
   state: 'waiting' | 'signing-in' | 'done' | 'error' | 'left';
@@ -65,6 +66,19 @@ function focusedPopup(): any {
   return null;
 }
 
+/** The Steam browser the sign-in page is in: Big Picture's, or the desktop window's. Steam started in
+ *  Big Picture has no MainWindowBrowserManager until its desktop window opens (second PC, stable
+ *  Steam, 2026-12-15); both windows also have their store browser. */
+function signInBrowser(): any {
+  try {
+    const W = (window as any).SteamUIStore && (window as any).SteamUIStore.WindowStore;
+    if (openedInBigPicture) return W && W.GamepadUIMainWindowInstance && W.GamepadUIMainWindowInstance.m_StoreBrowser;
+    return (window as any).MainWindowBrowserManager || (W && W.MainWindowInstance && W.MainWindowInstance.m_StoreBrowser);
+  } catch {
+    return undefined;
+  }
+}
+
 /** While a sign-in waits, Steam's browser address goes to epicd twice a second: Steam can stop
  *  listing its browser pages as debug targets, and then the address is how epicd knows the person is
  *  still signing in and when Epic's code page is showing (login.rs; 2026-12-12). */
@@ -77,20 +91,32 @@ function reportBrowserUrl() {
       reportUrl = null;
       return;
     }
-    const url = String((window as any).MainWindowBrowserManager?.m_URL || '');
+    const url = String(signInBrowser()?.m_URL || '');
     if (url) void call('accounts.browserUrl', { url }).catch(() => {});
   }, 500);
 }
 
-export function startEpicSignIn(add: boolean, open: (url: string) => void = openInSteamBrowser) {
+/** After an account is added, Steam's account switcher with it (user, 2026-12-15: "on desktop mode
+ *  and big picture, after adding an account it should show the account switcher with the new
+ *  account, only exception is onboarding"); epicAccount.ts sets what opens. */
+let adding = false;
+let addFromGuide = false;
+let afterAdd: (() => void) | null = null;
+export function setAfterAccountAdded(fn: () => void) {
+  afterAdd = fn;
+}
+
+export function startEpicSignIn(add: boolean, open: (url: string) => void = openInSteamBrowser, opts: { guide?: boolean } = {}) {
   status = { state: 'waiting' };
-  reportBrowserUrl();
+  adding = add;
+  addFromGuide = !!opts.guide;
   openedInBigPicture = open !== openInSteamBrowser;
+  reportBrowserUrl();
   // Epic's page opens in Steam's main window: it comes to the front, and the window the person
   // clicked in comes back when the sign-in ends (user, 2026-12-09).
   returnTo = openedInBigPicture ? null : focusedPopup();
   notify();
-  call('accounts.login', { browserUrl: (window as any).MainWindowBrowserManager?.m_URL || '', fresh: add })
+  call('accounts.login', { browserUrl: signInBrowser()?.m_URL || '', fresh: add })
     .then((r: any) => (open(r.loginUrl), openedInBigPicture || (windowToFront(mainWindow()), setTimeout(watchLeaving, 1000))))
     .catch((e: any) => ((status = { state: 'error', message: String(e && e.message ? e.message : e) }), notify()));
 }
@@ -144,10 +170,15 @@ on('accounts.login', (s: LoginStatus) => {
   }
   status = s;
   notify();
+  if (s.state === 'done' || s.state === 'error') {
+    // (after accounts.changed, which follows 'done', and after Big Picture has left Epic's page)
+    if (s.state === 'done' && adding && !addFromGuide && !s.already && afterAdd) setTimeout(afterAdd, 900);
+    adding = false;
+  }
   if (s.state === 'signing-in' || s.state === 'done' || s.state === 'error') {
     // Don't leave Epic's code page (it shows the code) in Steam's browser.
     try {
-      const m = (window as any).MainWindowBrowserManager;
+      const m = signInBrowser();
       if (m && typeof m.m_URL === 'string' && m.m_URL.includes('/id/api/redirect')) m.LoadURL('about:blank');
     } catch {}
     // Big Picture: leave its web view (it showed Epic's code page; user, 2026-12-09) and go back
@@ -240,35 +271,37 @@ call('accounts.list')
 // login.rs). Steam's own dialog asks; Accept records it with Epic (epicd accounts.acceptTerms) and
 // Steam's browser goes back to the redirect page, which now gives the code, and the sign-in ends.
 
-const TERMS: Record<string, { title: string; url: string; name: string }> = {
-  PRIVACY_POLICY_ACCEPTANCE: { title: 'Accept Epic’s updated Privacy Policy?', url: 'https://www.epicgames.com/site/privacypolicy', name: 'Privacy Policy' },
-  EULA_ACCEPTANCE: { title: 'Accept Epic’s updated End User License Agreement?', url: 'https://www.epicgames.com/site/eula', name: 'End User License Agreement' },
+// The texts are in locales/<lang>/account.json (terms.<kind>.title / description / read), one set per kind.
+type TermsKind = { kind: 'privacy' | 'eula' | 'other'; url: string };
+const TERMS: Record<string, TermsKind> = {
+  PRIVACY_POLICY_ACCEPTANCE: { kind: 'privacy', url: 'https://www.epicgames.com/site/privacypolicy' },
+  EULA_ACCEPTANCE: { kind: 'eula', url: 'https://www.epicgames.com/site/eula' },
 };
 
-on('accounts.terms', (t: any) => {
-  if (!t || !t.continuation) return;
-  const kind = TERMS[String(t.action)] || { title: 'Epic needs this account to accept updated terms', url: 'https://www.epicgames.com/site/privacypolicy', name: 'terms' };
+on('accounts.terms', (terms: any) => {
+  if (!terms || !terms.continuation) return;
+  const kind: TermsKind = TERMS[String(terms.action)] || { kind: 'other', url: 'https://www.epicgames.com/site/privacypolicy' };
   void import('../steam/restart').then(({ activeWindow }) =>
-    import('../pages/Onboarding').then(({ findSteamParts }) => import('../h').then(({ h }) => showTerms(t, kind, findSteamParts(), activeWindow, h))),
+    import('../pages/Onboarding').then(({ findSteamParts }) => import('../h').then(({ h }) => showTerms(terms, kind, findSteamParts(), activeWindow, h))),
   );
 });
 
-function showTerms(t: any, kind: { title: string; url: string; name: string }, parts: any, activeWindow: () => any, h: any) {
+function showTerms(terms: any, kind: TermsKind, parts: any, activeWindow: () => any, h: any) {
   if (!parts) return void call('accounts.loginCancel').catch(() => {});
   const dialog = h(parts.Dialog, {
-    strTitle: kind.title,
-    strDescription: `Epic won’t finish signing in this account until it accepts Epic’s updated ${kind.name}. Accepting here records it with Epic, the same as accepting on epicgames.com.`,
-    strOKButtonText: 'Accept',
-    strCancelButtonText: 'Cancel',
+    strTitle: t(`account.terms.${kind.kind}.title`),
+    strDescription: t(`account.terms.${kind.kind}.description`),
+    strOKButtonText: steamText('#Button_Accept'),
+    strCancelButtonText: steamText('#Button_Cancel'),
     // Epic's text in Steam's own browser (no extra windows; user, 2026-12-09); the sign-in stays
     // open, and Steam's back button returns to it, where this dialog shows again.
-    strMiddleButtonText: `Read ${kind.name}`,
+    strMiddleButtonText: t(`account.terms.${kind.kind}.read`),
     onMiddleButton: () => openInSteamBrowser(kind.url),
     onOK: () =>
-      void call('accounts.acceptTerms', { action: t.action, continuation: t.continuation }, 30000)
+      void call('accounts.acceptTerms', { action: terms.action, continuation: terms.continuation }, 30000)
         .then((r: any) => {
           // Back to Epic's redirect page: it answers with the code now.
-          const m = (window as any).MainWindowBrowserManager;
+          const m = signInBrowser();
           if (m && typeof m.LoadURL === 'function') m.LoadURL(r.redirect);
         })
         .catch((e: any) => {

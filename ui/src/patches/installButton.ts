@@ -17,6 +17,7 @@ import { ownership } from '../epic/ownership';
 import { openEpicStorePage, openSwitchForGame } from './epicAccount';
 import { pendingUpdates } from '../epic/updates';
 import { lanDevices, remoteStatus, selectedDevice } from '../epic/lan';
+import { t } from '../i18n';
 
 const AVAIL_TO_BORROW = 29;
 const PURCHASE = 31;
@@ -41,7 +42,7 @@ function epicActionClass(Base: any): any {
         const key = map && (map.has('GameAction_BorrowApp') ? 'GameAction_BorrowApp' : map.has('#GameAction_BorrowApp') ? '#GameAction_BorrowApp' : undefined);
         const old = key ? map!.get(key) : undefined;
         try {
-          if (key) map!.set(key, 'Switch');
+          if (key) map!.set(key, t('downloads.button.switch'));
           return super.render();
         } finally {
           if (key && old !== undefined) map!.set(key, old);
@@ -174,7 +175,7 @@ export const switchLabelPatch: JsxPatch = {
     const fresh = performance.now() - switchRenderAt < 50;
     switchRenderAt = 0;
     if (!fresh) return;
-    return create(type, { ...props, text: 'Switch' }, key);
+    return create(type, { ...props, text: t('downloads.button.switch') }, key);
   },
 };
 

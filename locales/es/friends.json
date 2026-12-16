@@ -1,0 +1,57 @@
+{
+  "window": {
+    "title": "Amigos de Epic",
+    "addFriend": {
+      "title": "Agregar un amigo",
+      "description": "Ingresa el nombre visible de Epic de la persona que quieres agregar. Recibirá una solicitud de amistad de tu cuenta de Epic.",
+      "placeholder": "Nombre visible de Epic",
+      "send": "Enviar invitación",
+      "cancel": "Cancelar"
+    }
+  },
+  "status": {
+    "online": "Conectado",
+    "offline": "Desconectado",
+    "away": "Ausente",
+    "inGame": "En juego"
+  },
+  "chat": {
+    "start": "Este es el inicio del chat. Los mensajes se guardan durante 30 días.",
+    "reportingOff": "El reporte de texto está desactivado",
+    "inputPlaceholder": "Reporte de texto desactivado",
+    "you": "Tú",
+    "today": "Hoy",
+    "yesterday": "Ayer",
+    "invitedYou": "{name} te invitó a jugar Fortnite",
+    "join": "Unirse"
+  },
+  "toast": {
+    "invite": "Te invitó a jugar Fortnite"
+  },
+  "party": {
+    "group": "Grupo de Fortnite",
+    "chat": "Chat del grupo",
+    "invite": "Invitar al grupo",
+    "ask": "Pedir unirse al grupo",
+    "leave": "Salir del grupo"
+  },
+  "name": {
+    "friend": "Amigo de Epic",
+    "user": "Usuario de Epic",
+    "player": "Jugador de Epic",
+    "game": "Juego de Epic"
+  },
+  "platform": {
+    "phone": "Teléfono"
+  },
+  "creator": {
+    "title": "Apoyar a un creador",
+    "description": "Tus compras en la Tienda de objetos pueden apoyar a un creador.",
+    "apply": "Aplicar",
+    "notNow": "Ahora no",
+    "code": "Código de creador",
+    "supportsWeener": "¡El código \"{code}\" apoya directamente a weener! #ad",
+    "remember": "Recordarlo y aplicarlo automáticamente (se renueva para que no caduque)",
+    "applying": "Aplicando…"
+  }
+}
