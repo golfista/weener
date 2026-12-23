@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 pub struct Cdp {
-    writer: Mutex<File>,
+    /// The pipe to Chromium, or the debug port's carrier (cdpws.rs).
+    writer: Mutex<Box<dyn Write + Send>>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Sender<Value>>>,
     closed: AtomicBool,
@@ -115,7 +116,7 @@ impl Router {
     }
 }
 
-fn write_frame(w: &mut File, msg: &Value) -> std::io::Result<()> {
+fn write_frame<W: Write + ?Sized>(w: &mut W, msg: &Value) -> std::io::Result<()> {
     let mut bytes = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     bytes.push(0);
     w.write_all(&bytes)?;
@@ -124,9 +125,9 @@ fn write_frame(w: &mut File, msg: &Value) -> std::io::Result<()> {
 
 impl Cdp {
     /// Starts the reader thread. Events (messages without an `id`) go to the returned receiver.
-    pub fn start(read: File, write: File) -> (Arc<Cdp>, Receiver<Value>) {
+    pub fn start(read: impl Read + Send + 'static, write: impl Write + Send + 'static) -> (Arc<Cdp>, Receiver<Value>) {
         let cdp = Arc::new(Cdp {
-            writer: Mutex::new(write),
+            writer: Mutex::new(Box::new(write)),
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
@@ -159,7 +160,7 @@ impl Cdp {
                 let Ok(msg) = serde_json::from_slice::<Value>(&buf) else { continue };
                 let msg = me.router.lock().unwrap_or_else(|e| e.into_inner()).from_guest(msg);
                 let mut w = me.writer.lock().unwrap_or_else(|e| e.into_inner());
-                if write_frame(&mut w, &msg).is_err() {
+                if write_frame(&mut **w, &msg).is_err() {
                     break;
                 }
             }
@@ -177,7 +178,7 @@ impl Cdp {
         }
     }
 
-    fn read_loop(&self, read: File, events: Sender<Value>) {
+    fn read_loop(&self, read: impl Read, events: Sender<Value>) {
         let mut reader = BufReader::with_capacity(1 << 20, read);
         let mut buf = Vec::new();
         loop {
@@ -231,7 +232,7 @@ impl Cdp {
         self.router.lock().unwrap_or_else(|e| e.into_inner()).own_call(id, msg["method"].as_str().unwrap_or_default());
         {
             let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = write_frame(&mut w, &msg) {
+            if let Err(e) = write_frame(&mut **w, &msg) {
                 self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 return Err(format!("write failed: {e}"));
             }
@@ -266,7 +267,7 @@ impl Cdp {
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
             self.router.lock().unwrap_or_else(|e| e.into_inner()).own_call(id, method);
             let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            match write_frame(&mut w, &msg) {
+            match write_frame(&mut **w, &msg) {
                 Ok(()) => waits.push(Ok((id, rx, method.to_string()))),
                 Err(e) => {
                     self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);

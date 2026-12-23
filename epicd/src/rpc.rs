@@ -608,6 +608,15 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             Ok(json!({ "started": true }))
         }
 
+        // TabMaster's "Epic Games" tab, once per Steam account (tabmaster.rs): `{ steamAccount, collectionId,
+        // title, running }`.
+        // Feedback to the developer's private page, with the attachments the person ticked (feedback.rs).
+        "feedback.send" => crate::feedback::send(state, &p),
+        "tabmaster.ensure" => {
+            let acct = p["steamAccount"].as_str().filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())).ok_or("steamAccount missing")?;
+            let coll = p["collectionId"].as_str().filter(|c| !c.is_empty()).ok_or("collectionId missing")?;
+            Ok(crate::tabmaster::ensure(&state.data_dir, acct, coll, p["title"].as_str().unwrap_or("Epic Games"), p["running"] == json!(true)))
+        }
         "launcher.scan" => {
             let lib = read_library(state);
             let imported: Vec<String> = lib["games"].as_array().into_iter().flatten().filter(|g| g["installed"]["accountId"].is_string()).filter_map(|g| g["appName"].as_str().map(str::to_string)).collect();
@@ -628,7 +637,9 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                     g
                 })
                 .collect();
-            Ok(json!({ "games": games, "launcher": egl::locate() }))
+            // the other launchers found, and whether this is Linux (no Windows launcher to look for there)
+            let others = crate::thirdparty::found(&games);
+            Ok(json!({ "games": games, "launcher": egl::locate(), "others": others, "linux": cfg!(target_os = "linux") }))
         }
         // WEENER's guide, "Find manually": the folder the person chose for the Epic Games Launcher
         // (its program folder or either layout's data folder; empty = back to finding it alone).
@@ -653,7 +664,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 // (offered with the Steam name from loginusers.vdf: the UI's own source can be missing
                 // before Steam's friends part has loaded; second PC, 2026-12-12)
                 Err(e) if e == crate::sgdb::NEEDS_USERNAME => {
-                    let steam = state.weener_dir.parent().map(|s| s.join("config").join("loginusers.vdf"));
+                    let steam = Some(state.steam_dir.join("config").join("loginusers.vdf"));
                     let name = steam.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| recent_persona(&t)).unwrap_or_default();
                     let suggested: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(25).collect();
                     return Ok(json!({ "needsUsername": true, "suggested": suggested }));
@@ -814,8 +825,12 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 for (app, app_id, base) in &games {
                     let Some(g) = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app)) else { continue };
                     let Some(path) = g["installed"]["path"].as_str() else { continue };
+                    // imported where it is (a game another launcher installed, or "Keep it where it is")
+                    if base.is_empty() {
+                        continue;
+                    }
                     let parent = std::path::Path::new(path).parent().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-                    if parent == base.trim_end_matches('\\').to_lowercase() {
+                    if parent == base.trim_end_matches(['\\', '/']).to_lowercase() {
                         continue; // already in that library
                     }
                     match dispatch(&state, "games.move", &json!({ "appName": app, "appId": app_id, "basePath": base })) {
@@ -847,7 +862,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
 
         "paths" => Ok(json!({
-            "epicd": state.weener_dir.join("epicd.exe"),
+            "epicd": state.weener_dir.join(crate::sys::exe("epicd")),
             "weenerDir": state.weener_dir,
         })),
         "shortcuts.get" => Ok(crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(json!({}))),
@@ -1011,10 +1026,27 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         // Per-game settings Steam's Properties pages edit for Epic games
         // (data\gamesettings.json: { AppName: { launchOptions, cloudSync, autoUpdate, … } }).
+        // The Proton a game runs with when none is picked (Steam's "Default (…)" line for an Epic game,
+        // Linux): `{ name, display }`, or null when no Proton is installed.
+        // `installed`: the internal names of the Protons on this PC (Steam's menu lists ones it would download
+        // when picked; weener keeps the pick, so Steam wouldn't).
+        "proton.default" => {
+            let tools = crate::proton::installed(&crate::proton::steam_dir());
+            let installed: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+            Ok(crate::proton::choose(&tools, None, None).map(|t| json!({ "name": t.name, "display": t.display, "installed": installed })).unwrap_or(Value::Null))
+        }
+        // Linux: tools Steam itself has mapped to apps (`{ "<appid>": name }`); for a weener shortcut Steam
+        // would run epicd through Proton (the UI sends Play to Properties → Compatibility, which clears it).
+        "proton.steamMapped" => {
+            let text = std::fs::read_to_string(crate::proton::steam_dir().join("config").join("config.vdf")).unwrap_or_default();
+            Ok(Value::Object(crate::proton::steam_mappings(&text).into_iter().filter(|(a, _)| *a != 0).map(|(a, n)| (a.to_string(), json!(n))).collect()))
+        }
         "gameSettings.get" => Ok(crate::sys::read_json_or_bak(&state.data_dir.join("gamesettings.json")).unwrap_or(json!({}))),
         "gameSettings.set" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
-            let key = p["key"].as_str().filter(|k| ["launchOptions", "cloudSync", "autoUpdate", "backgroundDownloads"].contains(k)).ok_or("unknown setting")?;
+            // compatTool / compatToolLabel: the Proton picked in Steam's Properties → Compatibility (Linux;
+            // Steam's internal name and what its menu showed; proton.rs)
+            let key = p["key"].as_str().filter(|k| ["launchOptions", "cloudSync", "autoUpdate", "backgroundDownloads", "compatTool", "compatToolLabel"].contains(k)).ok_or("unknown setting")?;
             let file = state.data_dir.join("gamesettings.json");
             let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut all: Value = crate::sys::read_json_or_bak(&file).unwrap_or(json!({}));
@@ -1395,7 +1427,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // weener's own update (user, 2026-12-10): what's waiting for the next Steam start, and a
         // check when Steam checks for its own updates
         "update.status" => {
-            let steam = state.weener_dir.parent().ok_or("no Steam folder")?.to_path_buf();
+            let steam = state.steam_dir.clone();
             let paths = crate::update::Paths { steam, weener: state.weener_dir.clone() };
             let staged = crate::update::staged_version(&paths);
             let (checking, last) = crate::update::check_state();
@@ -1430,7 +1462,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             Ok(json!(true))
         }
         "update.check" => {
-            let steam = state.weener_dir.parent().ok_or("no Steam folder")?.to_path_buf();
+            let steam = state.steam_dir.clone();
             let paths = crate::update::Paths { steam, weener: state.weener_dir.clone() };
             Ok(json!({ "started": crate::update::check_now(paths, crate::VERSION, state.weener_dir.join("dev").exists()) }))
         }
@@ -1438,7 +1470,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         "presetIds.pending" if !crate::presetid::ENABLED => Ok(json!({ "pending": [] })),
         "presetIds.pending" => {
             let acct = p["accountId"].as_u64().ok_or("accountId missing")?;
-            let steam = state.weener_dir.parent().ok_or("no Steam folder")?.to_path_buf();
+            let steam = state.steam_dir.clone();
             let vdf = steam.join("userdata").join(acct.to_string()).join("config").join("shortcuts.vdf");
             // Steam's file, plus what Steam has right now (the UI's `shortcuts`: every shortcut's id,
             // and weener's by AppName): on a first start Steam hadn't written the file yet, so no
@@ -1964,7 +1996,7 @@ fn icon_from_cover(art: &mut Value) {
 /// `<Steam>\userdata\<steamAccount>\config\grid`, where Steam keeps custom library art.
 fn grid_dir(state: &State, p: &Value) -> Result<std::path::PathBuf, String> {
     let acct = p["steamAccount"].as_str().filter(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit())).ok_or("steamAccount missing")?;
-    let steam = state.weener_dir.parent().ok_or("no Steam folder")?;
+    let steam = state.steam_dir.as_path();
     Ok(steam.join("userdata").join(acct).join("config").join("grid"))
 }
 
@@ -2038,7 +2070,7 @@ fn launches(state: &State) -> Value {
 }
 
 /// A game's Steam shortcut id (weener's shortcuts.json).
-fn app_id_of(state: &State, app: &str) -> u64 {
+pub(crate) fn app_id_of(state: &State, app: &str) -> u64 {
     let v: Value = crate::sys::read_json_or_bak(&state.data_dir.join("shortcuts.json")).unwrap_or(Value::Null);
     let map = if v["map"].is_object() { &v["map"] } else { &v };
     map[app]["appId"].as_u64().unwrap_or(0)
@@ -2119,6 +2151,12 @@ pub fn mark_installs_now(state: &State) {
                     }
                 } else if g["appName"].as_str() == Some(app) && g["installed"].is_null() {
                     g["installed"] = json!({ "accountId": acct.id, "path": i["install_path"], "version": i["version"], "size": i["install_size"], "canRunOffline": i["can_run_offline"] });
+                    changed = true;
+                } else if g["appName"].as_str() == Some(app) && g["installed"]["accountId"].as_str() == Some(acct.id.as_str()) && i["version"].is_string() && g["installed"]["version"] != i["version"] {
+                    // A finished update: the new build at once, not after the library refresh (Fortnite
+                    // showed UPDATE REQUIRED for 14 s after its update ended; user, 2026-12-17).
+                    g["installed"]["version"] = i["version"].clone();
+                    g["installed"]["size"] = i["install_size"].clone();
                     changed = true;
                 }
             }
@@ -2484,18 +2522,56 @@ pub(crate) fn refresh_library_diff(state: &State) -> Result<(Value, bool), Strin
     refresh_library_inner(state)
 }
 
+/// Epic's totals once a day, per account and game, for "last two weeks" (Epic gives totals only; user,
+/// 2026-12-16: "playtime should be with egs"): `data/playtime-history.json` =
+/// `{ accountId: { AppName: [[day, seconds], …] } }`, the last value of each day, 15 days kept.
+fn record_playtime_day(data: &std::path::Path, acct: &str, items: &[(String, u64)]) {
+    let file = data.join("playtime-history.json");
+    let mut h: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+    let day = crate::accounts::now() / 86400;
+    if !h[acct].is_object() {
+        h[acct] = json!({});
+    }
+    for (app, secs) in items {
+        let mut points: Vec<(u64, u64)> = h[acct][app.as_str()].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_u64()?, p[1].as_u64()?))).filter(|p| p.0 + 15 > day).collect();
+        points.retain(|p| p.0 != day);
+        points.push((day, *secs));
+        h[acct][app.as_str()] = json!(points.iter().map(|p| json!([p.0, p.1])).collect::<Vec<_>>());
+    }
+    let _ = crate::sys::write_atomic(&file, h.to_string());
+}
+
+/// Seconds played in the last 14 days from the daily totals: the total now less the total 14 days ago
+/// (or the oldest kept, while weener has watched for less than that).
+pub(crate) fn two_weeks(points: &[(u64, u64)], day: u64, total: u64) -> u64 {
+    let base = points.iter().filter(|p| p.0 + 14 <= day).max_by_key(|p| p.0).or_else(|| points.iter().min_by_key(|p| p.0));
+    base.map(|p| total.saturating_sub(p.1)).unwrap_or(0)
+}
+
+fn read_playtime_history(data: &std::path::Path) -> Value {
+    std::fs::read_to_string(data.join("playtime-history.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}))
+}
+
 /// Each game's Epic hours (epicPlaytime, what Steam's page shows) are the active account's,
 /// like Steam shows the signed-in account's (user, 2026-12-08); for a game the active account
 /// doesn't own, the account that has played it most. Per-account hours stay in epicPlaytimeBy.
-fn apply_active_playtime(lib: &mut Value, active: Option<&str>) {
+/// The last two weeks (epicPlaytimeTwoWeeks) come from the same account's daily totals (history).
+fn apply_active_playtime(lib: &mut Value, active: Option<&str>, history: &Value) {
+    let day = crate::accounts::now() / 86400;
     for g in lib["games"].as_array_mut().into_iter().flatten() {
         let by = g["epicPlaytimeBy"].as_object();
-        let secs = by.and_then(|b| active.and_then(|a| b.get(a)).and_then(Value::as_u64)).or_else(|| by.and_then(|b| b.values().filter_map(Value::as_u64).max()));
-        match secs {
-            Some(s) => g["epicPlaytime"] = json!(s),
+        let chosen = by.and_then(|b| active.and_then(|a| b.get(a).and_then(Value::as_u64).map(|s| (a.to_string(), s)))).or_else(|| by.and_then(|b| b.iter().filter_map(|(a, v)| Some((a.clone(), v.as_u64()?))).max_by_key(|x| x.1)));
+        match chosen {
+            Some((acct, s)) => {
+                g["epicPlaytime"] = json!(s);
+                let app = g["appName"].as_str().unwrap_or_default().to_string();
+                let points: Vec<(u64, u64)> = history[acct.as_str()][app.as_str()].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_u64()?, p[1].as_u64()?))).collect();
+                g["epicPlaytimeTwoWeeks"] = json!(two_weeks(&points, day, s));
+            }
             None => {
                 if let Some(o) = g.as_object_mut() {
                     o.remove("epicPlaytime");
+                    o.remove("epicPlaytimeTwoWeeks");
                 }
             }
         }
@@ -2510,7 +2586,7 @@ fn library_follow_active(state: &State) {
         return;
     }
     let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
-    apply_active_playtime(&mut lib, active.as_deref());
+    apply_active_playtime(&mut lib, active.as_deref(), &read_playtime_history(&state.data_dir));
     if crate::sys::write_atomic(state.library_file(), lib.to_string()).is_ok() {
         state.emit("library.changed", lib);
     }
@@ -2590,6 +2666,7 @@ fn refresh_library_inner(state: &State) -> Result<(Value, bool), String> {
         // the UI. `list` just refreshed this account's session, so its token is current.
         match epic_playtime(&cfg) {
             Ok(items) => {
+                record_playtime_day(&state.data_dir, &acct.id, &items);
                 for (app, secs) in items {
                     if let Some(entry) = games.get_mut(&app) {
                         if !entry["epicPlaytimeBy"].is_object() {
@@ -2747,7 +2824,7 @@ fn refresh_library_inner(state: &State) -> Result<(Value, bool), String> {
     }
     let mut lib = json!({ "games": games.into_values().collect::<Vec<_>>(), "updatedAt": crate::accounts::now() });
     let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
-    apply_active_playtime(&mut lib, active.as_deref());
+    apply_active_playtime(&mut lib, active.as_deref(), &read_playtime_history(&state.data_dir));
     // The sizes measured on disk before (update_disk_sizes runs after every refresh and replaces legendary's
     // manifest sizes with them): put back here, or the library would differ from the last one by every
     // installed game's size at every refresh, and "nothing changed" never be true (performance review 2026-12-15 #1).
@@ -2961,7 +3038,10 @@ fn import_from_launcher(state: &Arc<State>, apps: &[String]) {
             state.legendary.run(&cfg, &["import", app, &dir, "--with-dlcs"])
         };
         match result {
-            Ok(o) if o.ok => state.emit("launcher.import", json!({ "appName": app, "state": "done" })),
+            Ok(o) if o.ok => {
+                state.emit("launcher.import", json!({ "appName": app, "state": "done" }));
+                jobs::check_import(state, &account, app);
+            }
             Ok(o) => state.emit("launcher.import", json!({ "appName": app, "state": "error", "message": legendary::last_error(&o.stderr) })),
             Err(e) => state.emit("launcher.import", json!({ "appName": app, "state": "error", "message": e })),
         }
@@ -2983,6 +3063,7 @@ fn import_orphans(state: &Arc<State>, list: &[(String, String, Vec<String>)]) {
             Ok(o) if o.ok => {
                 log(&format!("{app}: registered again with a signed-in owner"));
                 crate::orphans::forget(&state.data_dir, app);
+                jobs::check_import(state, &account, app);
             }
             Ok(o) => log(&format!("{app}: couldn't register the kept install: {}", legendary::last_error(&o.stderr))),
             Err(e) => log(&format!("{app}: couldn't register the kept install: {e}")),
@@ -3047,6 +3128,16 @@ pub(crate) fn shortcut_playtime(vdf: &str) -> serde_json::Map<String, Value> {
 
 #[cfg(test)]
 mod playtime_tests {
+    #[test]
+    fn two_weeks_from_daily_totals() {
+        // the newest point at least 14 days old
+        assert_eq!(super::two_weeks(&[(100, 1000), (105, 1500), (110, 1800)], 115, 2000), 1000);
+        assert_eq!(super::two_weeks(&[(100, 1000), (101, 1100)], 114, 1600), 600);
+        // watched for less than two weeks: since the oldest point
+        assert_eq!(super::two_weeks(&[(110, 1800), (112, 1900)], 115, 2000), 200);
+        assert_eq!(super::two_weeks(&[], 115, 2000), 0);
+    }
+
     #[test]
     fn reads_shortcut_playtime() {
         let v = "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\t\t\t\t\"apps\"\n\t\t\t\t{\n\t\t\t\t\t\"-1881853290\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"Playtime2wks\"\t\t\"27\"\n\t\t\t\t\t\t\"Playtime\"\t\t\"27\"\n\t\t\t\t\t}\n\t\t\t\t\t\"322170\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"LastPlayed\"\t\t\"1796730716\"\n\t\t\t\t\t\t\"cloud\"\n\t\t\t\t\t\t{\n\t\t\t\t\t\t\t\"Playtime\"\t\t\"5\"\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";

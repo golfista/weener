@@ -126,6 +126,34 @@ export function showLaunchError(appId: number, code: number, details: string) {
   }, 500);
 }
 
+/**
+ * Big Picture: the game comes to the front once it's running, as Steam's own launch does (its launch
+ * handling calls SetRunningApp, which focuses the app's window, gamescope's on the Steam Deck, and Big
+ * Picture's game-running page follows). weener's own launch steps skipped it, so the game started behind
+ * Steam's page and needed Resume (user, 2026-12-16: "when i hit play on a egs game it did not focus the
+ * game, it went back to the game and i had to manually click resume", also on the Windows PC).
+ */
+function showRunningGame(appId: number) {
+  try {
+    const store = (window as any).SteamUIStore;
+    const bp = store && store.WindowStore && store.WindowStore.GamepadUIMainWindowInstance;
+    if (!bp || !bp.BrowserWindow || bp.BrowserWindow.document.visibilityState !== 'visible') return;
+    if (typeof store.SetRunningApp === 'function') store.SetRunningApp(appId);
+    if (typeof store.NavigateToRunningApp === 'function') store.NavigateToRunningApp();
+    // The game's window comes a few seconds later (Proton, a launcher handing off): raised once it can be,
+    // while Big Picture still shows the running game (not after the person went elsewhere).
+    const gameid = gameIdFor(appId);
+    for (const ms of [3000, 8000, 15000]) {
+      setTimeout(() => {
+        try {
+          const path = String(bp.m_history && bp.m_history.location ? bp.m_history.location.pathname : '');
+          if (path === '/apprunning' && runningInSteam(appId)) (window as any).SteamClient.Apps.RaiseWindowForGame(gameid);
+        } catch {}
+      }, ms);
+    }
+  } catch {}
+}
+
 function endAction(l: Launch, task: 'Completed' | 'Failed') {
   if (!l.actionId) return;
   const id = l.actionId;
@@ -230,6 +258,7 @@ function apply(list: any[]) {
     } else {
       // Running (or past it): the launch action is done; Steam shows the game as running.
       endAction(l, 'Completed');
+      if (l.phase === 'running' && before !== 'running') showRunningGame(l.appId);
     }
     if (before !== l.phase) listeners.forEach((cb) => cb());
   }

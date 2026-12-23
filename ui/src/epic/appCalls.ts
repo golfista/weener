@@ -14,6 +14,7 @@ import { wrapStores } from '../patches/properties';
 import { startCloudStatus, watchGameSessions } from './cloud';
 import { loadAchievements } from './achievements';
 import { isEpicApp } from './state';
+import { epicFolder } from './paths';
 
 interface Action {
   id: number;
@@ -142,7 +143,7 @@ export function startEpicAppCalls() {
       const f = folders.find((x) => x.nFolderIndex === folderIndex);
       if (!g || !f) return 1;
       trackEpicMove(appId);
-      await call('games.move', { appName: g.appName, appId, basePath: `${String(f.strFolderPath).replace(/[\\/]+$/, '')}\\steamapps\\epic` });
+      await call('games.move', { appName: g.appName, appId, basePath: epicFolder(String(f.strFolderPath)) });
       return 0;
     },
     moveActive: () => epicMoveActive(),

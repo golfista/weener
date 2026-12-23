@@ -72,6 +72,44 @@ export function navigate(path: string) {
  * `steam://openurl`, this never goes to the system browser.
  */
 export function openInSteamBrowser(url: string) {
+  keepEpicPagesOutOfSteamTabs();
   navigate('/browser/');
   setTimeout(() => (window as any).MainWindowBrowserManager?.LoadURL(url), 150);
 }
+
+/** Epic's sites, which no Steam tab owns. */
+const EPIC_SITE = /^https?:\/\/([a-z0-9-]+\.)*(epicgames\.com|fortnite\.com|unrealengine\.com|epicgames\.dev)([/?#:]|$)/i;
+
+/**
+ * Steam's main-window browser keeps each top tab's last page (STORE, LIBRARY, COMMUNITY, your profile):
+ * `GetTabForURL` files a page under its tab, and a page of any other site under the tab you were on
+ * ("maintain"), so an Epic page became that tab's page. After View My Profile in the Epic menu, STORE
+ * then stayed on the Epic profile (user, 2026-12-16, screenshot: "hitting view profile in the egs account
+ * switcher and then clicking store makes this happen"). Epic's pages are "ignore" (Steam's own answer for
+ * pages no tab keeps): they show in Steam's browser and every tab still goes back to its own page.
+ * Patched once on the browser manager's class; Steam's answer is kept for everything else.
+ */
+let tabsPatched = false;
+export function keepEpicPagesOutOfSteamTabs() {
+  if (tabsPatched) return;
+  try {
+    const m = (window as any).MainWindowBrowserManager;
+    const proto = m && Object.getPrototypeOf(m);
+    const orig = proto && proto.GetTabForURL;
+    if (typeof orig !== 'function') return;
+    tabsPatched = true;
+    proto.GetTabForURL = function (this: any, url: any, ...rest: any[]) {
+      try {
+        if (typeof url === 'string' && EPIC_SITE.test(url)) return 'ignore';
+      } catch {}
+      return orig.call(this, url, ...rest);
+    };
+  } catch {}
+}
+
+// At start too, once Steam's main window has its browser (it may come later, or never with Big Picture
+// only); below the declarations it reads.
+setTimeout(function patchTabsSoon(n = 0) {
+  keepEpicPagesOutOfSteamTabs();
+  if (!tabsPatched && n < 60) setTimeout(() => patchTabsSoon(n + 1), 5000);
+}, 0);

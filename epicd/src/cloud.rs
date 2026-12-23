@@ -398,11 +398,83 @@ fn transfer(legendary: &Legendary, cfg: &Path, args: &[&str]) -> Outcome {
     }
 }
 
+/// The date in a cloud save's manifest name (`…/manifests/2026.12.16-12.30.05.manifest`), Unix seconds
+/// read as UTC, as legendary names them.
+pub fn manifest_date(name: &str) -> Option<i64> {
+    let base = name.rsplit('/').next()?.strip_suffix(".manifest")?;
+    let (date, time) = base.split_once('-')?;
+    let iso = format!("{}T{}Z", date.replace('.', "-"), time.replace('.', ":"));
+    crate::rpc::iso_to_unix(&iso)
+}
+
+/// The newest cloud save of a game, straight from Epic's save service with the account's sign-in (one
+/// request; legendary's own check takes seconds to start and sign in): Ok(None) = no cloud save. Errors
+/// (no sign-in, an expired one, Epic not answering) fall back to legendary's check.
+fn cloud_newest(cfg: &Path, app: &str) -> Result<Option<i64>, String> {
+    let user: Value = std::fs::read_to_string(cfg.join("user.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("no sign-in")?;
+    let (id, token) = (user["account_id"].as_str().ok_or("no account id")?, user["access_token"].as_str().ok_or("no token")?);
+    if user["expires_at"].as_str().and_then(crate::eos::chrono_left).is_none_or(|left| left < 120) {
+        return Err("sign-in expiring".into());
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(8))).build().into();
+    let url = format!("https://datastorage-public-service-liveegs.live.use1a.on.epicgames.com/api/v1/access/egstore/savesync/{id}/{app}/manifests/");
+    let mut res = agent.get(&url).header("Authorization", &format!("bearer {token}")).call().map_err(|e| e.to_string())?;
+    let body: Value = serde_json::from_str(&res.body_mut().read_to_string().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let files = body["files"].as_object().ok_or("no file list")?;
+    Ok(files.keys().filter_map(|k| manifest_date(k)).max())
+}
+
+/// What the quick check found before legendary is asked (user, 2026-12-16: "syncing cloud takes way too
+/// long too, can you make it only sync when it detects changes?").
+#[derive(Debug, PartialEq)]
+pub enum Quick {
+    /// Neither side changed since the last sync that left them equal: nothing to do.
+    Unchanged,
+    /// Only the local saves changed and the cloud is still the last synced one: upload straight away.
+    UploadOnly,
+    /// Anything else (no record, the cloud changed, a check failed): legendary's full check.
+    Full,
+}
+
+/// The rule, from the record (`base`), the save folder's newest time now and Epic's newest cloud save
+/// (asked only when it matters). Pure, unit-tested.
+pub fn quick_rule(base: Baseline, local: Option<i64>, mode: Mode, cloud: &dyn Fn() -> Result<Option<i64>, String>) -> Quick {
+    let Baseline::At(b) = base else { return Quick::Full };
+    let Some(l) = local else { return Quick::Full };
+    let local_same = (l - b).abs() <= LOCAL_SLACK;
+    // after a session with nothing written: nothing to upload, and the cloud can wait for the next look
+    if mode == Mode::Up && local_same {
+        return Quick::Unchanged;
+    }
+    let cloud_same = matches!(cloud(), Ok(Some(c)) if (c - b).abs() <= CLOUD_SLACK);
+    match (local_same, cloud_same) {
+        (true, true) => Quick::Unchanged,
+        (false, true) if mode != Mode::Down => Quick::UploadOnly,
+        _ => Quick::Full,
+    }
+}
+
 /// Looks at one game's saves (legendary moves nothing: both skip flags) and moves them only where
 /// one side alone changed. A conflict moves nothing and is reported. `--accept-path`: legendary runs
 /// with `-y`, which skips any game whose save folder isn't set yet; this lets it set the folder it
 /// computes from the game's metadata, as the Epic launcher does.
 pub fn sync(legendary: &Legendary, cfg: &Path, data: &Path, app: &str, mode: Mode) -> Outcome {
+    // Only when something changed: the record and Epic's newest cloud save tell first (seconds saved at
+    // every launch and exit); legendary runs only to move a save or when that can't be told.
+    match quick_rule(baseline(data, app), local_newest(cfg, app), mode, &|| cloud_newest(cfg, app)) {
+        Quick::Unchanged => {
+            log(&format!("cloud saves for {app}: unchanged since the last sync"));
+            return Outcome::Done(Found::Synced);
+        }
+        Quick::UploadOnly => {
+            let o = transfer(legendary, cfg, &["sync-saves", "--skip-download", "--accept-path", app]);
+            if o == Outcome::Done(Found::Synced) {
+                store_base(data, cfg, app);
+            }
+            return o;
+        }
+        Quick::Full => {}
+    }
     let o = match run_saves(legendary, cfg, &["sync-saves", "--skip-upload", "--skip-download", "--accept-path", app]) {
         Ok(o) if o.ok => o,
         Ok(o) => return Outcome::Failed(crate::legendary::last_error(&o.stderr)),
@@ -485,6 +557,25 @@ pub fn check_async(state: Arc<State>, min_gap: u64) {
             if !quiet(&state) {
                 break;
             }
+            // The quick check first, game by game (Epic's newest cloud save and the save folder's times,
+            // a request each): only an account with a game that changed, or that can't be told that way,
+            // gets legendary's full check (user, 2026-12-16: "cloud saves should be checked like a steam
+            // game which i believe is on the background?").
+            let installed: Value = std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+            let mut full = false;
+            for app in cloud_games(&state).into_iter().filter(|a| installed.get(a).is_some()) {
+                match quick_rule(baseline(&state.data_dir, &app), local_newest(&cfg, &app), Mode::Both, &|| cloud_newest(&cfg, &app)) {
+                    Quick::Unchanged => {
+                        if record_check(&state.data_dir, &app, Found::Synced, None) {
+                            changed += 1;
+                        }
+                    }
+                    _ => full = true,
+                }
+            }
+            if !full {
+                continue;
+            }
             match state.legendary.run(&cfg, &["sync-saves", "--skip-upload", "--skip-download", "--accept-path"]) {
                 Ok(o) if o.ok => {
                     let found = parse_checks(&o.stderr);
@@ -514,6 +605,15 @@ pub fn check_async(state: Arc<State>, min_gap: u64) {
             log(&format!("cloud check: {changed} game(s) changed"));
         }
         state.emit("cloud.changed", json!({ "checking": false }));
+    });
+}
+
+/// The background check every 10 minutes, as Steam keeps its own cloud status current (the quick check
+/// makes it cheap: legendary runs only for a game whose saves changed).
+pub fn start_background(state: Arc<State>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+        check_async(state.clone(), 540);
     });
 }
 
@@ -792,5 +892,39 @@ mod tests {
         assert!(record_check(&d, "g", Found::Conflict, Some((Some(1), Some(2)))));
         assert!(!record_check(&d, "g", Found::Conflict, Some((Some(1), Some(2)))));
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod quick_tests {
+    use super::*;
+
+    #[test]
+    fn manifest_names() {
+        assert_eq!(manifest_date("acct/Sugar/manifests/1970.01.01-00.01.40.manifest"), Some(100));
+        assert_eq!(manifest_date("2026.12.16-12.30.05.manifest"), crate::rpc::iso_to_unix("2026-12-16T12:30:05Z"));
+        assert_eq!(manifest_date("acct/Sugar/data/abc.chunk"), None);
+    }
+
+    #[test]
+    fn only_when_something_changed() {
+        let b = Baseline::At(1000);
+        let cloud_same = || Ok(Some(1010));
+        let cloud_new = || Ok(Some(5000));
+        let cloud_err = || Err("offline".to_string());
+        let never = || -> Result<Option<i64>, String> { panic!("the cloud isn't asked when nothing local changed after a session") };
+        // before a session
+        assert_eq!(quick_rule(b, Some(1002), Mode::Down, &cloud_same), Quick::Unchanged);
+        assert_eq!(quick_rule(b, Some(1002), Mode::Down, &cloud_new), Quick::Full);
+        assert_eq!(quick_rule(b, Some(1002), Mode::Down, &cloud_err), Quick::Full);
+        assert_eq!(quick_rule(b, Some(3000), Mode::Down, &cloud_same), Quick::Full);
+        // after a session
+        assert_eq!(quick_rule(b, Some(1001), Mode::Up, &never), Quick::Unchanged);
+        assert_eq!(quick_rule(b, Some(3000), Mode::Up, &cloud_same), Quick::UploadOnly);
+        assert_eq!(quick_rule(b, Some(3000), Mode::Up, &cloud_new), Quick::Full);
+        // no record of an equal sync, or no local saves: legendary decides
+        assert_eq!(quick_rule(Baseline::None, Some(1000), Mode::Down, &cloud_same), Quick::Full);
+        assert_eq!(quick_rule(Baseline::Since(1000), Some(1000), Mode::Down, &cloud_same), Quick::Full);
+        assert_eq!(quick_rule(b, None, Mode::Down, &cloud_same), Quick::Full);
     }
 }

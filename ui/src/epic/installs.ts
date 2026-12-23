@@ -21,10 +21,25 @@ import { autoUpdates, nextWindowStart, pendingUpdates, startEpicUpdates } from '
 import { showLaunchError } from './launching';
 import { setThrottleSuspended, startDownloadPolicy, throttleSuspended } from './downloadPolicy';
 import { formatSize } from '../patches/storageEpic';
+import { epicFolder } from './paths';
 
 declare const SteamClient: any;
 
 const S = { WaitAppInfo: 5, ShowConfig: 7, Complete: 14, Failed: 15, None: 0 };
+
+/** Linux: Epic shortcuts Steam itself has a compatibility tool set for (epicd proton.steamMapped), checked every minute. */
+const steamMapped = new Set<number>();
+if (/Linux/i.test(navigator.userAgent) && !/Windows/i.test(navigator.userAgent)) {
+  const check = () =>
+    void call('proton.steamMapped')
+      .then((m: any) => {
+        steamMapped.clear();
+        for (const k of Object.keys(m || {})) if (epicGame(Number(k))) steamMapped.add(Number(k));
+      })
+      .catch(() => {});
+  setTimeout(check, 20000);
+  setInterval(check, 60000);
+}
 /** Steam's EAppUpdateError "Not enough free disk space" (k_EAppUpdateError_NotEnoughDiskSpace). */
 const DISK_FULL = 12;
 
@@ -80,7 +95,7 @@ async function freeSpace(f: any): Promise<number> {
 async function startInstall(appId: number, appName: string, folder: any, s?: Session) {
   // The dialog's ticks: a Start menu shortcut (Windows search) and a desktop one (epicd winapps.rs).
   const ticks = s ? { startMenu: s.menu, desktop: s.desktop } : {};
-  await call('downloads.install', { appName, appId, basePath: `${folderPath(folder)}\\steamapps\\epic`, ...ticks });
+  await call('downloads.install', { appName, appId, basePath: epicFolder(folderPath(folder)), ...ticks });
 }
 
 async function openInstallWizard(appids: number[]) {
@@ -693,6 +708,17 @@ export function startEpicInstalls() {
     const appId = appIdOfGameId(args[0]);
     const g = appId ? epicGame(appId) : undefined;
     if (!g) return false;
+    // Linux: Steam itself has a Proton set for this shortcut, so it would run weener's launcher through
+    // Proton and fail. Properties → Compatibility opens instead: weener's page takes that Proton over and
+    // sets Steam back to Default (compatTool.ts); Play works from then on.
+    if (steamMapped.has(appId)) {
+      steamMapped.delete(appId);
+      console.warn(`[weener] ${g.title}: Steam had its own compatibility tool set; opening Properties → Compatibility to take it over`);
+      try {
+        SteamClient.Apps.OpenAppSettingsDialog(appId, 'compatibility');
+      } catch {}
+      return true;
+    }
     // "Choose the Epic account when launching": ask first, then this launch again (with the
     // update check below) once the chosen account is active.
     if (askAccountOnLaunch && accountChooser && skipAskFor !== appId && accountChooser.applies(appId)) {

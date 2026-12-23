@@ -16,6 +16,47 @@ use crate::cloud::Outcome;
 use crate::legendary::{Legendary, last_error};
 use crate::log;
 
+/// Linux: Steam's folder, the game's Proton (its pick in Properties → Compatibility, else weener's) and its
+/// own prefix (`data/prefixes/<AppName>`, created).
+#[cfg(target_os = "linux")]
+fn proton_setup(data: &Path, app: &str) -> Result<(PathBuf, crate::proton::Tool, PathBuf), String> {
+    let settings: Value = crate::sys::read_json_or_bak(&data.join("gamesettings.json")).map(|s| s[app].clone()).unwrap_or(Value::Null);
+    let steam = crate::proton::steam_dir();
+    let tools = crate::proton::installed(&steam);
+    let tool = crate::proton::choose(&tools, settings["compatTool"].as_str(), settings["compatToolLabel"].as_str())
+        .ok_or("no Proton is installed.\n\nInstall Proton Experimental from Steam's library (Tools), then press Play again.")?;
+    let prefix = data.join("prefixes").join(file_name(app));
+    let _ = std::fs::create_dir_all(&prefix);
+    Ok((steam, tool, prefix))
+}
+
+/// A game's prerequisite (VC++ redistributables…): on Linux in the game's own Proton prefix, as Steam
+/// runs a Proton game's install scripts; elsewhere as before.
+fn run_prereq(pre: &crate::prereqs::Prereq, data: &Path, app: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (data, app);
+        if !pre.exe.is_file() {
+            return Err(format!("{} is missing from the game's folder", pre.exe.display()));
+        }
+        let (steam, tool, prefix) = proton_setup(data, app)?;
+        let mut argv = vec![pre.exe.to_string_lossy().into_owned()];
+        argv.extend(split_args(&pre.args));
+        let (cmd, env) = crate::proton::command(&steam, &tool, &prefix, &pre.dir, &argv);
+        let status = Command::new(&cmd[0]).args(&cmd[1..]).envs(env).current_dir(&pre.dir).status().map_err(|e| e.to_string())?;
+        // 3010/1641: done, a restart is wanted; 1638: a newer version is already installed
+        return match status.code() {
+            Some(0 | 3010 | 1641 | 1638) => Ok(()),
+            code => Err(format!("it ended with code {}", code.map(|c| c.to_string()).unwrap_or_else(|| "none".into()))),
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (data, app);
+        crate::prereqs::run(pre)
+    }
+}
+
 pub fn main(app: &str) -> i32 {
     let exe = std::env::current_exe().unwrap_or_default();
     let weener_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -189,7 +230,7 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
     let installer = game["installed"]["accountId"].as_str().ok_or_else(|| format!("{title} isn't installed yet. Press Install on its page in Steam."))?;
     // Linux: Easy Anti-Cheat games need EAC Linux v2's requirements; say which one is missing.
     crate::eac::check_before_launch(app, title)?;
-    let legendary = Legendary { exe: weener_dir.join("legendary").join("legendary.exe") };
+    let legendary = Legendary { exe: weener_dir.join("legendary").join(crate::sys::exe("legendary")) };
 
     // Play with the active Epic account (WEENER → Epic accounts) when it owns the game, so
     // switching accounts switches who's signed in; otherwise with the account that installed it.
@@ -259,13 +300,14 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
         choice_args = split_args(args);
         steps.set("starting");
     }
-    // The game's prerequisites, once, before its first launch (Steam's "Running install script").
-    #[cfg(windows)]
+    // The game's prerequisites, once, before its first launch (Steam's "Running install script"); on
+    // Linux inside the game's Proton prefix.
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some(pre) = crate::prereqs::pending(&cfg, app) {
         loop {
             steps.set_detail("prereqs", &pre.name);
             log(&format!("{title}: installing its prerequisites ({})", pre.name));
-            match crate::prereqs::run(&pre) {
+            match run_prereq(&pre, &data, app) {
                 Ok(()) => {
                     crate::prereqs::mark_installed(&cfg, app);
                     break;
@@ -303,6 +345,24 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
     // The game's own settings from Steam's Properties (launch options, Steam Cloud toggle).
     let settings: Value = crate::sys::read_json_or_bak(&data.join("gamesettings.json")).map(|s| s[app].clone()).unwrap_or(Value::Null);
     // Cloud saves, like Steam Cloud: newer saves come down before the game starts.
+    // Linux: legendary finds the save folder inside the game's Proton prefix (proton.rs)
+    #[cfg(target_os = "linux")]
+    if let Ok((steam, tool, prefix)) = proton_setup(&data, app) {
+        // The first launch on this PC: Proton makes the prefix before anything else, so legendary knows
+        // where the save folder is and the cloud save comes down before the game starts (without it, the
+        // game started fresh and its first saves conflicted with the cloud's; Astro Duel 2, 2026-12-16).
+        if !prefix.join("pfx").join("drive_c").is_dir() {
+            log(&format!("{title}: making its Proton prefix ({})", tool.display));
+            let game_dir = PathBuf::from(game["installed"]["path"].as_str().unwrap_or("."));
+            let (cmd, env) = crate::proton::command(&steam, &tool, &prefix, &game_dir, &["cmd.exe".to_string(), "/c".to_string(), "exit".to_string()]);
+            match Command::new(&cmd[0]).args(&cmd[1..]).envs(env).current_dir(&game_dir).status() {
+                Ok(_) if prefix.join("pfx").join("drive_c").is_dir() => {}
+                Ok(s) => log(&format!("{title}: the prefix wasn't made ({s})")),
+                Err(e) => log(&format!("{title}: the prefix wasn't made ({e})")),
+            }
+        }
+        crate::proton::set_wine_prefix(&cfg, app, &prefix.join("pfx"));
+    }
     let cloud = game["cloudSaves"].as_bool().unwrap_or(false) && settings["cloudSync"].as_bool() != Some(false);
     if cloud {
         steps.set("syncing");
@@ -363,6 +423,10 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
     let mut largs = vec!["launch", app, "--json"];
     if current {
         largs.push("--skip-version-check");
+    }
+    // Linux: legendary would put plain `wine` in front; weener runs the game through Proton (proton.rs).
+    if cfg!(target_os = "linux") {
+        largs.push("--no-wine");
     }
     let out = legendary.run(&cfg, &largs)?;
     if !out.ok {
@@ -429,8 +493,21 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
         log("couldn't track the game session; falling back to waiting for the first process only");
     }
 
+    // Linux and the Steam Deck: the Windows game through Proton, as Steam runs one (proton.rs).
+    #[cfg(target_os = "linux")]
+    let (argv, proton_env) = {
+        let (steam, tool, prefix) = proton_setup(&data, app).map_err(|e| format!("Couldn't start {title}: {e}"))?;
+        log(&format!("{title}: running through {} ({})", tool.display, tool.name));
+        let game_dir = PathBuf::from(p["game_directory"].as_str().unwrap_or("."));
+        crate::proton::command(&steam, &tool, &prefix, &game_dir, &argv)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let proton_env: Vec<(String, String)> = Vec::new();
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(&cwd);
+    for (k, v) in &proton_env {
+        cmd.env(k, v);
+    }
     if let Some(env) = p["environment"].as_object() {
         for (k, v) in env {
             if let Some(v) = v.as_str() {

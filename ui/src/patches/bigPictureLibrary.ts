@@ -144,6 +144,48 @@ function tabWithEpic(tab: any, create: (t: any, p: any, k?: any) => any): any {
 }
 
 const TAB_ID = 'WeenerEpicGames';
+
+/** TabMaster (the Decky plugin that arranges the library's tabs) is loaded: it builds the tab list
+ *  itself, and weener's tab is one of TabMaster's (tabmaster.rs), not added here (no second one). */
+function tabMasterLoaded(): boolean {
+  try {
+    const l = (window as any).DeckyPluginLoader;
+    return !!(l && Array.isArray(l.plugins) && l.plugins.some((p: any) => p && p.name === 'TabMaster'));
+  } catch {
+    return false;
+  }
+}
+
+/** Steam on Linux (the Steam Deck): TabMaster lives there. */
+const onLinux = /Linux/i.test(navigator.userAgent) && !/Windows/i.test(navigator.userAgent);
+
+/**
+ * TabMaster's "Epic Games" tab (user, 2026-12-16: "it also needs to add tabs in the library with that
+ * plugin that adds tabs", "Both"): once per Steam account, written while TabMaster isn't running (it
+ * keeps its own copy while it runs); shows when TabMaster next loads. Tried until weener's collection
+ * exists.
+ */
+let tabMasterAsked = false;
+export function ensureTabMasterTab(tries = 0) {
+  if (!onLinux || tabMasterAsked || tries > 20) return;
+  const id = epicCollectionId();
+  let acct = '';
+  try {
+    acct = String(BigInt((window as any).App.m_CurrentUser.strSteamID) - 76561197960265728n);
+  } catch {}
+  if (!id || !acct || acct === '0') {
+    setTimeout(() => ensureTabMasterTab(tries + 1), 30000);
+    return;
+  }
+  const running = tabMasterLoaded();
+  void call('tabmaster.ensure', { steamAccount: acct, collectionId: id, title: t('library.bp_tab'), running })
+    .then((r: any) => {
+      // while TabMaster runs, asked again at the next start (when it may not have loaded yet)
+      if (r && r.reason !== 'running') tabMasterAsked = true;
+      if (r && r.added) console.log('[weener] TabMaster: Epic Games tab added; it shows when TabMaster next loads');
+    })
+    .catch(() => {});
+}
 // Steam keeps the chosen tab in the library route and only accepts its own tab ids (others
 // fall back to All Games), so weener remembers when its tab is chosen through Steam's own
 // onShowTab (click, L1/R1) and shows it as active until another tab is chosen.
@@ -164,6 +206,8 @@ export const bigPictureLibraryPatch: JsxPatch = {
     const collection = id && store && typeof store.GetCollection === 'function' ? store.GetCollection(id) : null;
     if (!collection) return;
     const count = () => (collection.visibleApps ? collection.visibleApps.length : 0);
+    // with TabMaster, its own "Epic Games" tab (tabmaster.rs) takes this one's place
+    const own = !tabMasterLoaded();
     const tab = {
       id: TAB_ID,
       title: t('library.bp_tab'),
@@ -199,7 +243,7 @@ export const bigPictureLibraryPatch: JsxPatch = {
     };
     return create(
       type,
-      { ...props, tabs: [...tabs.slice(0, i).map(withEpic), ns, tab, ...tabs.slice(i + 1).map(withEpic)], activeTab: epicTabChosen ? TAB_ID : props.activeTab, onShowTab },
+      { ...props, tabs: [...tabs.slice(0, i).map(withEpic), ns, ...(own ? [tab] : []), ...tabs.slice(i + 1).map(withEpic)], activeTab: own && epicTabChosen ? TAB_ID : props.activeTab, onShowTab },
       key,
     );
   },

@@ -5,6 +5,45 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.5-alpha, 22 december 2026
+
+### installs and updates
+- **imported games are checked**: a game brought in from the epic games launcher, found in a library folder or kept from
+  before now has its files checked right after (validating in downloads), like steam does; damaged or old files download
+  again. games an earlier weener imported without a check are checked once, about a minute after steam starts, so you may
+  see validating after this update. fortnite saying "pak is invalid" can come from this: until you have this version, use
+  steam's "verify integrity of game files".
+- **fortnite updates**: its lego add-on no longer patches files fortnite's own update had just written, which damaged them
+  and made weener download them again.
+- updates of an imported game no longer read the whole game again every time.
+- a finished update shows play right away instead of "update required" for a few seconds.
+
+### cloud saves
+- much quicker: weener only syncs when something changed, on your pc or in epic's cloud, and checks in the background
+  like steam.
+- big picture shows the cloud status with its icon on epic games.
+
+### play time and last played
+- play time is epic's own total, so it counts every pc.
+- last played follows you across your pcs, in recent games and in big picture's home too.
+
+### big picture
+- an epic game comes to the front when it starts, instead of staying behind steam until you press resume.
+- the account pills can be reached with the d-pad, and settings rows with several buttons fit small screens.
+- the setup guide fits small screens, and signing in to epic takes you back to where you were.
+
+### also new
+- **feedback**: steam settings → weener has a feedback row under updates: write what's wrong and, if you want, attach
+  weener's and steam's logs and screenshots.
+- import games from heroic and legendary too, in place.
+
+### fixes
+- no more sound from pages weener opens in the background (game trailers playing out of nowhere while it claimed free
+  games).
+- opening an epic profile and then the store no longer leaves epic's page in the store tab.
+
+---
+
 ## 0.12.4-alpha, 16 december 2026
 
 ### your epic games on all your pcs, like steam games

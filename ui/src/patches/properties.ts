@@ -50,6 +50,10 @@ function folderIndexFor(path: string): number {
 
 const PATCH_ID = 'epic-properties';
 const KEEP = ['/general', '/updates', '/localfiles', '/dlc', '/controller', '/gamerecording', '/customization'];
+// Linux and the Steam Deck: Compatibility too, where the game's Proton is picked (weener keeps the pick;
+// compatTool.ts; user, 2026-12-16: "keep Steam's own Compatibility page, but for Epic games weener takes
+// over what it does")
+if (/Linux/i.test(navigator.userAgent) && !/Windows/i.test(navigator.userAgent)) KEEP.push('/compatibility');
 
 /** The app whose properties are being built right now (only during Steam's render call). */
 let scope: number | null = null;
@@ -268,17 +272,44 @@ function scopedComponent(steamComponent: any): Function {
 }
 const plainFunction = (t: any) => typeof t === 'function' && !(t.prototype && t.prototype.isReactComponent);
 
-/** Steam's play-bar cloud status hides itself for shortcuts (reads the store): render it scoped. */
-const isCloudStat = new WeakMap<Function, boolean>();
+/** A component's own function: a plain one, or the one inside Steam's observer/memo wrapper. */
+function innerFunction(type: any): Function | null {
+  if (plainFunction(type)) return type;
+  if (type && typeof type === 'object' && plainFunction(type.type)) return type.type;
+  return null;
+}
+
+/**
+ * Steam's play-bar cloud status hides itself for shortcuts (reads the store): render it scoped. The
+ * desktop's ("Cloud Status") and Big Picture's ("Steam Cloud: Up to date" with its icon under the game's
+ * name; user, 2026-12-16: "in big picture it does not show cloud status with icons like an actual steam game").
+ */
+const isCloudStat = new WeakMap<object, boolean>();
 function cloudStatComponent(type: any): boolean {
-  if (!plainFunction(type)) return false;
+  const f = innerFunction(type);
+  if (!f) return false;
   let v = isCloudStat.get(type);
   if (v === undefined) {
-    const src = String(type);
-    v = src.includes('#AppDetails_SectionTitle_CloudStatus') && src.includes('BIsModOrShortcut');
+    const src = String(f);
+    v = src.includes('BIsModOrShortcut') && (src.includes('#AppDetails_SectionTitle_CloudStatus') || (src.includes('#AppProperties_SteamCloudSection') && src.includes('CloudStatusRow')));
     isCloudStat.set(type, v);
   }
   return v;
+}
+
+/** Big Picture's app header, which draws the "Steam Cloud: Up to date" row itself and leaves it out when
+ *  `GetAppOverviewByAppID(id).BIsModOrShortcut()` (read on the Steam Deck, 2026-12-16): the MobX observer
+ *  with { parentComponent, setSections, overview, details, … }, in Big Picture's window. Drawn scoped, a
+ *  lookup of the game gets the game view; its own `overview` prop stays the shortcut's. */
+function bigPictureCloudRow(type: any, props: any): boolean {
+  if (!type || typeof type !== 'object' || !plainFunction(type.type)) return false;
+  if (!('setSections' in props && 'parentComponent' in props && 'overview' in props && 'details' in props)) return false;
+  try {
+    const bp = (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance;
+    return !!bp && bp.BrowserWindow && bp.BrowserWindow.document.visibilityState === 'visible';
+  } catch {
+    return false;
+  }
 }
 
 /** The first text inside an element (for recognising Steam's rows by their localized label). */
@@ -356,12 +387,16 @@ export const propertiesPatch: JsxPatch = {
     }
     // Page components: Epic details, and (inside the dialog) rendered in the scope too.
     if (props.details && typeof props.details === 'object' && isEpicApp(props.details.unAppID)) {
-      const inDialog = (scope !== null && plainFunction(type)) || cloudStatComponent(type);
+      const bpRow = bigPictureCloudRow(type, props);
+      const inDialog = (scope !== null && plainFunction(type)) || cloudStatComponent(type) || bpRow;
       if (props.details[DETAILS] && !inDialog) return;
       const next = { ...props, details: epicDetails(props.details) };
       // The play bar's cloud status redraws when a check or sync ends (Out of sync → Up to date).
       // (a fresh props object each time: with the same one React skips the redraw)
-      if (cloudStatComponent(type)) return create(JobAware, { render: () => create(scopedComponent(type), { ...next }) }, key);
+      if (cloudStatComponent(type)) return create(JobAware, { render: () => create(scopedComponent(innerFunction(type)), { ...next }) }, key);
+      // Big Picture's "Steam Cloud: Up to date" row is a MobX observer (its code isn't readable through
+      // the wrapper): known by its props, { details, onFocus } only, and drawn scoped like the desktop's.
+      if (bpRow) return create(JobAware, { render: () => create(scopedComponent(type.type), { ...next }) }, key);
       return create(inDialog ? scopedComponent(type) : type, next, key);
     }
     if ('appId' in props && isEpicApp(Number(props.appId)) && propertiesComponent(type)) {

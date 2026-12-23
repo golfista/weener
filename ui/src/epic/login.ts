@@ -34,6 +34,37 @@ export function onLoginStatus(cb: () => void): () => void {
 /** Opens Epic's login in Steam's browser. \`add\`: sign in a different account. */
 /** Starts Epic's sign-in; `open` shows its page (Steam's desktop browser, or Big Picture's web view). */
 let openedInBigPicture = false;
+/** Big Picture's screen when its sign-in page opened (Home, the library, Settings…): where it goes back to. */
+let bigPictureReturn: string | null = null;
+
+function bigPictureWindow(): any {
+  try {
+    return (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Leaves Big Picture's browser for the screen the sign-in started from. Back alone wasn't enough:
+ * Epic's sign-in loads several pages in that browser, and back only stepped to the one before, so
+ * the browser stayed up behind the guide (Steam Deck, user 2026-12-16: "after signing in, browser
+ * stays on the background instead of closing, it should close and go back to where it was, for
+ * example home"). Big Picture keeps the screens it came through (m_arrBackstack):
+ * NavigateBackToRoute goes straight back to that one.
+ */
+function leaveBigPictureSignIn() {
+  const bp = bigPictureWindow();
+  const to = bigPictureReturn;
+  bigPictureReturn = null;
+  if (!bp) return;
+  try {
+    if (to && typeof bp.NavigateBackToRoute === 'function') return void bp.NavigateBackToRoute(to);
+  } catch {}
+  try {
+    if (typeof bp.NavigateBack === 'function') bp.NavigateBack();
+  } catch {}
+}
 /** The Steam window the sign-in was started from (Settings, the guide, …), brought back after it. */
 let returnTo: any = null;
 
@@ -111,6 +142,16 @@ export function startEpicSignIn(add: boolean, open: (url: string) => void = open
   adding = add;
   addFromGuide = !!opts.guide;
   openedInBigPicture = open !== openInSteamBrowser;
+  if (openedInBigPicture) {
+    try {
+      const bp = bigPictureWindow();
+      const level = bp && Array.isArray(bp.m_arrBackstack) ? bp.m_arrBackstack[bp.m_currentBackstackLevel] : null;
+      const path = bp && bp.m_history && bp.m_history.location ? String(bp.m_history.location.pathname || '') : '';
+      bigPictureReturn = typeof level === 'string' && level ? level : path || null;
+    } catch {
+      bigPictureReturn = null;
+    }
+  }
   reportBrowserUrl();
   // Epic's page opens in Steam's main window: it comes to the front, and the window the person
   // clicked in comes back when the sign-in ends (user, 2026-12-09).
@@ -185,10 +226,7 @@ on('accounts.login', (s: LoginStatus) => {
     // to where the sign-in started.
     if (openedInBigPicture) {
       openedInBigPicture = false;
-      try {
-        const bp = (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance;
-        if (bp && typeof bp.NavigateBack === 'function') bp.NavigateBack();
-      } catch {}
+      leaveBigPictureSignIn();
       return;
     }
     // Back to the library (weener's settings are a page of Steam's Settings window, which stays

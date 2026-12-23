@@ -24,6 +24,7 @@ import { inBigPicture } from '../epic/accountChooser';
 import { settingsParts } from '../steam/settingsParts';
 import { Group, TextInput } from '../steam/controls';
 import { t, tn, steamText, formatNumber } from '../i18n';
+import { epicFolder } from '../epic/paths';
 
 /** Steam's own text (translated by Steam), or weener's English when Steam's table isn't there. */
 function steamOr(token: string, fallback: string): string {
@@ -85,6 +86,8 @@ interface LauncherGame {
   installSize?: number;
   /** Already in Steam's library (weener knows the install, wherever it is). */
   imported?: boolean;
+  /** Where it was found: "Epic Games Launcher", "Heroic", "Epic Games Launcher (Proton)"… (thirdparty.rs) */
+  source?: string;
 }
 interface Folder {
   path: string;
@@ -164,6 +167,15 @@ function size(n?: number): string {
   return gb >= 1 ? `${formatNumber(gb, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} GB` : `${formatNumber(Math.max(1, Math.round(n / 1024 ** 2)))} MB`;
 }
 const drive = (p: string) => (p || '').slice(0, 2).toUpperCase();
+/** Steam on Linux (the Steam Deck): paths with /, no Windows launcher to look for. */
+const onLinux = /Linux/i.test(navigator.userAgent) && !/Windows/i.test(navigator.userAgent);
+/** The Steam library on the same drive as a folder (Windows: the drive letter; Linux: the library folder
+ *  the game is under, else none). */
+const sameDrive = (f: Folder, loc: string) => (loc.startsWith('/') ? loc.startsWith(f.path.replace(/\/+$/, '') + '/') : drive(f.path) === drive(loc));
+/** The import choice "keep it where it is": imported in place, not moved (a game another launcher
+ *  installed defaults to it, so Heroic and the others keep working; user, 2026-12-16). */
+const HERE = '@here';
+const fromOtherLauncher = (g: LauncherGame) => !!g.source && g.source !== 'Epic Games Launcher';
 /** A page in Big Picture's own browser (the desktop window can't be seen there). */
 function openInBigPictureWeb(url: string) {
   try {
@@ -194,7 +206,7 @@ function Shot(props: { src?: string; caption: string }) {
       <div style={{ borderRadius: 4, overflow: 'hidden', background: '#1a1e24', aspectRatio: '760 / 410', boxShadow: '0 2px 6px rgba(0,0,0,0.5)' }}>
         {props.src ? <img src={props.src} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} /> : null}
       </div>
-      <div style={{ fontSize: 13, color: '#8b929a', marginTop: 6 }}>{props.caption}</div>
+      <div style={{ fontSize: guideShort ? 12 : 13, lineHeight: guideShort ? 1.35 : undefined, color: '#8b929a', marginTop: guideShort ? 4 : 6 }}>{props.caption}</div>
     </div>
   );
 }
@@ -205,11 +217,11 @@ function Welcome() {
     if (!guideImages) void call('guide.images').then((r: any) => setImgs((guideImages = r))).catch(() => {});
   }, []);
   return (
-    <div style={{ ...txt, fontSize: 16 }}>
-      <p style={{ marginTop: 4 }}>{t('onboarding.welcome.intro')}</p>
-      <p style={{ color: '#8b929a' }}>{t('onboarding.welcome.aside')}</p>
+    <div style={{ ...txt, fontSize: guideShort ? 13 : 16, lineHeight: guideShort ? 1.4 : txt.lineHeight }}>
+      <p style={guideShort ? { margin: '2px 0 6px' } : { marginTop: 4 }}>{t('onboarding.welcome.intro')}</p>
+      <p style={{ color: '#8b929a', ...(guideShort ? { margin: '0 0 6px' } : {}) }}>{t('onboarding.welcome.aside')}</p>
       {/* What it looks like (user, 2026-12-09: "can these show screenshots"). */}
-      <div style={{ display: 'flex', gap: 14, marginTop: 14 }}>
+      <div style={{ display: 'flex', gap: guideShort ? 12 : 14, marginTop: guideShort ? 8 : 14, ...(guideShort ? { maxWidth: 400 } : {}) }}>
         <Shot src={imgs ? imgs.fortnite : undefined} caption={t('onboarding.welcome.captionFortnite')} />
         <Shot src={imgs ? imgs.game : undefined} caption={t('onboarding.welcome.captionGame')} />
       </div>
@@ -275,14 +287,29 @@ function LauncherStatus(props: { launcher: any; games: number; onChanged: () => 
   );
 }
 
+/** What was found besides this PC's Epic Games Launcher: one line per launcher with its games. */
+function OtherLaunchers(props: { others: Array<{ name: string; games: number }> }) {
+  if (!props.others.length) return null;
+  return (
+    <div style={{ background: 'rgba(0,0,0,0.18)', borderRadius: 3, padding: '8px 12px', margin: '6px 0 8px' }}>
+      {props.others.map((o) => (
+        <div key={o.name} style={{ color: '#ffffff', fontSize: 15 }}>
+          {o.name} <span style={{ color: '#59bf40', fontSize: 13, marginLeft: 6 }}>{tn('onboarding.launcher.gamesFound', o.games)}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function LauncherImport() {
   const [games, setGames] = useState<LauncherGame[] | null>(null);
   const [launcher, setLauncher] = useState<any>(null);
+  const [others, setOthers] = useState<Array<{ name: string; games: number }>>([]);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [, bump] = useState(0);
   const scan = () =>
     call('launcher.scan')
-      .then((r: any) => (setLauncher(r.launcher || null), setGames(r.games || [])))
+      .then((r: any) => (setLauncher(r.launcher || null), setOthers(Array.isArray(r.others) ? r.others : []), setGames(r.games || [])))
       .catch(() => setGames([]));
   useEffect(() => {
     void libraryFolders().then(setFolders);
@@ -292,21 +319,30 @@ function LauncherImport() {
     if (!games || !folders.length || choices.launcherTouched) return;
     // Default: the Steam library on the same drive (a rename, nothing copied), else Steam's default.
     for (const g of games) {
-      const same = folders.find((f) => drive(f.path) === drive(g.installLocation));
+      const same = folders.find((f) => sameDrive(f, g.installLocation));
       const def = folders.find((f) => f.isDefault) || folders[0];
+      if (!choices.importGames.has(g.appName) && fromOtherLauncher(g)) choices.importGames.set(g.appName, g.imported ? '' : HERE);
       // Already imported (user, 2026-12-09: "detect if they have already been imported"): left
       // as it is unless the person ticks it to move it into a Steam library.
       if (!choices.importGames.has(g.appName)) choices.importGames.set(g.appName, g.imported ? '' : (same || def).path);
     }
     bump((n) => n + 1);
   }, [games, folders]);
-  if (!games) return <div style={txt}>{t('onboarding.launcher.looking')}</div>;
-  const status = <LauncherStatus launcher={launcher} games={games.length} onChanged={() => void scan()} />;
+  if (!games) return <div style={txt}>{t(onLinux ? 'onboarding.launcher.lookingLinux' : 'onboarding.launcher.looking')}</div>;
+  // Linux: no Windows launcher to look for; the launchers found (Heroic, Proton's…) instead
+  const status = onLinux ? (
+    <OtherLaunchers others={others} />
+  ) : (
+    <div>
+      <LauncherStatus launcher={launcher} games={games.filter((g) => !fromOtherLauncher(g)).length} onChanged={() => void scan()} />
+      <OtherLaunchers others={others} />
+    </div>
+  );
   if (!games.length)
     return (
       <div style={txt}>
         {status}
-        <div>{launcher && launcher.found ? t('onboarding.launcher.noneFinished') : t('onboarding.launcher.nothing')}</div>
+        <div>{onLinux ? t('onboarding.launcher.noneLinux') : launcher && launcher.found ? t('onboarding.launcher.noneFinished') : t('onboarding.launcher.nothing')}</div>
       </div>
     );
   const inSteam = (g: LauncherGame) => /[\\/]steamapps[\\/]epic[\\/]/i.test(g.installLocation);
@@ -324,28 +360,34 @@ function LauncherImport() {
       <Group style={{ maxHeight: guideInBigPicture ? 'none' : 220, overflowY: guideInBigPicture ? 'visible' : 'auto', margin: '6px 0 10px' }}>
         {games.map((g) => (
           <Group row key={g.appName} style={{ ...row, gap: 12 }}>
-            <Tick checked={!!choices.importGames.get(g.appName)} disabled={g.imported && inSteam(g)} label="" onChange={(v) => set(g.appName, v ? (folders.find((f) => drive(f.path) === drive(g.installLocation)) || folders[0]).path : '')} />
+            <Tick checked={!!choices.importGames.get(g.appName)} disabled={g.imported && inSteam(g)} label="" onChange={(v) => set(g.appName, v ? (fromOtherLauncher(g) ? HERE : (folders.find((f) => sameDrive(f, g.installLocation)) || folders[0]).path) : '')} />
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ color: '#ffffff', fontSize: 15 }}>{g.title}</div>
               <div style={{ fontSize: 12, color: '#8b929a' }}>
                 {g.imported ? <span style={{ color: '#a1cd44' }}>{inSteam(g) ? t('onboarding.launcher.alreadyInSteam') : t('onboarding.launcher.alreadyInSteamMove')} · </span> : null}
+                {fromOtherLauncher(g) ? `${g.source} · ` : ''}
                 {g.installLocation} {size(g.installSize) && `· ${size(g.installSize)}`}
               </div>
             </div>
             <div style={{ width: 300, flex: 'none' }}>
-              <Pick disabled={!choices.importGames.get(g.appName)} value={choices.importGames.get(g.appName) || (folders.find((f) => drive(f.path) === drive(g.installLocation)) || folders[0] || { path: '' }).path} options={folders.map((f) => ({ data: f.path, label: t('onboarding.launcher.folder', { label: f.label, drive: drive(f.path), size: size(f.free) }) + (f.isDefault ? ' ★' : '') }))} onChange={(v) => set(g.appName, v)} />
+              <Pick disabled={!choices.importGames.get(g.appName)} value={choices.importGames.get(g.appName) || (fromOtherLauncher(g) ? HERE : (folders.find((f) => sameDrive(f, g.installLocation)) || folders[0] || { path: '' }).path)} options={[{ data: HERE, label: t('onboarding.launcher.keepHere') }, ...folders.map((f) => ({ data: f.path, label: t('onboarding.launcher.folder', { label: f.label, drive: onLinux ? f.path : drive(f.path), size: size(f.free) }) + (f.isDefault ? ' ★' : '') }))]} onChange={(v) => set(g.appName, v)} />
             </div>
           </Group>
         ))}
       </Group>
-      <Tick checked={choices.closeLauncher} label={t('onboarding.launcher.removeStartup')} onChange={(v) => ((choices.closeLauncher = v), bump((n) => n + 1))} />
-      <div style={{ fontSize: 12, color: '#8b929a' }}>{t('onboarding.launcher.closedNote')}</div>
+      {onLinux ? null : <Tick checked={choices.closeLauncher} label={t('onboarding.launcher.removeStartup')} onChange={(v) => ((choices.closeLauncher = v), bump((n) => n + 1))} />}
+      <div style={{ fontSize: 12, color: '#8b929a' }}>{onLinux ? t('onboarding.launcher.inPlaceNote') : t('onboarding.launcher.closedNote')}</div>
+      {!onLinux && games.some(fromOtherLauncher) ? <div style={{ fontSize: 12, color: '#8b929a' }}>{t('onboarding.launcher.inPlaceNote')}</div> : null}
     </div>
   );
 }
 
 /** The guide shows in Big Picture's window (set when it opens). */
 let guideInBigPicture = false;
+/** Big Picture on a short screen (the Steam Deck's 800 px): smaller pictures and pages, so the guide
+ *  and its buttons fit between Big Picture's header and footer (user, 2026-12-16, Deck screenshots:
+ *  "onboarding ui does not fit in the deck's screen"). */
+let guideShort = false;
 function bigPictureWindow(): Window | undefined {
   try {
     return (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance.BrowserWindow || undefined;
@@ -686,7 +728,7 @@ function Finished() {
   }, []);
   if (allSet)
     return (
-      <div style={{ ...txt, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center', minHeight: 380 }}>
+      <div style={{ ...txt, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', textAlign: 'center', minHeight: guideShort ? 240 : 380 }}>
         <svg viewBox="0 0 64 64" width="84" height="84" role="img" aria-label={t('onboarding.finished.doneLabel')}>
           <circle cx="32" cy="32" r="30" fill="#1a9fff" />
           <path d="M19 33.5l9 9 17-19" stroke="#fff" strokeWidth="5" fill="none" strokeLinecap="round" strokeLinejoin="round" />
@@ -742,9 +784,10 @@ async function finishUp(add: (l: string) => void, started: (total: number) => vo
   add(tn('onboarding.finished.importingFromLauncher', games.length));
   started(games.length);
   const r: any = await call('launcher.migrate', {
-    games: games.map(([appName, lib]) => ({ appName, appId: byName.get(appName) || 0, base: lib.replace(/\\+$/, '') + '\\steamapps\\epic' })),
-    closeLauncher: choices.closeLauncher,
-    removeStartup: choices.closeLauncher,
+    // "Keep it where it is": imported in place (no base, nothing moved)
+    games: games.map(([appName, lib]) => ({ appName, appId: byName.get(appName) || 0, base: lib === HERE ? '' : epicFolder(lib) })),
+    closeLauncher: choices.closeLauncher && !onLinux,
+    removeStartup: choices.closeLauncher && !onLinux,
   }).catch((e: any) => add(t('onboarding.finished.couldntImport', { message: String((e && e.message) || e) })));
   // no Epic account yet: epicd keeps the import and it runs after the first sign-in
   if (r && r.waiting) add(t('onboarding.finished.waitingForSignIn'));
@@ -779,7 +822,7 @@ function watchPendingImport() {
 /** The guide's pages; `id` is what Skip remembers, the texts are read when the page is drawn. */
 const META: Array<{ id: string; title: () => string; description?: () => string; body: () => any }> = [
   { id: 'welcome', title: () => t('onboarding.welcome.title'), body: () => <Welcome /> },
-  { id: IMPORT_PAGE, title: () => t('onboarding.launcher.title'), description: () => t('onboarding.launcher.description'), body: () => <LauncherImport /> },
+  { id: IMPORT_PAGE, title: () => t(onLinux ? 'onboarding.launcher.titleLinux' : 'onboarding.launcher.title'), description: () => t(onLinux ? 'onboarding.launcher.descriptionLinux' : 'onboarding.launcher.description'), body: () => <LauncherImport /> },
   { id: 'accounts', title: () => t('onboarding.accounts.title'), description: () => t('onboarding.accounts.description'), body: () => <Accounts /> },
   { id: 'steamStatus', title: () => t('onboarding.steamStatus.title'), description: () => t('onboarding.steamStatus.description'), body: () => <SteamStatus /> },
   { id: CREATOR_PAGE, title: () => t('onboarding.creator.title'), body: () => <Creator /> },
@@ -798,6 +841,11 @@ function Guide(props: { closeModal?: () => void }) {
   // order stays (Next, Skip, Back/Close, like its own dialogs), and Back (Close on the first page)
   // is the cancel button, the one B presses: B goes back, as everywhere in Big Picture.
   const [root, setRoot] = useState<any>(null);
+  // Big Picture: the page's height is capped to what's left of the screen once Big Picture's header,
+  // footer and the dialog's own title and buttons are counted; a taller page scrolls inside (focus
+  // moving to a control scrolls it into view). Big Picture's modal grows with its content and went
+  // past the Deck's screen, buttons and all.
+  const [bodyMax, setBodyMax] = useState(0);
   const backText = steamOr('#Button_Prev', 'Back');
   const closeText = steamOr('#Generic_Close', 'Close');
   const bp = guideInBigPicture;
@@ -818,6 +866,40 @@ function Guide(props: { closeModal?: () => void }) {
         }
       }
     } catch {}
+  }, [p, root]);
+  useEffect(() => {
+    if (!bp || !root) return;
+    const win = root.ownerDocument && root.ownerDocument.defaultView;
+    if (!win) return;
+    const fit = () => {
+      try {
+        // Steam's modal area (the first scrolling box around the dialog: between Big Picture's header
+        // and footer) and the dialog in it; the dialog's title, padding and buttons are what's left
+        // once this page is taken out. Big Picture's units are the window's CSS pixels (the Deck's
+        // 1280×800 screen is 854×534 at 1.5×), so everything is measured, nothing assumed.
+        let area: any = root.parentElement;
+        let box: any = root;
+        for (let i = 0; area && i < 16; i++) {
+          const oy = win.getComputedStyle(area).overflowY;
+          if (oy === 'auto' || oy === 'scroll') break;
+          box = area;
+          area = area.parentElement;
+        }
+        // (the area's padding and the dialog's margins: what the area holds besides the dialog)
+        const px = (v: string) => parseFloat(v) || 0;
+        const as = area ? win.getComputedStyle(area) : null;
+        const bs = win.getComputedStyle(box);
+        const extra = as ? px(as.paddingTop) + px(as.paddingBottom) + px(bs.marginTop) + px(bs.marginBottom) : 0;
+        const room = area ? area.clientHeight - extra - 2 : win.innerHeight - 100;
+        const chrome = box.getBoundingClientRect().height - root.getBoundingClientRect().height;
+        const max = Math.max(160, Math.floor(room - chrome));
+        setBodyMax((old: number) => (Math.abs(old - max) > 2 ? max : old));
+      } catch {}
+    };
+    fit();
+    const t2 = win.setTimeout(fit, 300);
+    win.addEventListener('resize', fit);
+    return () => (win.clearTimeout(t2), win.removeEventListener('resize', fit));
   }, [p, root]);
   useEffect(() => {
     if (bp) return;
@@ -860,11 +942,11 @@ function Guide(props: { closeModal?: () => void }) {
           onCancel: last ? close : () => (skipped.add(m.id), setP(p + 1)),
         }),
     children: (
-      <div key={p} ref={(el: any) => el && el !== root && setRoot(el)}>
+      <div key={p} ref={(el: any) => el && el !== root && setRoot(el)} style={bp && bodyMax ? { maxHeight: bodyMax, overflowY: 'auto', overflowX: 'hidden' } : undefined}>
         {m.body()}
         {/* The version, bottom left, level with Steam's buttons (user, 2026-12-09). Big Picture's
             modal isn't the whole window: there it ends the page instead. */}
-        <div style={bp ? { fontSize: 13, color: '#8b929a', marginTop: 16 } : { position: 'fixed', left: 36, bottom: 30, fontSize: 12, color: '#8b929a', pointerEvents: 'none' }}>weener {VERSION_LABEL}</div>
+        <div style={bp ? { fontSize: guideShort ? 12 : 13, color: '#8b929a', marginTop: guideShort ? 8 : 16 } : { position: 'fixed', left: 36, bottom: 30, fontSize: 12, color: '#8b929a', pointerEvents: 'none' }}>weener {VERSION_LABEL}</div>
       </div>
     ),
   });
@@ -891,6 +973,7 @@ export function openGuide(fromStart = false): boolean {
   if (fromStart) page = 0;
   opening = true;
   guideInBigPicture = bp;
+  guideShort = bp && (w.innerHeight || 1000) < 900;
   watchGuideSignIn();
   // In Big Picture: a modal in Big Picture's own window (the desktop window can't be seen there).
   const opts = bp ? { strTitle: 'weener', fnOnClose: () => (open = null) } : { strTitle: 'weener', bForcePopOut: true, popupWidth: 760, popupHeight: 620, fnOnClose: () => (open = null) };

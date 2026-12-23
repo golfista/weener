@@ -18,7 +18,7 @@ import { epicdMessage } from '../epicdText';
 import { loginStatus, onLoginStatus, startEpicSignIn } from '../epic/login';
 import { suggestedSgdbUsername } from '../epic/state';
 import { Spinner } from '../epic/spinner';
-import { openEpicAccountChooser } from '../epic/accountChooser';
+import { inBigPicture, openEpicAccountChooser } from '../epic/accountChooser';
 import { EpicAvatar } from '../epic/avatars';
 import { setAskAccountOnLaunch } from '../epic/installs';
 import { DEFAULT_CREATOR_CODE, KOFI_URL, SUPPORT_URL, Tick, openGuide } from './Onboarding';
@@ -227,22 +227,27 @@ function PillOrder() {
     } catch {}
     e.preventDefault();
   };
-  const arrow = (left: boolean, i: number) => (
-    <button
-      key={left ? 'l' : 'r'}
-      type="button"
-      className="DialogButton _DialogLayout Secondary Focusable"
-      aria-label={left ? t('settings.pills.move_left') : t('settings.pills.move_right')}
-      title={left ? t('settings.pills.move_left') : t('settings.pills.move_right')}
-      disabled={left ? i === 0 : i === list.length - 1}
-      onClick={() => move(i, left ? i - 1 : i + 1)}
-      style={{ minWidth: 0, width: 28, height: 28, padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-    >
+  // Steam's own button (its focus tree): Big Picture's D-pad reaches only Steam's controls, and a plain
+  // button with its class names was skipped (user, 2026-12-16: "in big picture i cant move the pfp with
+  // dpad buttons"); the plain one is only the fallback.
+  const arrow = (left: boolean, i: number) => {
+    const label = left ? t('settings.pills.move_left') : t('settings.pills.move_right');
+    const icon = (
       <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true" style={{ transform: left ? 'rotate(-90deg)' : 'rotate(90deg)' }}>
         <path d="M6 3 L11 9 L1 9 Z" fill="currentColor" />
       </svg>
-    </button>
-  );
+    );
+    const style = { minWidth: 0, width: 36, height: 32, padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto' };
+    const disabled = left ? i === 0 : i === list.length - 1;
+    const onClick = () => move(i, left ? i - 1 : i + 1);
+    const B = settingsParts().Button;
+    if (B) return h(B, { key: left ? 'l' : 'r', 'aria-label': label, title: label, disabled, onClick, style, children: icon });
+    return (
+      <button key={left ? 'l' : 'r'} type="button" className="DialogButton _DialogLayout Secondary Focusable" aria-label={label} title={label} disabled={disabled} onClick={onClick} style={style}>
+        {icon}
+      </button>
+    );
+  };
   return (
     <Field below label={t('settings.pills.label')} description={t('settings.pills.note')}>
       <Group row style={{ display: 'flex', gap: 10, width: '100%', alignItems: 'stretch' }}>
@@ -306,9 +311,14 @@ function PillOrder() {
 function Field(props: { key?: any; label: any; description?: any; children?: any; focusable?: boolean; below?: boolean }) {
   const F = settingsParts().Field;
   const kids = Array.isArray(props.children) ? props.children.filter(Boolean) : props.children;
+  const many = Array.isArray(kids) && kids.length > 1;
+  // Big Picture's buttons are wider and its page narrower: several of them go under the label and wrap
+  // (an Epic account's Link and Sign out ran off the Steam Deck's screen, user 2026-12-16: "check the
+  // buttons in the latest screenshot on the deck it does not fit").
+  const below = props.below || (many && inBigPicture());
   // Several controls sit side by side in one row group, like Steam's own rows.
-  const children = Array.isArray(kids) && kids.length > 1 ? <Group row>{kids}</Group> : kids;
-  if (F) return h(F, { label: props.label, description: props.description, childrenLayout: props.below ? 'below' : 'inline', childrenContainerWidth: props.below ? 'max' : 'min', bottomSeparator: 'standard', focusable: props.focusable ?? !props.children, children });
+  const children = many ? <Group row style={below ? { flexWrap: 'wrap', gap: 8 } : undefined}>{kids}</Group> : kids;
+  if (F) return h(F, { label: props.label, description: props.description, childrenLayout: below ? 'below' : 'inline', childrenContainerWidth: below ? 'max' : 'min', bottomSeparator: 'standard', focusable: props.focusable ?? !props.children, children });
   return (
     <div style={{ ...S.card, ...S.row, justifyContent: 'space-between', borderBottom: '1px solid #2a3039' }}>
       <div style={{ flexGrow: 1, minWidth: 0 }}>
@@ -476,6 +486,7 @@ export function WeenerPage(props: { inSettings?: boolean } = {}) {
           top in weener settings"): Check for updates, or Restart Steam once one is ready. */}
       <div style={{ marginBottom: 14 }}>
         <Updates />
+        <Feedback />
       </div>
       <div style={{ ...S.muted, fontSize: 14 }}>{t('settings.page.intro')}</div>
 
@@ -1014,6 +1025,76 @@ export function Updates(props: { steam?: boolean } = {}) {
     <ButtonRow label={st('#Settings_Updates_Header', 'Updates')} description={asked || last ? line : t('settings.updates.first_note')} disabled={!!s.checking} onClick={() => void check()}>
       {t('settings.updates.check_button')}
     </ButtonRow>
+  );
+}
+
+/**
+ * Feedback to the developer's private page (user, 2026-12-16: "under updates can you add a feedback button
+ * that sends feedback directly to me in the stats.cantv.us/admin page, people are able to attach their steam
+ * logs, screenshots, etc"): a row under Updates that opens the form in place (also in Big Picture). epicd
+ * cleans the logs and sends it (feedback.rs); nothing goes until Send.
+ */
+function Feedback() {
+  const [open, setOpen] = useState(false);
+  const [message, setMessage] = useState('');
+  const [contact, setContact] = useState('');
+  const [weenerLogs, setWeenerLogs] = useState(true);
+  const [steamLogs, setSteamLogs] = useState(true);
+  const [shots, setShots] = useState(false);
+  const [files, setFiles] = useState<string[]>([]);
+  const [state, setState] = useState<{ sending?: boolean; sent?: boolean; error?: string }>({});
+  if (!open)
+    return (
+      <ButtonRow label={t('settings.feedback.label')} description={state.sent ? t('settings.feedback.sent') : t('settings.feedback.description')} onClick={() => (setOpen(true), setState({}))}>
+        {t('settings.feedback.button')}
+      </ButtonRow>
+    );
+  const desktop = !inBigPicture();
+  const addFile = async () => {
+    try {
+      const path: string = await (window as any).SteamClient.System.OpenFileDialog({ strTitle: t('settings.feedback.pickTitle'), bChooseDirectory: false });
+      if (path && !files.includes(path)) setFiles([...files, path].slice(0, 6));
+    } catch {}
+  };
+  const send = async () => {
+    setState({ sending: true });
+    let acct = '';
+    try {
+      acct = String(BigInt((window as any).App.m_CurrentUser.strSteamID) - 76561197960265728n);
+    } catch {}
+    try {
+      await call('feedback.send', { message, contact, weenerLogs, steamLogs, screenshots: shots ? 3 : 0, steamAccount: acct, files }, 180000);
+      setMessage('');
+      setFiles([]);
+      setOpen(false);
+      setState({ sent: true });
+    } catch (e: any) {
+      setState({ error: epicdMessage(e) || String((e && e.message) || e) });
+    }
+  };
+  return (
+    <Group>
+      <Field label={t('settings.feedback.title')} description={t('settings.feedback.privacy')} />
+      <TextInput label={t('settings.feedback.message')} value={message} onChange={setMessage} spellCheck />
+      <TextInput label={t('settings.feedback.contact')} value={contact} onChange={setContact} />
+      <Tick checked={weenerLogs} label={t('settings.feedback.weenerLogs')} onChange={setWeenerLogs} />
+      <Tick checked={steamLogs} label={t('settings.feedback.steamLogs')} onChange={setSteamLogs} />
+      <Tick checked={shots} label={t('settings.feedback.screenshots')} onChange={setShots} />
+      {files.map((f) => (
+        <ButtonRow key={f} label={f.split(/[\\/]/).pop() || f} description={f} onClick={() => setFiles(files.filter((x) => x !== f))}>
+          {t('settings.feedback.remove')}
+        </ButtonRow>
+      ))}
+      {/* (Steam's file picker can't be used with a controller: not in Big Picture) */}
+      {desktop ? (
+        <ButtonRow label="" onClick={() => void addFile()}>
+          {t('settings.feedback.addFile')}
+        </ButtonRow>
+      ) : null}
+      <ButtonRow label={state.error || ''} disabled={!!state.sending || !message.trim()} onClick={() => void send()}>
+        {state.sending ? t('settings.feedback.sending') : t('settings.feedback.send')}
+      </ButtonRow>
+    </Group>
   );
 }
 

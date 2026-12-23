@@ -210,5 +210,23 @@
     "licence_note": "Free software under the GNU General Public License version 3 (GPL-3.0-only), with an additional term that keeps this credit. You may share and change it under that licence; it comes with ABSOLUTELY NO WARRANTY. Not made, endorsed or supported by Valve or Epic Games. Downloads use legendary (GPL-3.0), run as a separate program. fuck tim sweeney",
     "licence_button": "Licence",
     "source": "Source code"
+  },
+  "feedback": {
+    "label": "Feedback",
+    "description": "Tell the developer what's broken or what you'd like. Goes straight to them; you choose what's attached.",
+    "button": "Send Feedback…",
+    "title": "Send feedback",
+    "message": "What happened, or what would you like?",
+    "contact": "How to reach you (optional: Discord, e-mail…)",
+    "weenerLogs": "Attach weener's logs",
+    "steamLogs": "Attach Steam's logs",
+    "screenshots": "Attach my 3 latest Steam screenshots",
+    "addFile": "Add a file…",
+    "pickTitle": "Attach a picture or a log",
+    "privacy": "Logs are cleaned before they're sent: sign-in tokens, account ids, e-mail addresses, your user folder and your friends' names are taken out. Nothing is sent until you press Send.",
+    "send": "Send",
+    "sending": "Sending…",
+    "sent": "Sent. Thank you!",
+    "remove": "Remove"
   }
 }

@@ -38,7 +38,8 @@ import { epicBadgePatch, epicDownloadHeroPatch, epicCapsuleBadgePatch } from './
 import { storageFilterPatch } from './patches/storageFilter';
 import { bigPictureUpdatesPatch } from './patches/bigPictureUpdates';
 import { storageBarPatch } from './patches/storageEpic';
-import { bigPictureLibraryPatch } from './patches/bigPictureLibrary';
+import { bigPictureLibraryPatch, ensureTabMasterTab } from './patches/bigPictureLibrary';
+import { compatToolPatch } from './patches/compatTool';
 import { libraryListPatch } from './patches/libraryList';
 import { contextMenuPatch } from './patches/contextMenu';
 import { propertiesPatch } from './patches/properties';
@@ -259,6 +260,8 @@ import { VERSION_LABEL as VERSION } from './version';
   registerPatch(bigPictureUpdatesPatch);
   registerPatch(storageBarPatch);
   registerPatch(bigPictureLibraryPatch);
+  // Properties → Compatibility for Epic games: the Proton choice is weener's (Linux; compatTool.ts)
+  registerPatch(compatToolPatch);
 
   waitForSteamModules()
     .then((mods) => {
@@ -291,6 +294,8 @@ import { VERSION_LABEL as VERSION } from './version';
       startEpicAppCalls();
       // Each PC's copy of an Epic game together: one row, collections in step (acrossPcs.ts).
       startAcrossPcs();
+      // TabMaster's Epic Games tab on the Deck/Linux, once (bigPictureLibrary.ts)
+      setTimeout(() => ensureTabMasterTab(), 30000);
       // List icons without a Steam restart (icons.ts).
       startIcons();
       startEpicLaunches();

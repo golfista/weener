@@ -25,7 +25,15 @@
     "alreadyInSteamMove": "Already in Steam · tick to move it to a Steam library",
     "folder": "{label} ({drive}) · {size} free",
     "removeStartup": "Remove the Epic Games Launcher from Windows startup",
-    "closedNote": "The Epic Games Launcher is closed while your games are imported. It stays installed, its files are backed up first and then updated to the new folders, so it still works if you ever need it."
+    "closedNote": "The Epic Games Launcher is closed while your games are imported. It stays installed, its files are backed up first and then updated to the new folders, so it still works if you ever need it.",
+    "titleLinux": "Import your Epic games?",
+    "descriptionLinux": "Epic games you installed with Heroic, legendary, Junk Store, Unifideck, Lutris, Bottles or the Epic Games Launcher in Proton join your Steam library where they are. Nothing is copied, and you can move them to a Steam library.",
+    "lookingLinux": "Looking for Epic games from your other launchers…",
+    "noneLinux": "No Epic games found from Heroic, legendary, Junk Store, Unifideck, Lutris, Bottles or the Epic Games Launcher in Proton.",
+    "gamesFound_one": "{count} game",
+    "gamesFound_other": "{count} games",
+    "keepHere": "Keep it where it is",
+    "inPlaceNote": "A game another launcher installed stays where it is, and that launcher keeps working. If you move one to a Steam library, Heroic and legendary follow it."
   },
   "accounts": {
     "title": "Add your accounts",

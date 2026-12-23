@@ -9,7 +9,10 @@
 //  - another PC's copy of a game this PC has is left out of Steam's lists (one row per game; the
 //    other PC stays reachable from the Play button's device menu, lan.ts);
 //  - a game's ids are in a collection all together or not at all (user collections, Favorites,
-//    Hidden): adding or removing any of them on any PC does the same for the others.
+//    Hidden): adding or removing any of them on any PC does the same for the others;
+//  - last played is the newest from any PC (user, 2026-12-16: "last player should sync"): each PC
+//    puts when it last played each game in its entry, and every PC shows the newest (Recent Games,
+//    "Last played" sorting). Play time is Epic's, the same everywhere (sync.ts).
 
 import { call } from '../ipc';
 import { beforeAppOverviewChanges, onAppOverviewChanges } from '../steam/clienthooks';
@@ -48,7 +51,7 @@ async function openCloud(): Promise<any> {
   }
   return cloudNs;
 }
-type Stored = { v: 1; pcs: Record<string, { t: number; ids: Record<string, number> }> };
+type Stored = { v: 1; pcs: Record<string, { t: number; ids: Record<string, number>; played?: Record<string, number> }> };
 function stored(): Stored {
   try {
     const raw = cloudNs && cloudNs.Get(CLOUD_KEY);
@@ -86,17 +89,36 @@ async function loadLocal() {
   localIds = next;
 }
 
-/** This PC's ids into the cloud list (when they changed, or once a week); keeps the 16 newest PCs. */
+/** When this PC last played a game: Steam's own times for its shortcut here (before weener put another
+ *  PC's newer one on it), Unix seconds. */
+function ownPlayed(o: any): number {
+  if (!o) return 0;
+  const steam = o.__weenerPlayedSet ? Number(o.__weenerSteamPlayed) || 0 : Number(o.rt_last_time_played) || 0;
+  return Math.max(steam, Number(o.rt_last_time_locally_played) || 0);
+}
+function localPlayed(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [app, id] of [...localIds.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    const t = ownPlayed(overview(id));
+    if (t > 0) out[app] = t;
+  }
+  return out;
+}
+/** The newest time any of the person's PCs played each game. */
+let sharedPlayed = new Map<string, number>();
+
+/** This PC's ids and last played times into the cloud list (when they changed, or once a week); keeps the 16 newest PCs. */
 async function publish() {
   const c = await openCloud();
   const me = pcId();
   if (!c || !me || !localIds.size) return;
   const all = stored();
   const mine = Object.fromEntries([...localIds.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+  const played = localPlayed();
   const now = Math.floor(Date.now() / 1000);
   const had = all.pcs[me];
-  if (had && JSON.stringify(had.ids) === JSON.stringify(mine) && now - had.t < 7 * 86400) return;
-  all.pcs[me] = { t: now, ids: mine };
+  if (had && JSON.stringify(had.ids) === JSON.stringify(mine) && JSON.stringify(had.played || {}) === JSON.stringify(played) && now - had.t < 7 * 86400) return;
+  all.pcs[me] = { t: now, ids: mine, played };
   all.pcs = Object.fromEntries(Object.entries(all.pcs).sort((a, b) => b[1].t - a[1].t).slice(0, 16));
   try {
     await c.StoreObject(CLOUD_KEY, all);
@@ -119,6 +141,9 @@ function rebuild() {
   // that another PC's shortcut is weener's (review 2026-12-16: a person's own shortcut of the same
   // name would have been mirrored into collections and given this PC's art).
   groups = g;
+  const sp = new Map<string, number>();
+  for (const pc of Object.values(stored().pcs)) for (const [app, t] of Object.entries(pc.played || {})) if (typeof t === 'number' && t > (sp.get(app) || 0)) sp.set(app, t);
+  sharedPlayed = sp;
   appOf = new Map();
   for (const [app, ids] of g) for (const id of ids) appOf.set(id, app);
   const t = new Set<number>();
@@ -140,11 +165,56 @@ function rebuild() {
   twins = t;
 }
 
+/**
+ * This PC's copy of a game shows the newest last played of any PC (set again on each update: Steam
+ * replaces overviews). Steam's own time is kept aside, so this PC still publishes only its own.
+ *
+ * What Steam does with it, as for a Steam game played on another PC (Big Picture's Home, read from
+ * Steam's code on the Deck, 2026-12-16): the big first tile is the game last played on this device
+ * (rt_last_time_locally_played, never set here); games played or installed here follow, sorted by time
+ * (an installed one by rt_last_time_played_or_installed); games only played elsewhere come from Steam's
+ * Recent list, which takes only games with an mru_index (Steam gives one to games it saw played), sorted
+ * by rt_recent_activity_time. Steam's desktop library and its "Last played" sorting read the same times.
+ */
+function markPlayed(o: any): boolean {
+  const app = appOf.get(o.appid);
+  if (!app || localIds.get(app) !== o.appid) return false;
+  const best = sharedPlayed.get(app) || 0;
+  const own = ownPlayed(o);
+  if (!(best > own)) return false;
+  const needMru = o.mru_index === undefined || o.mru_index === null;
+  if (Number(o.rt_last_time_played) === best && !needMru) return false;
+  try {
+    // in Steam's Recent list (a slot number; the order comes from the times)
+    if (needMru) {
+      o.mru_index = 0;
+      o.__weenerMru = true;
+    }
+    if (!o.__weenerPlayedSet) {
+      o.__weenerSteamPlayed = Number(o.rt_last_time_played) || 0;
+      o.__weenerPlayedSet = true;
+    }
+    o.rt_last_time_played = best;
+    if (!(Number(o.rt_recent_activity_time) >= best)) o.rt_recent_activity_time = best;
+    if (!(Number(o.rt_last_time_played_or_installed) >= best)) o.rt_last_time_played_or_installed = best;
+    // Steam's cached library section ("Today", "This week"…) for the old time
+    if ('__cachedLastPlayedTime' in o) o.__cachedLastPlayedTime = null;
+    if ('__cachedLastPlayedSection' in o) o.__cachedLastPlayedSection = null;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Steam's flag that keeps a game out of its lists, for other PCs' copies (set again on each update: Steam replaces overviews). */
 function markTwins(apps: any[]): any[] {
   const changed: any[] = [];
   for (const o of apps) {
-    if (!o || o.app_type !== SHORTCUT || isLocalApp(o)) continue;
+    if (!o || o.app_type !== SHORTCUT) continue;
+    if (isLocalApp(o)) {
+      if (markPlayed(o)) changed.push(o);
+      continue;
+    }
     const hide = twins.has(o.appid);
     if (hide && o.visible_in_game_list !== false) {
       o.__weenerTwin = true;

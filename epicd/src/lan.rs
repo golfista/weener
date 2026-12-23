@@ -1426,6 +1426,16 @@ mod tests {
     }
 
     #[test]
+    fn addon_skips_files_its_game_wrote() {
+        let m = |v: &[(&str, &str, u64)]| v.iter().map(|(f, s, n)| (f.to_string(), (s.to_string(), *n))).collect::<HashMap<_, _>>();
+        let game = m(&[("Paks/p60.ucas", "aa", 10), ("Paks/p60.utoc", "bb", 5), ("Paks/p1.pak", "cc", 7)]);
+        // same file same contents → skipped; same path other contents → downloaded; the add-on's own
+        // file → downloaded; a shared file missing on disk → downloaded
+        let addon = m(&[("Paks/p60.ucas", "aa", 10), ("Paks/p60.utoc", "b2", 5), ("Paks/own.pak", "dd", 3), ("Paks/p1.pak", "cc", 7)]);
+        assert_eq!(shared_lines(&game, &addon, |f, _| f != "Paks/p1.pak"), vec!["aa:Paks/p60.ucas".to_string()]);
+    }
+
+    #[test]
     fn handshake_and_frames() {
         let mk = |n: &str| Lan {
             key: SigningKey::from_bytes(&[if n == "a" { 1 } else { 2 }; 32]),
@@ -1553,4 +1563,58 @@ pub fn check_written(state: &State, job_id: u64, cfg: &Path, app: &str, since: u
     }
     crate::jobs::with_job(state, job_id, |j| (j.phase.clear(), j.percent = 100.0));
     Ok(bad)
+}
+
+/// An add-on installed in its game's folder whose files the game's own build also lists (Fortnite's
+/// LEGO add-on: 8 pakchunk60 files, 8.4 GB, identical in both): the game's update has just written
+/// them, so the add-on's update must not touch them. legendary would patch them as if they were
+/// still the add-on's old build, reading old pieces out of files that are already new, and break
+/// them (2026-12-17: Fortnite 44.10, 5 damaged files after the add-on's update, repaired by
+/// downloading them again; user: "it got stuck at 99%", "after it literally just verified files").
+/// They go into the add-on's resume list, which legendary skips (it trusts only lines whose hash is
+/// the new build's), and the check after the job still reads them against both builds.
+pub fn skip_shared_with_game(state: &State, cfg: &Path, game: &str, addon: &str) {
+    let Some(installed) = std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+    let (g, a) = (&installed[game], &installed[addon]);
+    let (Some(version), Some(root)) = (g["version"].as_str(), g["install_path"].as_str()) else { return };
+    if a["install_path"].as_str() != Some(root) {
+        return;
+    }
+    let root = PathBuf::from(root);
+    let manifest = cfg.join("manifests").join(format!("{}.manifest", clean_filename(&format!("{game}_Windows_{version}"))));
+    let manifest = if manifest.exists() { manifest } else { cfg.join("manifests").join(format!("{}.manifest", clean_filename(&format!("{game}_{version}")))) };
+    let Ok(game_files) = list_files(state, cfg, game, Some(&manifest), false) else { return };
+    let addon_files = match list_files(state, cfg, addon, None, true) {
+        Ok(f) => f,
+        Err(e) => return log(&format!("{addon}: couldn't read the add-on's new build: {e}")),
+    };
+    let lines = shared_lines(&game_files, &addon_files, |f, size| safe_join(&root, f).and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.len() == size));
+    if lines.is_empty() {
+        return;
+    }
+    let rf = resume_file(cfg, addon);
+    if let Some(dir) = rf.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut text = std::fs::read_to_string(&rf).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let n = lines.len();
+    for l in lines {
+        text.push_str(&l);
+        text.push('\n');
+    }
+    match std::fs::write(&rf, text) {
+        Ok(()) => log(&format!("{addon}: {n} file(s) shared with {game}, already written by its update; not downloaded again")),
+        Err(e) => log(&format!("{addon}: couldn't note the files shared with {game}: {e}")),
+    }
+}
+
+/// legendary resume lines (`sha1:path`) for the add-on's files that its game's build has with the
+/// same contents and that are on disk at their size.
+fn shared_lines(game: &HashMap<String, (String, u64)>, addon: &HashMap<String, (String, u64)>, on_disk: impl Fn(&str, u64) -> bool) -> Vec<String> {
+    let mut v: Vec<String> = addon.iter().filter(|(f, (sha, size))| game.get(*f) == Some(&(sha.clone(), *size)) && on_disk(f, *size)).map(|(f, (sha, _))| format!("{sha}:{f}")).collect();
+    v.sort();
+    v
 }

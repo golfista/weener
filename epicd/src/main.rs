@@ -16,6 +16,11 @@ mod freegames;
 mod quality;
 mod art;
 mod cdp;
+mod cdpws;
+mod thirdparty;
+mod tabmaster;
+mod proton;
+mod feedback;
 mod dev;
 mod dlproxy;
 mod eac;
@@ -113,9 +118,15 @@ fn since_start() -> u128 {
 pub static UI_HELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Args {
-    cdp_read: usize,
-    cdp_write: usize,
+    /// The loader's private pipe (Windows; Linux with the LD_PRELOAD loader).
+    cdp_read: Option<usize>,
+    cdp_write: Option<usize>,
+    /// Steam's local debug port instead of the pipe (Linux and the Steam Deck, like Decky; cdpws.rs).
+    cdp_port: Option<u16>,
     steam_dir: PathBuf,
+    /// weener's own folder: <Steam>/weener with the loader; with the debug port, epicd's own folder
+    /// (~/.local/share/weener on Linux) unless given.
+    weener_dir: PathBuf,
     webhelper_pid: u32,
     /// Millennium's end of the debugging pipe, when both mods are installed (M7).
     guest: Option<(usize, usize)>,
@@ -126,6 +137,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     let (mut r, mut w, mut dir, mut pid) = (None, None, None, 0);
+    let (mut port, mut wdir): (Option<u16>, Option<PathBuf>) = (None, None);
     let (mut gr, mut gw): (Option<usize>, Option<usize>) = (None, None);
     let (mut lt, mut lu): (Option<usize>, Option<usize>) = (None, None);
     while let Some(a) = it.next() {
@@ -133,6 +145,8 @@ fn parse_args() -> Result<Args, String> {
             "--cdp-read" => r = it.next().and_then(|v| v.parse().ok()),
             "--cdp-write" => w = it.next().and_then(|v| v.parse().ok()),
             "--steam-dir" => dir = it.next().map(PathBuf::from),
+            "--cdp-port" => port = it.next().and_then(|v| v.parse().ok()),
+            "--weener-dir" => wdir = it.next().map(PathBuf::from),
             "--webhelper-pid" => pid = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--guest-read" => gr = it.next().and_then(|v| v.parse().ok()),
             "--guest-write" => gw = it.next().and_then(|v| v.parse().ok()),
@@ -141,7 +155,21 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    Ok(Args { cdp_read: r.ok_or("--cdp-read missing")?, cdp_write: w.ok_or("--cdp-write missing")?, steam_dir: dir.ok_or("--steam-dir missing")?, webhelper_pid: pid, guest: gr.zip(gw), lan: lt.zip(lu) })
+    if port.is_none() && (r.is_none() || w.is_none()) {
+        return Err("--cdp-read and --cdp-write (or --cdp-port) missing".into());
+    }
+    // With the debug port nothing hands epicd Steam's folder: Steam's usual Linux home.
+    let steam_dir = match dir {
+        Some(d) => d,
+        None if port.is_some() => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share").join("Steam")).ok_or("--steam-dir missing")?,
+        None => return Err("--steam-dir missing".into()),
+    };
+    let weener_dir = match wdir {
+        Some(d) => d,
+        None if port.is_some() => std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())).ok_or("--weener-dir missing")?,
+        None => steam_dir.join("weener"),
+    };
+    Ok(Args { cdp_read: r, cdp_write: w, cdp_port: port, steam_dir, weener_dir, webhelper_pid: pid, guest: gr.zip(gw), lan: lt.zip(lu) })
 }
 
 /// A log is moved to `<name>.1` (replacing the last one) when it passes this size, so a log never grows
@@ -380,7 +408,7 @@ fn main() {
         let cfg = std::path::PathBuf::from(argv.get(2).cloned().unwrap_or_default());
         let weener = cfg.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).map(|w| w.to_path_buf()).unwrap_or_default();
         let _ = LOG_PATH.set(weener.join("logs").join("eula-test.log"));
-        let legendary = legendary::Legendary { exe: weener.join("legendary").join("legendary.exe") };
+        let legendary = legendary::Legendary { exe: weener.join("legendary").join(sys::exe("legendary")) };
         let items = eula::pending(&cfg, argv.get(3).map(String::as_str).unwrap_or(""), &legendary);
         let account = cfg.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
         let ok = argv.get(4).is_some_and(|out| std::fs::write(out, serde_json::json!({ "account": account, "items": items }).to_string()).is_ok());
@@ -457,7 +485,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let weener_dir = args.steam_dir.join("weener");
+    let weener_dir = args.weener_dir.clone();
     let _ = std::fs::create_dir_all(weener_dir.join("logs"));
     let _ = LOG_PATH.set(weener_dir.join("logs").join("epicd.log"));
     let _ = STARTED.set(std::time::Instant::now());
@@ -489,14 +517,30 @@ fn main() {
     // The CDP pipe ends the loader handed over (Windows handles / Unix file descriptors).
     // Kept to epicd: nothing it starts inherits the loader's pipes or sockets.
     #[cfg(windows)]
-    for h in [Some(args.cdp_read), Some(args.cdp_write), args.guest.map(|g| g.0), args.guest.map(|g| g.1), args.lan.map(|l| l.0), args.lan.map(|l| l.1)].into_iter().flatten() {
+    for h in [args.cdp_read, args.cdp_write, args.guest.map(|g| g.0), args.guest.map(|g| g.1), args.lan.map(|l| l.0), args.lan.map(|l| l.1)].into_iter().flatten() {
         sys::no_inherit(h);
     }
-    #[cfg(windows)]
-    let (read, write) = unsafe { (File::from_raw_handle(args.cdp_read as _), File::from_raw_handle(args.cdp_write as _)) };
-    #[cfg(unix)]
-    let (read, write) = unsafe { (File::from_raw_fd(args.cdp_read as _), File::from_raw_fd(args.cdp_write as _)) };
-    let (cdp, events) = Cdp::start(read, write);
+    let (cdp, events) = match (args.cdp_port, args.cdp_read.zip(args.cdp_write)) {
+        (Some(port), _) => {
+            // one epicd per Steam: a second one (started twice by hand, or by two supervisors) leaves
+            #[cfg(unix)]
+            if !sys::single_instance(&weener_dir.join("data").join("epicd.lock")) {
+                log("another epicd is already running for this weener folder; exiting");
+                return;
+            }
+            let (r, w) = cdpws::connect(port);
+            log(&format!("connected to Steam's debug port {port} (+{} ms)", since_start()));
+            Cdp::start(r, w)
+        }
+        (None, Some((r, w))) => {
+            #[cfg(windows)]
+            let (read, write) = unsafe { (File::from_raw_handle(r as _), File::from_raw_handle(w as _)) };
+            #[cfg(unix)]
+            let (read, write) = unsafe { (File::from_raw_fd(r as _), File::from_raw_fd(w as _)) };
+            Cdp::start(read, write)
+        }
+        (None, None) => unreachable!("parse_args checks the connection"),
+    };
     // Millennium shares the pipe: relay its messages (the loader keeps its ends open, so a
     // restarted epicd picks the relay up again).
     if let Some((gr, gw)) = args.guest {
@@ -524,7 +568,8 @@ fn main() {
     // epicd's start (network, Epic sign-ins, files) used to come before this and took up to a second.
     // The UI document is attached the moment Steam's browser announces it (attach_on_create);
     // with Millennium sharing the pipe, or when that doesn't work out, the usual attach.
-    let early = if args.guest.is_none() { attach_on_create(&cdp, &events, &ui.source) } else { None };
+    // With the debug port Steam is already up when epicd connects: nothing to catch at creation.
+    let early = if args.guest.is_none() && args.cdp_port.is_none() { attach_on_create(&cdp, &events, &ui.source) } else { None };
     let mut first = early.or_else(|| {
         attach_shared_js_context(&cdp).map(|s| {
             let id = inject(&cdp, &s, &ui.source);
@@ -537,8 +582,9 @@ fn main() {
         dev::serve(cdp.clone());
         log("dev control pipe enabled: \\\\.\\pipe\\weener-dev");
     }
-    let state = Arc::new(state::State::new(cdp.clone(), weener_dir.clone(), args.webhelper_pid));
+    let state = Arc::new(state::State::new(cdp.clone(), weener_dir.clone(), args.steam_dir.clone(), args.webhelper_pid));
     egl::init(&state.data_dir);
+    thirdparty::init(&args.steam_dir);
     log(&format!("legendary {}", if state.legendary.available() { "found" } else { "missing" }));
     // weener can't work without writing its data folder (settings, launch steps, art); say so loudly
     {
@@ -549,6 +595,8 @@ fn main() {
         let _ = std::fs::remove_file(&probe);
     }
     jobs::start_worker(state.clone());
+    // installs an earlier weener imported without checking them (jobs::check_import)
+    jobs::check_unverified(state.clone());
     // Steam's local network game transfer and remote downloads for Epic games (lan.rs).
     match args.lan {
         Some((tcp, udp)) => lan::start(state.clone(), tcp, udp),
@@ -556,6 +604,8 @@ fn main() {
     }
     rpc::start_launch_watch(state.clone());
     sac::start_daily(state.clone());
+    // Steam's cloud status for Epic games kept current in the background (cloud.rs)
+    cloud::start_background(state.clone());
     stats::start(state.clone());
     // New library art from weener's art server (art.rs).
     art::start_watch(state.clone());
@@ -1008,7 +1058,7 @@ mod log_tests {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "0.12.4-alpha");
+        assert_eq!(super::version_label(), "0.12.5-alpha");
         assert_eq!(super::pids_from_tasklist("\"steam.exe\",\"1234\",\"Console\",\"1\",\"300,000 K\"\r\n\"steam.exe\",\"88\",\"Console\",\"1\",\"1 K\""), vec![1234, 88]);
         assert!(super::pids_from_tasklist("INFO: No tasks are running which match the specified criteria.").is_empty());
         assert_eq!(super::label_of("0.12.1-alpha"), "0.12.1-alpha");

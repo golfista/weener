@@ -210,5 +210,23 @@
     "licence_note": "Software libre bajo la Licencia Pública General de GNU versión 3 (GPL-3.0-only), con un término adicional que mantiene este crédito. Puedes compartirlo y modificarlo bajo esa licencia; se ofrece SIN NINGUNA GARANTÍA. No es de Valve ni de Epic Games, ni cuenta con su respaldo o soporte. Las descargas usan legendary (GPL-3.0), que se ejecuta como un programa aparte. que se joda tim sweeney",
     "licence_button": "Licencia",
     "source": "Código fuente"
+  },
+  "feedback": {
+    "label": "Comentarios",
+    "description": "Cuéntale al desarrollador qué falla o qué te gustaría. Le llega directamente; tú eliges qué se adjunta.",
+    "button": "Enviar comentarios…",
+    "title": "Enviar comentarios",
+    "message": "¿Qué pasó, o qué te gustaría?",
+    "contact": "Cómo contactarte (opcional: Discord, correo…)",
+    "weenerLogs": "Adjuntar los registros de weener",
+    "steamLogs": "Adjuntar los registros de Steam",
+    "screenshots": "Adjuntar mis 3 últimas capturas de Steam",
+    "addFile": "Agregar un archivo…",
+    "pickTitle": "Adjuntar una imagen o un registro",
+    "privacy": "Los registros se limpian antes de enviarse: se quitan los tokens de inicio de sesión, los ids de cuenta, los correos, tu carpeta de usuario y los nombres de tus amigos. No se envía nada hasta que pulses Enviar.",
+    "send": "Enviar",
+    "sending": "Enviando…",
+    "sent": "Enviado. ¡Gracias!",
+    "remove": "Quitar"
   }
 }

@@ -8,6 +8,11 @@ use std::process::Command;
 /// 2026-12-14: "data safety … fix these too", after settings.json was wiped on 2026-12-13): a
 /// temporary file beside it, flushed to disk, then renamed over the old one, which stays whole until
 /// that moment.
+/// A program's file name here: `name.exe` on Windows, `name` elsewhere (epicd, legendary).
+pub fn exe(name: &str) -> String {
+    if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
+}
+
 pub fn write_atomic(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let path = path.as_ref();
@@ -238,9 +243,58 @@ impl SessionCloser {
         {
             end_job_processes(self.job as _, std::process::id(), 256)
         }
-        #[cfg(unix)]
+        // Linux: every process descended from this launcher, the game's Proton and Wine ones inside
+        // Steam's runtime container too (they're ordinary processes in /proc), ended at once like
+        // Steam's own STOP (it was 0 here: Steam's STOP left Delores running on the Steam Deck, 2026-12-16).
+        #[cfg(target_os = "linux")]
+        {
+            let pids = descendants(std::process::id(), &proc_parents());
+            for p in &pids {
+                unsafe { libc::kill(*p as i32, libc::SIGKILL) };
+            }
+            pids.len()
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         0
     }
+}
+
+/// The parent of a process from its `/proc/<pid>/stat` line (`pid (name) state ppid …`; the name may
+/// hold spaces and brackets, so it's read after the last `)`).
+pub fn stat_parent(stat: &str) -> Option<u32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Every running process with its parent, from /proc.
+#[cfg(target_os = "linux")]
+fn proc_parents() -> Vec<(u32, u32)> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+            Some((pid, stat_parent(&stat)?))
+        })
+        .collect()
+}
+
+/// The processes descended from `root` (not `root` itself), given (pid, parent) pairs.
+pub fn descendants(root: u32, parents: &[(u32, u32)]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(p) = frontier.pop() {
+        let children: Vec<u32> = parents.iter().filter(|(c, pp)| *pp == p && *c != root).map(|(c, _)| *c).collect();
+        for c in children {
+            if !out.contains(&c) {
+                out.push(c);
+                frontier.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// The process ids in a job object (a game session's). `cap` is the first guess of how many fit; the
@@ -512,9 +566,13 @@ mod tests {
     #[test]
     fn game_folder_rule() {
         use std::path::Path;
-        assert!(!super::is_game_folder(Path::new("D:\\Games")));
-        assert!(!super::is_game_folder(Path::new("D:\\")));
-        assert!(super::is_game_folder(Path::new("D:\\Games\\Fortnite")));
+        // (drive paths only parse as such on Windows)
+        #[cfg(windows)]
+        {
+            assert!(!super::is_game_folder(Path::new("D:\\Games")));
+            assert!(!super::is_game_folder(Path::new("D:\\")));
+            assert!(super::is_game_folder(Path::new("D:\\Games\\Fortnite")));
+        }
         assert!(super::is_game_folder(Path::new("/home/x/Fortnite")));
         assert!(!super::is_game_folder(Path::new("/games")));
     }
@@ -718,5 +776,39 @@ pub fn no_inherit(h: usize) {
     use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
     if h != 0 {
         unsafe { SetHandleInformation(h as _, HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
+/// Holds an exclusive lock on `path` for the rest of the process (Linux with the debug port: two
+/// epicds on one Steam would both inject weener). False when another process holds it.
+#[cfg(unix)]
+pub fn single_instance(path: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path) else { return true };
+    // SAFETY: flock on a file descriptor this process owns
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return false;
+    }
+    // the lock lasts as long as the descriptor: kept open until the process exits
+    std::mem::forget(f);
+    true
+}
+
+#[cfg(test)]
+mod process_tree_tests {
+    #[test]
+    fn parents_and_descendants() {
+        assert_eq!(super::stat_parent("1025302 (python3) S 1025276 1025302 0 0"), Some(1025276));
+        assert_eq!(super::stat_parent("77 (Delores (x) .exe) R 5 77"), Some(5));
+        assert_eq!(super::stat_parent("garbage"), None);
+        // 10 → 11 → 12, 10 → 13; 20 is someone else's
+        let tree = [(11, 10), (12, 11), (13, 10), (20, 1), (10, 1)];
+        let mut d = super::descendants(10, &tree);
+        d.sort();
+        assert_eq!(d, vec![11, 12, 13]);
+        assert!(super::descendants(12, &tree).is_empty());
     }
 }

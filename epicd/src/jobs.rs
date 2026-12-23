@@ -417,6 +417,8 @@ fn run_job(state: &Arc<State>, id: u64) {
     let mut args: Vec<String> = vec!["-y".into()];
     // For a move between drives: the old folder, deleted once legendary has the new one.
     let mut remove_after: Option<std::path::PathBuf> = None;
+    // An install that took over files already in the library (imported, then repaired).
+    let took_over = std::cell::Cell::new(false);
     match job.kind.as_str() {
         // Install components chosen in Steam's DLC list (sdl.rs): legendary installs exactly these
         // tags; files of new tags download (it adds missing files on its own), files of tags left
@@ -433,6 +435,7 @@ fn run_job(state: &Arc<State>, id: u64) {
         "install" if !resuming && job.base_path.as_deref().and_then(|b| crate::libscan::existing_install(std::path::Path::new(b), &job.app_name, &cfg)).is_some_and(|dir| {
             let ok = state.legendary.run(&cfg, &["import", &job.app_name, &dir.to_string_lossy(), "--with-dlcs"]).map(|o| o.ok).unwrap_or(false);
             log(&format!("job {}: existing files in {} {}", job.id, dir.display(), if ok { "taken over; repairing" } else { "couldn't be taken over; installing" }));
+            took_over.set(ok);
             ok
         }) => {
             args.extend(["install".into(), job.app_name.clone(), "--repair".into()]);
@@ -532,6 +535,31 @@ fn run_job(state: &Arc<State>, id: u64) {
         }
     }
 
+    // An add-on still marked "needs verification" (imported by an earlier weener) is checked before
+    // the game's update, against its own installed build: checked after, as a repair-and-update, it
+    // read the files it shares with the game against its old build, found the game's new copies
+    // "damaged" and downloaded them again (Fortnite's LEGO add-on, 8.4 GB). Checked first, it is then
+    // patched like any add-on and skips what the game's update already wrote (lan::skip_shared_with_game).
+    if job.kind == "update" && job.install_tags.is_none() {
+        let (dlcs, _) = installed_addons(state, &job.app_name, &cfg);
+        for addon in dlcs.into_iter().filter(|a| needs_verification(&cfg, a)) {
+            log(&format!("job {id}: add-on {addon} of {} imported unchecked; checking it first", job.app_name));
+            let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, &addon));
+            let a: Vec<String> = ["-y", "install", addon.as_str(), "--repair"].iter().map(|x| x.to_string()).collect();
+            let ok = run_legendary(state, id, &a, &cfg, (0, 0)).map(|r| r.exit_ok).unwrap_or(false);
+            if !with_job(state, id, |j| j.state == "running").unwrap_or(false) {
+                publish(state);
+                return; // paused or removed while checking
+            }
+            if ok {
+                mark_checked(&cfg, &addon);
+            } else {
+                // its update below repairs it then (repair-and-update), as before
+                log(&format!("job {id}: add-on {addon}: check failed; repaired with its update"));
+            }
+        }
+        with_job(state, id, |j| (j.downloaded_bytes = j.lan_bytes, j.total_bytes = j.lan_bytes, j.percent = 0.0, j.phase.clear()));
+    }
     // Each file legendary finishes is hashed right away, while the download goes on, so Validating
     // at the end only reads what's left (prehash.rs).
     let pre = (job.kind == "install" || job.kind == "update").then(|| crate::prehash::PreHash::start(&cfg, job.base_path.clone()));
@@ -571,11 +599,32 @@ fn run_job(state: &Arc<State>, id: u64) {
             let mut a: Vec<String> = ["-y", "install", addon.as_str(), "--skip-sdl", "--skip-dlcs", "--update-only"].iter().map(|x| x.to_string()).collect();
             if needs_verification(&cfg, &addon) {
                 a.push("--repair-and-update".into());
+            } else {
+                crate::lan::skip_shared_with_game(state, &cfg, &job.app_name, &addon);
             }
             match run_legendary(state, id, &a, &cfg, base) {
                 Ok(r) => run = Run { tail: r.tail, last_err: r.last_err, exit_ok: r.exit_ok, code: r.code },
                 Err(e) => run = Run { tail: Default::default(), last_err: e, exit_ok: false, code: None },
             }
+            if !run.exit_ok || !with_job(state, id, |j| j.state == "running").unwrap_or(false) {
+                break;
+            }
+        }
+    }
+    // A check of the game's files (Steam's Verify, the check after an import, an install that took
+    // over files already there) also checks its add-ons that were imported with it unchecked, in the
+    // same entry, like a Steam game's DLC.
+    if (job.kind == "repair" || took_over.get()) && run.exit_ok && with_job(state, id, |j| j.state == "running").unwrap_or(false) {
+        for addon in unverified_addons(state, &job.app_name, &cfg) {
+            let base = with_job(state, id, |j| (j.downloaded_bytes.max(j.total_bytes), j.total_bytes.max(j.downloaded_bytes))).unwrap_or((0, 0));
+            log(&format!("job {id}: checking add-on {addon} of {}", job.app_name));
+            let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, &addon));
+            let a: Vec<String> = ["-y", "install", addon.as_str(), "--repair"].iter().map(|x| x.to_string()).collect();
+            match run_legendary(state, id, &a, &cfg, base) {
+                Ok(r) => run = Run { tail: r.tail, last_err: r.last_err, exit_ok: r.exit_ok, code: r.code },
+                Err(e) => run = Run { tail: Default::default(), last_err: e, exit_ok: false, code: None },
+            }
+            written_apps.push(addon);
             if !run.exit_ok || !with_job(state, id, |j| j.state == "running").unwrap_or(false) {
                 break;
             }
@@ -632,6 +681,11 @@ fn run_job(state: &Arc<State>, id: u64) {
             if job.kind == "install" || job.kind == "update" || job.kind == "repair" {
                 for app in &written_apps {
                     let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, app));
+                    // checked (a repair, a repair-and-update, a taken-over install): legendary may
+                    // have left its mark (mark_checked)
+                    if job.install_tags.is_none() && needs_verification(&cfg, app) && mark_checked(&cfg, app) {
+                        log(&format!("job {id}: {app}: files checked; no longer marked for verification"));
+                    }
                 }
             }
             if let Some(old) = &remove_after {
@@ -645,6 +699,7 @@ fn run_job(state: &Arc<State>, id: u64) {
                     let src = std::path::PathBuf::from(from);
                     let dest = std::path::Path::new(base).join(src.file_name().unwrap_or_default());
                     crate::egl::repoint(&job.app_name, &src, &dest);
+                    crate::thirdparty::repoint(&job.app_name, &src, &dest);
                 }
             }
         }
@@ -1247,6 +1302,118 @@ fn kill_tree(pid: u32) {
     crate::sys::kill_tree(pid);
 }
 
+/// A game legendary has just imported (the Epic Games Launcher's install, a game found in a library
+/// folder, a kept install registered again): legendary records Epic's current build whatever is on
+/// disk, after checking only that most files exist, and marks it "needs verification". Like Steam
+/// with the games it finds in a library folder, its files are checked now, in the background
+/// (Validating in Downloads), and damaged or outdated files download again; its add-ons are checked
+/// in the same job (user, 2026-12-20: "i think when you import the game and it does an update it kind
+/// of breaks, also, when importing does it verify the files?"; a friend's Fortnite showed
+/// "UE::IoStore::SignatureError … Pak is invalid"). Afterwards its updates are plain patches.
+pub fn check_import(state: &Arc<State>, account: &str, app: &str) {
+    let lib = crate::rpc::read_library(state);
+    let game = lib["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(app))).cloned().unwrap_or(Value::Null);
+    let title = game["title"].as_str().unwrap_or(app).to_string();
+    let app_id = crate::rpc::app_id_of(state, app);
+    {
+        let mut q = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        // An install or update waiting or running for it checks the files itself (repair-and-update).
+        if q.jobs.iter().any(|j| j.app_name == app && matches!(j.kind.as_str(), "install" | "update" | "repair") && matches!(j.state.as_str(), "queued" | "running" | "paused" | "scheduled")) {
+            return;
+        }
+        q.add(new_job(app, &title, app_id, account, "repair", None));
+    }
+    log(&format!("{app}: imported; its files are checked (Validating)"));
+    publish(state);
+}
+
+/// Installs an earlier weener imported without checking them (legendary's "needs verification"
+/// mark, its own or an add-on's), checked once a minute after start, when Steam's game list is up
+/// and a running game holds downloads back. An install another account has checked (the same
+/// folder and build) is trusted.
+pub fn check_unverified(state: Arc<State>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(60));
+        let accounts: Vec<(String, std::path::PathBuf)> = {
+            let a = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            a.list.iter().map(|x| (x.id.clone(), a.config_dir(&x.id))).collect()
+        };
+        let read = |cfg: &std::path::Path| std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+        let lists: Vec<Value> = accounts.iter().map(|(_, cfg)| read(cfg)).collect();
+        let mut queued: Vec<String> = Vec::new();
+        for (i, (account, cfg)) in accounts.iter().enumerate() {
+            let Some(map) = lists[i].as_object() else { continue };
+            for (app, rec) in map {
+                if rec["needs_verification"].as_bool() != Some(true) {
+                    continue;
+                }
+                let checked_elsewhere = lists.iter().enumerate().any(|(k, other)| k != i && same_checked_install(rec, &other[app.as_str()]));
+                if checked_elsewhere {
+                    if trust_checked(&state, cfg, app) {
+                        log(&format!("{app}: checked under another account; trusted"));
+                    }
+                    continue;
+                }
+                let base = unverified_base(map, app);
+                if !queued.contains(&base) {
+                    queued.push(base.clone());
+                    check_import(&state, account, &base);
+                }
+            }
+        }
+    });
+}
+
+/// `rec` (needs verification) is the same install as `other`, which doesn't: same folder and build.
+fn same_checked_install(rec: &Value, other: &Value) -> bool {
+    other.is_object() && other["needs_verification"].as_bool() != Some(true) && other["install_path"] == rec["install_path"] && other["version"] == rec["version"]
+}
+
+/// The game a "needs verification" mark is checked with: an add-on's base game (the game in the
+/// same folder), else the app itself.
+fn unverified_base(installed: &serde_json::Map<String, Value>, app: &str) -> String {
+    let rec = &installed[app];
+    if rec["is_dlc"].as_bool() == Some(true) {
+        if let Some((base, _)) = installed.iter().find(|(a, r)| a.as_str() != app && r["is_dlc"].as_bool() != Some(true) && r["install_path"] == rec["install_path"]) {
+            return base.clone();
+        }
+    }
+    app.to_string()
+}
+
+/// Clears legendary's "needs verification" mark of `app` in this account's install list (its files
+/// were checked under another account). True when it was set and is now cleared. Only while no job
+/// runs (a running legendary writes the whole list when it ends), under the account's lock.
+pub fn trust_checked(state: &State, cfg: &std::path::Path, app: &str) -> bool {
+    if busy(state) {
+        return false;
+    }
+    mark_checked(cfg, app)
+}
+
+/// Clears legendary's "needs verification" mark of `app`: its files were just checked (a repair,
+/// or an update that repaired). legendary clears it itself only when its repair had nothing to
+/// download: one that downloaded left the mark (checked on the Deck 2026-12-20, Delores with a
+/// damaged file), so the next update hashed the whole game again and the check after start would
+/// run every time. Called with no legendary of this job running, under the account's lock.
+fn mark_checked(cfg: &std::path::Path, app: &str) -> bool {
+    let _lock = legendary::AccountLock::take(cfg);
+    let file = cfg.join("installed.json");
+    let Some(mut v) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
+    if v[app]["needs_verification"].as_bool() != Some(true) {
+        return false;
+    }
+    v[app]["needs_verification"] = Value::Bool(false);
+    serde_json::to_string_pretty(&v).ok().is_some_and(|t| crate::sys::write_atomic(&file, t).is_ok())
+}
+
+/// The installed add-ons of `app` (DLC and those with their own entry) legendary marks "needs
+/// verification".
+fn unverified_addons(state: &State, app: &str, cfg: &std::path::Path) -> Vec<String> {
+    let (dlcs, standalone) = installed_addons(state, app, cfg);
+    dlcs.into_iter().chain(standalone.into_iter().map(|(a, _, _)| a)).filter(|a| needs_verification(cfg, a)).collect()
+}
+
 /// legendary's "needs verification" mark on an installed game (`installed.json`; every import has it
 /// until its first verify).
 fn needs_verification(cfg: &std::path::Path, app: &str) -> bool {
@@ -1366,5 +1533,31 @@ mod tests {
         assert!(super::copy_tree(&root.join("no-such-source"), &gone, &mut |_| {}).is_err());
         assert!(!gone.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unchecked_addon_is_checked_with_its_game() {
+        let list = json!({
+            "Fortnite": { "install_path": "D:/Fortnite", "is_dlc": false, "needs_verification": false },
+            "lego": { "install_path": "D:/Fortnite", "is_dlc": true, "needs_verification": true },
+            "studio": { "install_path": "D:/FortniteStudio", "is_dlc": true, "needs_verification": true },
+            "Other": { "install_path": "D:/Other", "is_dlc": false, "needs_verification": true },
+        });
+        let map = list.as_object().unwrap();
+        assert_eq!(super::unverified_base(map, "lego"), "Fortnite");
+        // an add-on in its own folder (Unreal Editor for Fortnite) is checked on its own
+        assert_eq!(super::unverified_base(map, "studio"), "studio");
+        assert_eq!(super::unverified_base(map, "Other"), "Other");
+    }
+
+    #[test]
+    fn an_install_checked_under_another_account_is_trusted() {
+        let mine = json!({ "install_path": "D:/Fortnite", "version": "44.10", "needs_verification": true });
+        assert!(super::same_checked_install(&mine, &json!({ "install_path": "D:/Fortnite", "version": "44.10", "needs_verification": false })));
+        // not when the other copy is unchecked too, elsewhere, another build, or missing
+        assert!(!super::same_checked_install(&mine, &json!({ "install_path": "D:/Fortnite", "version": "44.10", "needs_verification": true })));
+        assert!(!super::same_checked_install(&mine, &json!({ "install_path": "E:/Fortnite", "version": "44.10", "needs_verification": false })));
+        assert!(!super::same_checked_install(&mine, &json!({ "install_path": "D:/Fortnite", "version": "44.00", "needs_verification": false })));
+        assert!(!super::same_checked_install(&mine, &Value::Null));
     }
 }

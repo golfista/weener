@@ -243,6 +243,7 @@ pub fn clean(s: &str) -> String {
         i += 1;
     }
     let result = mask_ips(&result);
+    let result = mask_home(&mask_steam_ids(&result));
     result
         .split(' ')
         .map(|w| if w.contains('@') && w.contains('.') && !w.starts_with('@') { "<email>".to_string() } else { w.to_string() })
@@ -250,11 +251,59 @@ pub fn clean(s: &str) -> String {
         .join(" ")
 }
 
+/// Steam's 64-bit account ids (17 digits starting 7656119, in Steam's logs) → `<steamid>`.
+fn mask_steam_ids(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        let run = b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if run > 0 {
+            let before_ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+            let after_ok = i + run >= b.len() || !b[i + run].is_ascii_alphanumeric();
+            if run == 17 && before_ok && after_ok && s[i..].starts_with("7656119") {
+                out.push_str("<steamid>");
+            } else {
+                out.push_str(&s[i..i + run]);
+            }
+            i += run;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Linux home folders: `/home/<name>/…` → `/home/<user>/…` (the Steam Deck's is /home/deck).
+fn mask_home(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("/home/") {
+        let after = i + "/home/".len();
+        out.push_str(&rest[..after]);
+        let end = rest[after..].find(['/', '"', ' ', '\'', ':']).map(|e| after + e).unwrap_or(rest.len());
+        if end > after {
+            out.push_str("<user>");
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A log's last `n` lines for feedback the person sends (feedback.rs): without lines that name people
+/// (their friends' names), cleaned like crash reports.
+pub fn cleaned_tail(path: &Path, n: usize) -> String {
+    log_tail(path, n)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn cleans() {
-        let s = r"C:\Users\Gabriel\AppData x 5e7c0c95451940698cdf9f745615c3d8 mail me@x.com C:/Users/Bob/a";
+        let s = r"C:\Users\Alice\AppData x 0123456789abcdef0123456789abcdef mail me@x.com C:/Users/Bob/a";
         let c = super::clean(s);
         assert_eq!(c, r"C:\Users\<user>\AppData x <id> mail <email> C:/Users/<user>/a");
         assert!(super::names_people("[1] signed in Epic account x (id)"));
@@ -264,9 +313,10 @@ mod tests {
         assert_eq!(super::clean("No bearer token found in authorization header."), "No bearer token found in authorization header.");
         assert!(!super::names_people("[1] library refreshed: 205 games"));
         // host names and LAN addresses stay out of reports
-        assert!(super::names_people("local network: ready on port 27046 as GABRIEL-PC"));
-        assert_eq!(super::mask_host("copy from Gabriel-PC done, GABRIEL-PCX kept", "gabriel-pc"), "copy from <pc> done, GABRIEL-PCX kept");
+        assert!(super::names_people("local network: ready on port 27046 as DESKTOP-ONE"));
+        assert_eq!(super::mask_host("copy from Desktop-One done, DESKTOP-ONEX kept", "desktop-one"), "copy from <pc> done, DESKTOP-ONEX kept");
         assert_eq!(super::mask_ips("refused 192.168.1.20:27046 and fe80::1ff:fe23:4567:890a. ok 1.2.3 v0.12.3"), "refused <ip>:27046 and <ip>. ok 1.2.3 v0.12.3");
         assert_eq!(super::mask_ips("at 12:34:56 wrote deadbeef"), "at 12:34:56 wrote deadbeef");
+        assert_eq!(super::clean("user 76561190123456789 in /home/deck/.local/share/Steam, 12345678901234567 stays"), "user <steamid> in /home/<user>/.local/share/Steam, 12345678901234567 stays");
     }
 }

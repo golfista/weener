@@ -720,8 +720,9 @@ export function updateEpicFriend(f: { id: string; name: string; lastOnline?: num
       Object.defineProperty(pl, 'current_game_name', { get: () => (pl.__epicGame ? pl.__epicGame.name : ''), configurable: false });
       // The game's own status ("Battle Royale Lobby", an island…) as Steam's rich-presence line.
       Object.defineProperty(pl, 'current_game_rich_presence', { get: () => (pl.__epicGame ? pl.__epicGame.status : ''), configurable: false });
-    } catch (e) {
-      console.warn('[weener] epic game props', e);
+    } catch {
+      // regular Steam: not redefinable; the persona's methods answer instead (richPresenceFrom). It
+      // logged once per friend at every start (890 lines on the Steam Deck, 2026-12-16).
     }
   }
   // Steam's own party grouping: friends with the same steam_player_group are drawn as one block
@@ -1124,6 +1125,12 @@ function richPresenceFrom(player: any) {
   ps.__weenerRich = true;
   ps.HasCurrentGameRichPresence = () => !!(player.__epicGame && player.__epicGame.status);
   ps.GetCurrentGameRichPresence = () => (player.__epicGame ? player.__epicGame.status : '');
+  // The game's name and icon the same way. Regular Steam (webpack, 2026-12-16 on the Steam Deck) makes
+  // the player's current_game_* MobX computeds that can't be redefined, and they read these persona
+  // methods; the beta's can be redefined (below, in the callers). Reading the persona's game fields
+  // keeps Steam's computeds following a change of game.
+  ps.GetCurrentGameName = () => (void ps.m_gameid, void ps.m_strGameExtraInfo, player.__epicGame ? player.__epicGame.name : '');
+  ps.GetCurrentGameIconURL = () => (void ps.m_gameid, void ps.m_strGameExtraInfo, player.__epicGame ? player.__epicGame.icon : '');
 }
 
 // Steam's chat code asks which stand-in ids are Epic friends (and who "you" is in them).

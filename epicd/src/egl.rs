@@ -223,6 +223,7 @@ pub fn scan() -> Vec<Value> {
                 "version": m["AppVersionString"],
                 "namespace": m["CatalogNamespace"],
                 "catalogItemId": m["CatalogItemId"],
+                "source": "Epic Games Launcher",
             }));
         }
     }
@@ -246,7 +247,14 @@ pub fn scan() -> Vec<Value> {
                 "version": r["version"],
                 "namespace": r["namespace"],
                 "catalogItemId": r["itemId"],
+                "source": "Epic Games Launcher",
             }));
+        }
+    }
+    // Heroic, legendary, the launcher in Wine/Proton… (thirdparty.rs); this PC's launcher first
+    for g in crate::thirdparty::scan() {
+        if !games.iter().any(|x| x["appName"] == g["appName"]) {
+            games.push(g);
         }
     }
     games.sort_by(|a, b| a["title"].as_str().unwrap_or(a["appName"].as_str().unwrap_or("")).to_lowercase().cmp(&b["title"].as_str().unwrap_or(b["appName"].as_str().unwrap_or("")).to_lowercase()));

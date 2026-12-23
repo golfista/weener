@@ -52,5 +52,12 @@
   "contentServers": "Content servers unreachable",
   "contentServersRetry": "Content servers unreachable; trying again in {seconds} s",
   "diskSpace": "Not enough free disk space ({detail})",
-  "diskFilled": "Not enough free disk space: the drive filled up during the download"
+  "diskFilled": "Not enough free disk space: the drive filled up during the download",
+  "feedbackEmpty": "Write what you'd like to say first",
+  "feedbackFileKind": "Only pictures (PNG, JPG, WebP) and text files (logs) can be attached ({name})",
+  "feedbackFileTooLarge": "{name} is too large (8 MB at most)",
+  "feedbackTooLarge": "The attachments are too large together (20 MB at most); leave some out",
+  "feedbackOffline": "Couldn't send it. Check your internet connection and try again.",
+  "feedbackLimit": "That's enough feedback for today from this network. Thanks! Try again tomorrow.",
+  "feedbackFailed": "The server didn't take it (HTTP {status}). Try again later."
 }

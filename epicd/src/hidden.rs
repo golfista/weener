@@ -60,12 +60,45 @@ pub fn open(state: &State, name: &str, url: &str) -> Result<String, String> {
                 && (t["url"].as_str().is_some_and(|u| site(&host_of(u)) == site(&want)) || (started.elapsed() > Duration::from_secs(3) && t["url"].as_str().is_none_or(|u| u.is_empty() || u == "about:blank")))
         });
         if let Some(id) = found.and_then(|t| t["targetId"].as_str().map(str::to_string)) {
+            mute(state, &id);
             return Ok(id);
         }
         std::thread::sleep(Duration::from_millis(150));
     }
     close(state, name);
     Err("the hidden page didn't load".into())
+}
+
+/// Silences a hidden page: Epic's store page plays the game's trailer with sound, heard from nowhere
+/// while a free game was claimed (user, 2026-12-19: "why does steam randomly play videos?", "is it
+/// egs claim games", "can you make the hidden window just muted"). Steam's web view has no mute (its
+/// BrowserView methods, checked 2026-12-19) and Steam's sound is one process for every page, so the
+/// page itself is made silent, now and on each page it loads next (the session stays attached until
+/// the page closes): every video and audio element is muted and the page can't unmute or turn it up,
+/// and nothing the page builds with Web Audio reaches the speakers.
+const MUTE: &str = r#"(() => { if (window.__weenerMuted) return; window.__weenerMuted = true;
+const P = HTMLMediaElement.prototype, md = Object.getOwnPropertyDescriptor(P, 'muted'), vd = Object.getOwnPropertyDescriptor(P, 'volume');
+const m = (el) => { try { md.set.call(el, true); vd.set.call(el, 0); } catch (e) {} };
+try { Object.defineProperty(P, 'muted', { configurable: true, enumerable: true, get() { return md.get.call(this); }, set() { m(this); } }); } catch (e) {}
+try { Object.defineProperty(P, 'volume', { configurable: true, enumerable: true, get() { return vd.get.call(this); }, set() { m(this); } }); } catch (e) {}
+try { const play = P.play; P.play = function () { m(this); return play.apply(this, arguments); }; } catch (e) {}
+for (const ev of ['loadstart', 'play', 'playing']) document.addEventListener(ev, (e) => { if (e.target instanceof HTMLMediaElement) m(e.target); }, true);
+try { document.querySelectorAll('video,audio').forEach(m); } catch (e) {}
+try { const c = AudioNode.prototype.connect; AudioNode.prototype.connect = function (d) { if (d instanceof AudioDestinationNode) return d; return c.apply(this, arguments); }; } catch (e) {} })()"#;
+
+/// Mutes the page a session is attached to, once more: a page that moves to another site (Epic's Get
+/// for 1000xRESIST took the hidden view to Steam's store page, whose trailer played; user, 2026-12-20:
+/// "still hear it") loses the mute added when it opened, so code that drives a hidden page calls this
+/// on every step.
+pub fn mute_session(state: &State, session: &str) {
+    let _ = state.cdp.call("Runtime.evaluate", json!({ "expression": MUTE }), Some(session));
+}
+
+fn mute(state: &State, target: &str) {
+    let Ok(a) = state.cdp.call("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None) else { return };
+    let Some(session) = a["sessionId"].as_str() else { return };
+    let _ = state.cdp.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": MUTE }), Some(session));
+    let _ = state.cdp.call("Runtime.evaluate", json!({ "expression": MUTE }), Some(session));
 }
 
 pub fn close(state: &State, name: &str) {

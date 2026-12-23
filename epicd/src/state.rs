@@ -13,6 +13,9 @@ use crate::log;
 pub struct State {
     pub cdp: Arc<Cdp>,
     pub weener_dir: PathBuf,
+    /// Steam's folder: weener's parent with the loader (<Steam>/weener); given apart on Linux, where
+    /// weener lives in ~/.local/share/weener (its parent isn't Steam's; Steam Deck, 2026-12-16).
+    pub steam_dir: PathBuf,
     pub data_dir: PathBuf,
     pub legendary: Legendary,
     pub accounts: Mutex<Accounts>,
@@ -27,15 +30,16 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(cdp: Arc<Cdp>, weener_dir: PathBuf, webhelper_pid: u32) -> State {
+    pub fn new(cdp: Arc<Cdp>, weener_dir: PathBuf, steam_dir: PathBuf, webhelper_pid: u32) -> State {
         let data_dir = weener_dir.join("data");
         let _ = std::fs::create_dir_all(&data_dir);
         State {
             cdp,
-            legendary: Legendary { exe: weener_dir.join("legendary").join("legendary.exe") },
+            legendary: Legendary { exe: weener_dir.join("legendary").join(crate::sys::exe("legendary")) },
             accounts: Mutex::new(Accounts::load(&data_dir)),
             data_dir,
             weener_dir,
+            steam_dir,
             session: Mutex::new(None),
             webhelper_pid,
             started: std::time::Instant::now(),

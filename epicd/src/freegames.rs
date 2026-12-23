@@ -392,6 +392,7 @@ fn drive(state: &State, target: &str, step: &str, limit: Duration) -> Value {
             steps.push("aborted".into());
             break;
         }
+        crate::hidden::mute_session(state, &session);
         let r = state.cdp.call("Runtime.evaluate", json!({ "expression": step, "returnByValue": true, "awaitPromise": true }), Some(&session));
         if let Some(v) = r.ok().and_then(|r| r["result"]["value"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())) {
             if v["kind"] == json!("clck") {

@@ -58,6 +58,9 @@ function shortcutExe(appId: number): Promise<string | null> {
   return shortcutDetails(appId).then((d) => d && d.exe);
 }
 
+/** weener's own program as a shortcut's target: `…\epicd.exe` on Windows, `…/epicd` on Linux (quoted or not). */
+const WEENER_EXE = /(^|[\\/"])epicd(\.exe)?"?\s*$/i;
+
 /** A shortcut's program and launch options (Steam's app details). */
 function validLogoPosition(p: any): boolean {
   if (!p || typeof p !== 'object' || typeof p.pinnedPosition !== 'string' || !/^[A-Za-z]{1,24}$/.test(p.pinnedPosition)) return false;
@@ -135,7 +138,7 @@ async function weenerShortcutsHere(): Promise<{ ids: Map<string, number[]>; unre
       if (o.display_name) unresolved.add(o.display_name);
       return;
     }
-    const m = /epicd\.exe/i.test(d.exe) ? /^\s*launch\s+(\S+)/.exec(d.options) : null;
+    const m = WEENER_EXE.test(d.exe) ? /^\s*launch\s+(\S+)/.exec(d.options) : null;
     if (!m) return;
     ids.set(m[1], [...(ids.get(m[1]) || []), o.appid]);
   });
@@ -386,6 +389,8 @@ function applyLogoPosition(appId: number, want: any): boolean {
 // kept underneath and used only for games Epic has no play time for). Nothing is written back
 // to Steam.
 const epicMinutes = new Map<number, number>();
+/** Minutes played in the last two weeks, from Epic's daily totals (epicd epicPlaytimeTwoWeeks). */
+const epicTwoWeeks = new Map<number, number>();
 /** Epic's total play time for a game (minutes), if Epic has any. */
 export function epicPlaytimeMinutes(appId: number): number | undefined {
   return epicMinutes.get(appId);
@@ -397,9 +402,10 @@ export function onEpicPlaytimeChanged(cb: (appId: number) => void): () => void {
   playtimeListeners.add(cb);
   return () => playtimeListeners.delete(cb);
 }
-export function applyEpicPlaytime(appId: number, minutes: number) {
-  const changed = epicMinutes.has(appId) && epicMinutes.get(appId) !== minutes;
+export function applyEpicPlaytime(appId: number, minutes: number, twoWeeks?: number) {
+  const changed = (epicMinutes.has(appId) && epicMinutes.get(appId) !== minutes) || (twoWeeks !== undefined && epicTwoWeeks.get(appId) !== twoWeeks);
   epicMinutes.set(appId, minutes);
+  if (twoWeeks !== undefined) epicTwoWeeks.set(appId, twoWeeks);
   if (changed) setTimeout(() => playtimeListeners.forEach((cb) => cb(appId)), 0);
   const o = overview(appId);
   if (o) applyEpicPlaytimeTo(o, appId);
@@ -415,12 +421,17 @@ export function setEpicControllerSupport(appId: number, level: number) {
 
 function applyEpicPlaytimeTo(o: any, appId: number) {
   if (controllerSupport.has(appId)) overrideField(o, 'xbox_controller_support', () => controllerSupport.get(appId));
+  // Play time is Epic's (user, 2026-12-16: "playtime should be with egs"): weener reports every session
+  // to Epic from any PC, so Epic's total is the same everywhere; Steam's own count only for a game no
+  // Epic account has a record of. The last two weeks: from Epic's daily totals (epicd), else Steam's.
   overrideField(o, 'minutes_playtime_forever', () => {
     const epic = epicMinutes.get(appId);
-    const steam = steamTotal.get(appId);
-    return epic === undefined && steam === undefined ? undefined : Math.max(epic || 0, steam || 0);
+    return epic !== undefined ? epic : steamTotal.get(appId);
   });
-  overrideField(o, 'minutes_playtime_last_two_weeks', () => steamTwoWeeks.get(appId));
+  overrideField(o, 'minutes_playtime_last_two_weeks', () => {
+    const epic = epicTwoWeeks.get(appId);
+    return epic !== undefined ? epic : steamTwoWeeks.get(appId);
+  });
 }
 
 /**
@@ -730,7 +741,7 @@ export async function syncLibrary(): Promise<void> {
         }
         const o = await waitForOverview(entry.appId);
         if (o && !inCollection.has(entry.appId)) toCollect.push(o);
-        if (g.epicPlaytime) applyEpicPlaytime(entry.appId, Math.round(g.epicPlaytime / 60));
+        if (g.epicPlaytime) applyEpicPlaytime(entry.appId, Math.round(g.epicPlaytime / 60), typeof g.epicPlaytimeTwoWeeks === 'number' ? Math.round(g.epicPlaytimeTwoWeeks / 60) : undefined);
         if (g.acquired) applyEpicAcquired(entry.appId, Number(g.acquired));
         if (g.releaseDate) setEpicReleaseDate(entry.appId, Number(g.releaseDate));
         ready.push({ g, appId: entry.appId });
@@ -770,7 +781,7 @@ export async function syncLibrary(): Promise<void> {
         if (here.unresolved.has(o.display_name)) continue;
         const d = await cachedDetails(o.appid);
         const exe = d && d.exe;
-        if (exe && /epicd\.exe/i.test(exe)) {
+        if (exe && WEENER_EXE.test(exe)) {
           console.warn('[weener] removing a leftover shortcut', o.appid, o.display_name);
           SteamClient.Apps.RemoveShortcut(o.appid);
         }
@@ -789,8 +800,8 @@ export async function syncLibrary(): Promise<void> {
       const candidates = all.filter((o) => o && o.appid > 0x7fffffff && !mine.has(o.appid) && o.app_type === 1073741824 && isLocal(o) && !notWeeners.has(o.appid));
       await pool(candidates, 8, async (o: any) => {
         const d = await cachedDetails(o.appid);
-        if (d && !/epicd\.exe/i.test(d.exe)) notWeeners.add(o.appid);
-        const m = d && /epicd\.exe/i.test(d.exe) ? /^\s*launch\s+(\S+)/.exec(d.options) : null;
+        if (d && !WEENER_EXE.test(d.exe)) notWeeners.add(o.appid);
+        const m = d && WEENER_EXE.test(d.exe) ? /^\s*launch\s+(\S+)/.exec(d.options) : null;
         if (!m || inLibrary.has(m[1])) return;
         console.warn('[weener] removing the shortcut of a game no signed-in account has', o.appid, o.display_name);
         SteamClient.Apps.RemoveShortcut(o.appid);

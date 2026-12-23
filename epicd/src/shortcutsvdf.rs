@@ -147,7 +147,7 @@ pub fn weener_games(top: &[(String, Node)]) -> Vec<(String, u32)> {
                     let s = |k: &str| match get(k) { Some(Node::Str(s)) => String::from_utf8_lossy(s).into_owned(), _ => String::new() };
                     let id = match get("appid") { Some(Node::Int(n)) => *n, _ => continue };
                     let exe = s("Exe").trim_matches('"').to_ascii_lowercase();
-                    if !(exe.ends_with("\\epicd.exe") || exe.ends_with("/epicd.exe") || exe == "epicd.exe") {
+                    if !(exe.ends_with("\\epicd.exe") || exe.ends_with("/epicd.exe") || exe == "epicd.exe" || exe.ends_with("/epicd")) {
                         continue;
                     }
                     let opts = s("LaunchOptions");

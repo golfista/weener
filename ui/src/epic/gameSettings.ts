@@ -10,6 +10,10 @@ export interface GameSettings {
   cloudSync?: boolean;
   autoUpdate?: number;
   backgroundDownloads?: number;
+  /** Linux: the Proton picked in Steam's Properties → Compatibility (Steam's internal name; '' = weener's default). */
+  compatTool?: string;
+  /** What Steam's menu showed for it ("Proton 10.0-3"), so epicd finds the folder if the name differs. */
+  compatToolLabel?: string;
 }
 
 let all: Record<string, GameSettings> = {};

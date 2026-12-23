@@ -57,7 +57,7 @@ fn library_epic_dir(libraries: &[PathBuf], install: &Path) -> Option<PathBuf> {
 
 /// Writes (or refreshes) the manifest of every Epic game installed in a Steam library folder.
 pub fn write_manifests(state: &State, lib: &Value) {
-    let Some(steam) = state.weener_dir.parent() else { return };
+    let steam = state.steam_dir.as_path();
     let libraries = library_folders(steam);
     for g in lib["games"].as_array().into_iter().flatten() {
         let (Some(app), Some(path)) = (g["appName"].as_str(), g["installed"]["path"].as_str()) else { continue };
@@ -117,7 +117,7 @@ pub fn existing_install(base: &Path, app: &str, cfg: &Path) -> Option<PathBuf> {
 /// Takes over Epic games found in Steam's library folders that aren't installed on this PC.
 /// Returns how many were taken over.
 pub fn import_found(state: &Arc<State>, lib: &Value) -> usize {
-    let Some(steam) = state.weener_dir.parent() else { return 0 };
+    let steam = state.steam_dir.as_path();
     let installed: Vec<&str> = lib["games"].as_array().into_iter().flatten().filter(|g| g["installed"].is_object()).filter_map(|g| g["appName"].as_str()).collect();
     let active = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).active().map(|a| a.id.clone());
     let mut taken = 0;
@@ -146,6 +146,7 @@ pub fn import_found(state: &Arc<State>, lib: &Value) -> usize {
             match result {
                 Ok(o) if o.ok => {
                     crate::log(&format!("library folder: took over {app} in {}", folder.display()));
+                    crate::jobs::check_import(state, &account, app);
                     taken += 1;
                 }
                 Ok(o) => crate::log(&format!("library folder: couldn't take over {app}: {}", crate::legendary::last_error(&o.stderr))),

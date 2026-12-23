@@ -112,6 +112,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(windows)] // Windows paths and the Windows registry
     #[test]
     fn entries_take_only_checked_values() {
         let lib = json!({ "games": [

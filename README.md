@@ -138,8 +138,15 @@ everything tim's launcher does, minus tim's launcher.
 **your library**
 - every epic game you own is in steam's library, installed or not, with steam's own install button, plus an
   "EPIC GAMES" collection and an "epic games" tab in big picture. a small EPIC badge marks them.
-- artwork comes from steam when the game is also on steam, otherwise from steamgriddb (one click signs you in with
-  steam and uses your own free key), otherwise from epic's store. art you set yourself is never replaced.
+- artwork comes from steam when the game is also on steam, otherwise from steamgriddb (no key needed; one click adds
+  your own free key if you want), otherwise from epic's store. it updates by itself, and art you set yourself is never
+  replaced.
+- steam's library filters and sorts (genre, features, players, reviews, metacritic, release date, size on disk) work on
+  epic games too, and each one shows its steam deck compatibility.
+- fortnite's modes (festival, rocket racing, save the world, lego fortnite) are their own library entries, like in tim's
+  launcher.
+- several pcs, one library: a game you have on two pcs is one row, and your collections, favorites and hidden games
+  stay the same on all of them.
 - search works with short names: `fn`, `rl`, `uefn`, `gta5`… try that in tim's launcher.
 - unreal editor for fortnite is its own library entry. pre-orders show steam's pre-purchase state with the release
   date.
@@ -159,14 +166,18 @@ everything tim's launcher does, minus tim's launcher.
   a score from steam's reviews, critics (opencritic), epic's player rating, whether the game is on steam and its
   normal price. only games you got for free and never installed or played; games you bought are never hidden, and a
   game you unhide stays visible. this part is in weener itself, with or without the add-on.
-- games the epic games launcher already installed are picked up without downloading anything again. the first-start
-  guide can also move them into your steam library folders. the epic games launcher itself is never uninstalled:
-  weener backs up its files first and keeps it working, in case you ever miss it (you won't).
 
 **installing and updating**
 - steam's own install dialog, downloads page (speeds, graph, up next, scheduled, completed, footer bar), storage page
   (move, verify, uninstall) and properties (dlc, installed files, update behaviour) all work for epic games. updates
   follow steam's auto-update hours and show the same states a steam game shows (update queued, updating, patching…).
+- **bring the games you already have**: games installed with the epic games launcher, heroic or legendary are picked up
+  where they are. weener checks their files right after, like steam does with games it finds on a drive, and downloads
+  only what's damaged or out of date. the first-start guide can also move them into your steam library folders. the
+  epic games launcher itself is never uninstalled: weener backs up its files first and keeps it working, in case you
+  ever miss it (you won't).
+- steam's download speed limit, "allow downloads during gameplay" and "launch when complete" apply to epic downloads
+  too. if your connection drops, the download waits and carries on by itself.
 - a game and its dlc update as one download. steam's **verify integrity of game files** checks every file and
   downloads only what's damaged, and weener checks the files each install or update wrote before calling it done.
 - **local network game transfer**, like steam's: another pc of yours running weener on the same network sends the
@@ -178,9 +189,12 @@ everything tim's launcher does, minus tim's launcher.
   people who aren't tim.
 
 **playing**
-- press play in steam. weener syncs cloud saves, starts the game signed in (online games such as fortnite included),
-  waits until it exits so steam counts play time and shows its overlay, then syncs saves back and reports play time
-  to epic. steam's launching, stopping and cloud-error dialogs are the ones you already know.
+- press play in steam. weener starts the game signed in (online games such as fortnite included), waits until it exits
+  so steam shows its overlay, and reports play time to epic. steam's launching, stopping and cloud-error dialogs are
+  the ones you already know.
+- **cloud saves** sync only when something changed, so there's nothing to wait for when nothing did. if the save on this
+  pc and the one in epic's cloud both changed, steam's own cloud conflict dialog asks which one to keep.
+- **play time** is epic's own total, so it counts every pc you play on, and last played follows you from pc to pc.
 - a game's prerequisites (visual c++, easy anti-cheat) run once on first launch, like steam's install scripts.
 - achievements (with epic rarity), hours, acquired date, news, friends who play, controller support and the game's
   features show on its steam page as for a steam game.
@@ -197,18 +211,25 @@ everything tim's launcher does, minus tim's launcher.
   view with mutual friends. also in big picture and the in-game overlay.
 - your epic friends see **"Online - In Steam"** (or "Playing <game> on Steam", if you allow it) while an epic game
   isn't running, so they know you got out. steam's away and offline modes carry over.
-- **chat** with epic friends in tabs of steam's own chat window, with steam's notifications. fortnite party invites
-  appear as steam's invite block, with join.
+- **chat** with epic friends in tabs of steam's own chat window, with steam's notifications and your whole epic
+  conversation, including what you wrote on your phone or console. fortnite party invites appear as steam's invite
+  block, with join.
 
 **support a creator** (optional): weener can enter a support-a-creator code of your choice in the fortnite item shop
 and at epic's checkout and keep it from expiring. prefilled with the author's code; change it or turn it off any
 time. if tim's getting your money anyway, someone else might as well get a cut.
 
-**coming later** (not built yet)
+**your language**: weener follows steam's language. english and latin american spanish so far.
+
+**feedback**: something broken? **steam settings → weener → feedback** sends a message straight to the author, with
+weener's logs, steam's logs and screenshots if you attach them.
+
+**coming later**
 - **voice chat inside steam**: epic party voice in steam's own voice chat, so you can talk to your fortnite party
   without opening anything else.
-- **steam deck**: weener on the steam deck, installed through [decky loader](https://github.com/SteamDeckHomebrew/decky-loader). heads up: fortnite's
-  anti-cheat doesn't allow the steam deck, and that one's on tim, not us.
+- **steam deck**: already running on a real steam deck here (installs, playing through proton, cloud saves), but there's
+  nothing to download yet. it will install through [decky loader](https://github.com/SteamDeckHomebrew/decky-loader).
+  heads up: fortnite's anti-cheat doesn't allow the steam deck, and that one's on tim, not us.
 - **other launchers**: riot games, gog and roblox get the same treatment: their games in steam's library, an
   account switcher inside steam, and updates handled by steam like a steam game's. more games, fewer launchers.
 
@@ -223,8 +244,8 @@ you need **windows 10 or 11 (64-bit)** and the **steam desktop client**. you don
 1. download **[`weener-setup.exe`](https://github.com/golfista/weener/releases/latest/download/weener-setup.exe)** and run it. it always installs the
    newest weener, even if you downloaded it a while ago.
 2. click **install**. that's it: it downloads legendary, closes steam for a moment, installs weener and starts
-   steam again. windows may warn that the publisher is unknown (the setup isn't code-signed yet): choose more
-   info → run anyway.
+   steam again. the setup is code-signed, but windows can still warn about a new file until enough people have run it:
+   choose more info → run anyway.
 
 (the release also has `weener-<version>-windows.zip` with `Install weener.cmd`, for installing without the setup.)
 
@@ -276,7 +297,7 @@ tim's launcher wants your trust. weener tries to need less of it.
   checked against epic's hashes, and only your own pcs (same steam account) can see your games or manage downloads.
   with "steam friends" selected, a pc that claims a friend's steam account can receive game files; weener can't check
   that claim the way steam's servers can.
-- self-update downloads only releases signed with the project's key, checks every file's sha-256, and rolls back a
+- **updates are signed.** self-update downloads only releases signed with the project's key, checks every file's sha-256, and rolls back a
   version that fails to start.
 
 found a security problem? please open a private security advisory on this repository rather than a public issue.
@@ -333,12 +354,18 @@ the setup also sends one message when it finishes installing or uninstalling (on
 update or a reinstall, or an uninstall and whether you kept your settings, plus weener's version; no id), unless you
 turned stats off. the author uses these counts, with github's download counts, on a private page.
 
+**feedback** is sent only when you press send: your message, a way to contact you if you add one, and only the logs and
+screenshots you tick or pick. weener's and steam's logs are cleaned like crash reports first; screenshots and files you
+pick yourself go as they are. only the author can read it, and it's kept 90 days.
+
 apart from that, weener connects to:
 - **epic's services**, with your own login: library, downloads (through legendary), cloud saves, play time,
   achievements, friends, status, chat, parties, store pages and prices, wallet balance.
 - **steam's store and apis**, to match artwork, prices and reviews for games that are also on steam (game titles are
   searched).
-- **steamgriddb**, only if you set it up (game titles and your own api key).
+- **weener's server** (stats.cantv.us), for artwork of games that aren't on steam.
+- **steamgriddb**, only if you set up your own key (game titles and that key).
+- **protondb**, for the steam deck compatibility of games valve hasn't rated (only the game's steam id is sent).
 - **fortnite.com**, only for support-a-creator, through steam's browser sign-in.
 - **fortnite-api.com**, for fortnite outfit pictures (only cosmetic ids are sent).
 - **github**, for weener's own updates.
@@ -360,7 +387,8 @@ everything weener keeps is in `<Steam>\weener\`. its logs record http status cod
 | launch, cloud saves, fortnite with easy anti-cheat, play time | ☑ |
 | game prerequisites on first launch | ◐ (tested with stand-in installers) |
 | several epic accounts; steam-account link | ☑ accounts · ◐ link |
-| epic games launcher import (moving games into steam folders) | ◐ |
+| import from the epic games launcher, heroic and legendary (in place, or moved into steam folders) | ◐ |
+| checking imported games' files | ◐ |
 | local network transfer and remote installs | ☑ installs between two pcs · ◐ updates, stop transfer |
 | epic friends window, status, pictures, big picture, overlay | ☑ |
 | friend requests in steam's requests view | ◐ |
@@ -368,10 +396,14 @@ everything weener keeps is in `<Steam>\weener\`. its logs record http status cod
 | sending epic chat, party invites (join) | ◐ (not yet tested with a friend) |
 | prices and reviews on both stores, unreal editor for fortnite, controller support | ☑ |
 | pre-orders | ◐ |
-| shared shortcut ids across weener pcs (applied when steam restarts) | ☑ |
+| one row per game across weener pcs; collections, favorites and hidden in step | ☑ |
+| cloud conflict dialog, steam's download limits, library filters for epic games | ☑ |
+| english and latin american spanish | ☑ |
+| feedback from weener's settings | ☑ |
 | coexisting with millennium | ◐ (tested with stand-ins) |
 | self-update | ◐ |
-| linux and steam deck (planned through decky loader) · macos | ☐ |
+| steam deck and linux (through decky loader) | ◐ runs on a steam deck, not released yet |
+| macos | ☐ |
 | voice chat in steam (epic party voice) | ☐ |
 | riot games, gog and roblox (library, account switcher, updates through steam) | ☐ |
 
@@ -379,9 +411,6 @@ everything weener keeps is in `<Steam>\weener\`. its logs record http status cod
 
 - steam updates can change the internals weener patches. affected features switch themselves off until weener is
   updated; the rest keeps working.
-- a newly added epic game gets the same steam id on every weener pc only after steam restarts (steam picks shortcut ids
-  itself). weener offers a restart steam button when that's pending.
-- epic gives apps no chat history: weener keeps the chats it has seen on this pc for 30 days.
 - remote play together needs real steam store games.
 - epic doesn't share the status of people who aren't your friends yet, so friend requests can't show it.
 

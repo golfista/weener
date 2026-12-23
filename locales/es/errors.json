@@ -52,5 +52,12 @@
   "contentServers": "No se puede acceder a los servidores de contenido",
   "contentServersRetry": "No se puede acceder a los servidores de contenido; se reintentará en {seconds} s",
   "diskSpace": "No hay suficiente espacio libre en disco ({detail})",
-  "diskFilled": "No hay suficiente espacio libre en disco: la unidad se llenó durante la descarga"
+  "diskFilled": "No hay suficiente espacio libre en disco: la unidad se llenó durante la descarga",
+  "feedbackEmpty": "Escribe primero lo que quieres decir",
+  "feedbackFileKind": "Solo se pueden adjuntar imágenes (PNG, JPG, WebP) y archivos de texto (registros) ({name})",
+  "feedbackFileTooLarge": "{name} es demasiado grande (8 MB como máximo)",
+  "feedbackTooLarge": "Los adjuntos son demasiado grandes en total (20 MB como máximo); quita alguno",
+  "feedbackOffline": "No se pudo enviar. Revisa tu conexión a internet e inténtalo de nuevo.",
+  "feedbackLimit": "Ya se envió suficiente feedback hoy desde esta red. ¡Gracias! Inténtalo mañana.",
+  "feedbackFailed": "El servidor no lo aceptó (HTTP {status}). Inténtalo más tarde."
 }
