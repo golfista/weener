@@ -18,7 +18,7 @@ import { epicdMessage } from '../epicdText';
 import { loginStatus, onLoginStatus, startEpicSignIn } from '../epic/login';
 import { suggestedSgdbUsername } from '../epic/state';
 import { Spinner } from '../epic/spinner';
-import { inBigPicture, openEpicAccountChooser } from '../epic/accountChooser';
+import { bigPictureOnScreen, openEpicAccountChooser } from '../epic/accountChooser';
 import { EpicAvatar } from '../epic/avatars';
 import { setAskAccountOnLaunch } from '../epic/installs';
 import { DEFAULT_CREATOR_CODE, KOFI_URL, SUPPORT_URL, Tick, openGuide } from './Onboarding';
@@ -315,7 +315,7 @@ function Field(props: { key?: any; label: any; description?: any; children?: any
   // Big Picture's buttons are wider and its page narrower: several of them go under the label and wrap
   // (an Epic account's Link and Sign out ran off the Steam Deck's screen, user 2026-12-16: "check the
   // buttons in the latest screenshot on the deck it does not fit").
-  const below = props.below || (many && inBigPicture());
+  const below = props.below || (many && bigPictureOnScreen());
   // Several controls sit side by side in one row group, like Steam's own rows.
   const children = many ? <Group row style={below ? { flexWrap: 'wrap', gap: 8 } : undefined}>{kids}</Group> : kids;
   if (F) return h(F, { label: props.label, description: props.description, childrenLayout: below ? 'below' : 'inline', childrenContainerWidth: below ? 'max' : 'min', bottomSeparator: 'standard', focusable: props.focusable ?? !props.children, children });
@@ -1049,7 +1049,7 @@ function Feedback() {
         {t('settings.feedback.button')}
       </ButtonRow>
     );
-  const desktop = !inBigPicture();
+  const desktop = !bigPictureOnScreen();
   const addFile = async () => {
     try {
       const path: string = await (window as any).SteamClient.System.OpenFileDialog({ strTitle: t('settings.feedback.pickTitle'), bChooseDirectory: false });

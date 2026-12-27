@@ -1058,7 +1058,7 @@ mod log_tests {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "0.12.5-alpha");
+        assert_eq!(super::version_label(), "0.12.6-alpha");
         assert_eq!(super::pids_from_tasklist("\"steam.exe\",\"1234\",\"Console\",\"1\",\"300,000 K\"\r\n\"steam.exe\",\"88\",\"Console\",\"1\",\"1 K\""), vec![1234, 88]);
         assert!(super::pids_from_tasklist("INFO: No tasks are running which match the specified criteria.").is_empty());
         assert_eq!(super::label_of("0.12.1-alpha"), "0.12.1-alpha");

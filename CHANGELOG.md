@@ -5,6 +5,13 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.6-alpha, 27 december 2026
+
+- checked on the newest steam clients, regular and beta (december 2026). regular steam now builds its screens the way the
+  beta does; weener works on both.
+- big picture: in steam settings → weener, an account's buttons (sign out) no longer run off a small screen when steam
+  isn't the window in front.
+
 ## 0.12.5-alpha, 22 december 2026
 
 ### installs and updates

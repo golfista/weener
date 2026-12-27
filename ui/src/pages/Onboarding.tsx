@@ -20,7 +20,7 @@ import { allEpicGames } from '../epic/state';
 import { mainWindow, openInSteamBrowser } from '../steam/router';
 import { steamChunkExports } from '../steam/modules';
 import { showMoveContent } from '../epic/moveDialog';
-import { inBigPicture } from '../epic/accountChooser';
+import { bigPictureOnScreen } from '../epic/accountChooser';
 import { settingsParts } from '../steam/settingsParts';
 import { Group, TextInput } from '../steam/controls';
 import { t, tn, steamText, formatNumber } from '../i18n';
@@ -410,23 +410,6 @@ function watchGuideSignIn() {
     // after login.ts has taken Big Picture back from Epic's page
     setTimeout(() => openGuide(), 800);
   });
-}
-
-/**
- * Where the guide opens: Big Picture when it's in front, and also when it's on screen while Steam's
- * desktop window isn't (Steam started in Big Picture with another app focused: the guide went to a
- * desktop window nobody could see; 2026-12-15).
- */
-function guideGoesToBigPicture(): boolean {
-  if (inBigPicture()) return true;
-  try {
-    const bpw = bigPictureWindow();
-    const desk = mainWindow();
-    const shown = (w: Window | undefined) => !!w && w.document.visibilityState === 'visible';
-    return shown(bpw) && !shown(desk);
-  } catch {
-    return false;
-  }
 }
 
 /** The guide's own window, and whether a sign-in it started is under way. */
@@ -966,7 +949,7 @@ function closeGuide(done: boolean) {
  */
 export function openGuide(fromStart = false): boolean {
   const parts = findSteamParts();
-  const bp = guideGoesToBigPicture();
+  const bp = bigPictureOnScreen();
   const w = bp ? bigPictureWindow() : mainWindow();
   if (!parts || !w) return false;
   if (open || opening) return true;

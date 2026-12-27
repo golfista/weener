@@ -21,6 +21,7 @@ import { onLoginStatus, loginStatus, startEpicSignIn } from './login';
 import { askAccountOnLaunchEnabled, setAskAccountOnLaunch } from './installs';
 import { epicAccounts, switchEpicAccount } from '../patches/epicAccount';
 import { t } from '../i18n';
+import { mainWindow } from '../steam/router';
 
 interface ChooserMode {
   title?: string;
@@ -58,6 +59,23 @@ export function inBigPicture(): boolean {
     const w = (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance;
     const d = w && w.BrowserWindow && w.BrowserWindow.document;
     return !!d && d.visibilityState === 'visible' && d.hasFocus();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Big Picture is what's on screen, focused or not: in front, or visible while Steam's desktop window
+ * isn't (Steam started in Big Picture with another app focused: the setup guide went to a desktop
+ * window nobody could see, 2026-12-15; weener's settings page drawn without the focus got the
+ * desktop's rows and Sign out ran off the Steam Deck's screen, 2026-12-26).
+ */
+export function bigPictureOnScreen(): boolean {
+  if (inBigPicture()) return true;
+  try {
+    const bp = (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance;
+    const shown = (w: Window | undefined) => !!w && w.document.visibilityState === 'visible';
+    return shown(bp && bp.BrowserWindow) && !shown(mainWindow());
   } catch {
     return false;
   }
