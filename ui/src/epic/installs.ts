@@ -84,9 +84,10 @@ function folderPath(f: any) {
   return String(f.strFolderPath || '').replace(/[\\/]+$/, '');
 }
 
+// Where the game really goes: on Linux `steamapps` can be another drive than the library folder it is in.
 async function freeSpace(f: any): Promise<number> {
   try {
-    return (await call('disk.free', { path: folderPath(f) })).free || 0;
+    return (await call('disk.free', { path: epicFolder(folderPath(f)) })).free || 0;
   } catch {
     return 0;
   }

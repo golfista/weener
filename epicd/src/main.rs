@@ -522,13 +522,15 @@ fn main() {
     }
     let (cdp, events) = match (args.cdp_port, args.cdp_read.zip(args.cdp_write)) {
         (Some(port), _) => {
-            // one epicd per Steam: a second one (started twice by hand, or by two supervisors) leaves
+            // One epicd per weener folder: a second one (started twice by hand, by two supervisors, or in
+            // another container with the same home) leaves. The lock is taken only once Steam answers:
+            // one that waits where no Steam runs must not keep out the one beside the running Steam.
+            let (r, w) = cdpws::connect(port);
             #[cfg(unix)]
             if !sys::single_instance(&weener_dir.join("data").join("epicd.lock")) {
                 log("another epicd is already running for this weener folder; exiting");
                 return;
             }
-            let (r, w) = cdpws::connect(port);
             log(&format!("connected to Steam's debug port {port} (+{} ms)", since_start()));
             Cdp::start(r, w)
         }
@@ -1058,7 +1060,7 @@ mod log_tests {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "0.12.6-alpha");
+        assert_eq!(super::version_label(), "0.12.7-alpha");
         assert_eq!(super::pids_from_tasklist("\"steam.exe\",\"1234\",\"Console\",\"1\",\"300,000 K\"\r\n\"steam.exe\",\"88\",\"Console\",\"1\",\"1 K\""), vec![1234, 88]);
         assert!(super::pids_from_tasklist("INFO: No tasks are running which match the specified criteria.").is_empty());
         assert_eq!(super::label_of("0.12.1-alpha"), "0.12.1-alpha");

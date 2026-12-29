@@ -5,6 +5,18 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.7-alpha, 29 december 2026
+
+please update: this fixes a bug that could empty your steam favorites.
+
+- **steam favorites**: weener could open steam's cloud storage before steam had finished loading it. at some steam starts
+  that emptied steam's favorites, and the steam games in hidden, on every pc of the account; a second, empty "epic games"
+  collection could show up too. weener now waits for steam. every version since 9 december 2026 has this bug. weener can't
+  bring back favorites that are already gone: they have to be added again.
+- **one row per game**: a game you also have on another pc no longer shows two or three times in favorites.
+- linux (in development): free space is read on the drive the games go to, and the easy anti-cheat check follows epic's
+  current list.
+
 ## 0.12.6-alpha, 27 december 2026
 
 - checked on the newest steam clients, regular and beta (december 2026). regular steam now builds its screens the way the

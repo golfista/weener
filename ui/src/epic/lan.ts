@@ -11,6 +11,7 @@
 
 import { call, on } from '../ipc';
 import { setExtraRemoteClients, setLanHooks, setRemoteDevices, setRemoteEpicDownloads, steamRemoteDevices } from '../steam/clienthooks';
+import { steamCloud, steamCloudNow } from '../steam/cloud';
 import { epicGame, epicGameByName } from './state';
 import { askAccountOnLaunchEnabled, enableAllEpic, epicDownloadsOf, installHere, setUploads, stopEpicTransfer } from './installs';
 import { chooseAccountForStream } from '../patches/epicAccount';
@@ -60,21 +61,9 @@ export function lanDevices(): Device[] {
 
 // ---- The user's PCs in Steam's cloud storage ----------------------------------------------------
 
-/** Steam's cloud storage, namespace 1 (`cloudStorage(1)` is async: it waits for Steam's first sync). */
-let cloudNs: any = null;
-async function openCloud(): Promise<any> {
-  if (cloudNs) return cloudNs;
-  try {
-    const f = (window as any).cloudStorage;
-    cloudNs = typeof f === 'function' ? await f(1) : null;
-  } catch {
-    cloudNs = null;
-  }
-  return cloudNs;
-}
-function cloud(): any {
-  return cloudNs;
-}
+/** Steam's cloud storage, once Steam has set it up (never opened earlier: steam/cloud.ts). */
+const openCloud = steamCloud;
+const cloud = steamCloudNow;
 
 /** The user's PCs as stored: { id: { pk, n: name, t: last seen (s) } }. */
 function storedDevices(): Record<string, { pk: string; n: string; t: number }> {

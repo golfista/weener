@@ -790,17 +790,19 @@ hand. The release workflow runs on a `vX.Y.Z` tag equal to the version in `Cargo
 Fortnite and similar games need an Epic exchange code at launch (legendary handles it) and EAC/BattlEye. On
 Windows this works (☑ Fortnite from Steam, signed in, with Easy Anti-Cheat and the Steam overlay).
 
-**Fortnite on Linux (2026-12-07):** Epic's "EAC Linux v2" brings Fortnite to Linux in beta
-(onlineservices.epicgames.com/news/eac-linux-v2-brings-fortnite-to-linux-in-beta; AreWeAntiCheatYet lists it as
-*Running*, entry edited 2026-12-03). There is no native build, so it runs through Wine/Proton. Requirements per
-the tracker: Linux 7.3+, Secure Boot and Measured Boot, TPM 2.0, IOMMU, kernel lockdown in integrity mode, and an
-AVX-512F CPU. Steam Deck and Steam Frame in no-PC mode are **unsupported**. Still to do: read the Epic article
-itself (it needs a browser login) for the exact Proton/EAC runtime it needs.
-- The Linux launch path has to run Proton with the EAC runtime Epic's article names.
-- Before launching an EAC-v2 game, `eac.rs` reads the kernel's own files (no root, no tools): `osrelease`,
-  `efivars SecureBoot-…`, `/sys/kernel/security/tpm0/binary_bios_measurements`, `tpm_version_major`,
-  `/sys/class/iommu`, `/sys/kernel/security/lockdown`, `avx512f` in `/proc/cpuinfo`, DMI board for Steam Deck. If
-  one is missing the launch fails with one plain sentence per missing requirement.
+**Fortnite on Linux (updated 2026-12-29):** Epic's "EAC Linux v2" brings Fortnite to Linux in beta (2 December 2026).
+There is no native build, so it runs through Proton. Requirements, from Epic's post as reported by The FPS Review
+(2026-10-15) and the CachyOS wiki (Epic's own page needs a sign-in): kernel and modules signed with a well-known key
+(Canonical, Fedora, Universal Blue, Debian, openSUSE/SUSE, Rocky, Microsoft's UEFI CA; CachyOS's EAC kernel works too),
+no other enrolled MOK, Secure Boot and Measured Boot, TPM 2.0, IOMMU without passthrough, kernel lockdown in integrity
+mode, kexec disabled, the BPF LSM active. Steam Deck and Steam Machine are **unsupported**. No processor or kernel
+version rule: "AVX-512F" and "Linux 7.3+" came from AreWeAntiCheatYet alone.
+- EAC v2 installs a systemd service on the host, reached on the abstract socket `@easyanticheat_eos`.
+- Before launching an EAC-v2 game, `eac.rs` reads the kernel's own files (no root, no tools): `efivars SecureBoot-…`,
+  `/sys/kernel/security/` (`tpm0/binary_bios_measurements`, `lockdown`, `lsm`), `tpm_version_major`, `/sys/class/iommu`,
+  `/proc/cmdline`, `kexec_load_disabled`, DMI board for Steam Deck. If one is missing the launch fails with one plain
+  sentence per missing requirement. In a container, what can't be read is logged, not called missing. The signing key
+  and enrolled MOKs are not checked. ◐ Not yet run with EAC Linux v2 itself.
 - macOS: no EAC support, so Fortnite won't run there. Other EAC/BattlEye games run under Proton only if their
   developer enabled Linux support.
 

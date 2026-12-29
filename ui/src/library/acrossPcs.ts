@@ -16,6 +16,7 @@
 
 import { call } from '../ipc';
 import { beforeAppOverviewChanges, onAppOverviewChanges } from '../steam/clienthooks';
+import { steamCloud, steamCloudNow } from '../steam/cloud';
 import { isLocalApp } from '../steam/localApp';
 
 declare const appStore: any;
@@ -40,21 +41,11 @@ function pcId(): string {
   return id;
 }
 
-let cloudNs: any = null;
-async function openCloud(): Promise<any> {
-  if (cloudNs) return cloudNs;
-  try {
-    const f = (window as any).cloudStorage;
-    cloudNs = typeof f === 'function' ? await f(1) : null;
-  } catch {
-    cloudNs = null;
-  }
-  return cloudNs;
-}
 type Stored = { v: 1; pcs: Record<string, { t: number; ids: Record<string, number>; played?: Record<string, number> }> };
 function stored(): Stored {
   try {
-    const raw = cloudNs && cloudNs.Get(CLOUD_KEY);
+    const c = steamCloudNow();
+    const raw = c && c.Get(CLOUD_KEY);
     const v = raw ? JSON.parse(raw) : null;
     if (v && v.pcs && typeof v.pcs === 'object') return v;
   } catch {}
@@ -66,8 +57,18 @@ let localIds = new Map<string, number>();
 /** Every id of a game on any of the person's PCs, by AppName; and the reverse. */
 let groups = new Map<string, Set<number>>();
 let appOf = new Map<number, string>();
-/** Other PCs' copies of games this PC has: left out of Steam's lists. */
-let twins = new Set<number>();
+/** Other PCs' copies of games this PC has: left out of Steam's lists. Known from last time at Steam's
+ *  start, so they don't show until the first pass (user, 2026-12-29: "why do i have 3 fortnites"). */
+const TWINS_KEY = 'weener.twins';
+let twins = readTwins();
+function readTwins(): Set<number> {
+  try {
+    const a = JSON.parse((window as any).localStorage.getItem(TWINS_KEY) || '[]');
+    return new Set(Array.isArray(a) ? a.filter((x: any) => typeof x === 'number') : []);
+  } catch {
+    return new Set();
+  }
+}
 /** When a pending removal was first seen (key collection|AppName). */
 const pendingSince = new Map<string, number>();
 
@@ -109,7 +110,7 @@ let sharedPlayed = new Map<string, number>();
 
 /** This PC's ids and last played times into the cloud list (when they changed, or once a week); keeps the 16 newest PCs. */
 async function publish() {
-  const c = await openCloud();
+  const c = await steamCloud();
   const me = pcId();
   if (!c || !me || !localIds.size) return;
   const all = stored();
@@ -162,7 +163,13 @@ function rebuild() {
     if (!o || o.app_type !== SHORTCUT || isLocalApp(o) || appOf.has(o.appid)) continue;
     if (byTitle.has(o.display_name)) t.add(o.appid);
   }
+  const changed = t.size !== twins.size || [...t].some((id) => !twins.has(id));
   twins = t;
+  if (changed) {
+    try {
+      (window as any).localStorage.setItem(TWINS_KEY, JSON.stringify([...t]));
+    } catch {}
+  }
 }
 
 /**
@@ -236,6 +243,25 @@ function markAll() {
       collectionStore.OnAppOverviewChange(changed, []);
     } catch {}
   }
+  refreshShown();
+}
+
+/**
+ * A collection on screen keeps its list of shown games until its set of games changes, and Steam's
+ * update call skips games that are left out of its lists: a copy hidden later stayed in Favorites
+ * (user, 2026-12-29: "why do i have 3 fortnites"). Those collections get the same set again, as a new
+ * one, so Steam works the list out anew. Nothing is saved.
+ */
+function refreshShown() {
+  try {
+    for (const c of collectionStore.collectionsFromStorage.values()) {
+      if (!(c.m_setApps instanceof Set) && !(c.m_setApps && typeof c.m_setApps.has === 'function')) continue;
+      if (c.id === 'hidden' || !(c.visibleApps || []).some((o: any) => o && o.visible_in_game_list === false)) continue;
+      c.m_setApps = new Set(c.m_setApps);
+      if (typeof c.ClearAppCounts === 'function') c.ClearAppCounts();
+      acrossPcsStatus.refreshed = (acrossPcsStatus.refreshed || 0) + 1;
+    }
+  } catch {}
 }
 
 /**
@@ -394,6 +420,8 @@ async function pass() {
 }
 
 let started = false;
+/** Still waiting to watch Steam's cloud storage. */
+let watching = true;
 export function startAcrossPcs() {
   if (started) return;
   started = true;
@@ -404,11 +432,16 @@ export function startAcrossPcs() {
     t = setTimeout(() => void pass(), 2000);
   };
   onAppOverviewChanges(soon);
-  void openCloud().then((c) => {
+  // (Steam's cloud storage is there only later in Steam's start: asked again until it is)
+  const watch = setInterval(async () => {
+    const c = await steamCloud();
+    if (!c || !watching) return;
+    watching = false;
+    clearInterval(watch);
     try {
-      c && typeof c.RegisterForChangeNotifications === 'function' && c.RegisterForChangeNotifications(soon);
+      typeof c.RegisterForChangeNotifications === 'function' && c.RegisterForChangeNotifications(soon);
     } catch {}
-  });
+  }, 2000);
   // the first pass after Steam's start has settled (collections from the cloud), then every 15 s
   setTimeout(() => void pass(), 20000);
   setInterval(() => void pass(), 15000);
