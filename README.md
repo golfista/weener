@@ -343,6 +343,9 @@ and its code isn't public, so here is exactly what it keeps:
 - for 30 days: which games were played on which day, under a fingerprint that changes every day (a game is only
   listed once two epic accounts have played it).
 - the counts: players per game every 5 minutes for two days, each day's peak forever, and all-time peaks.
+- countries: how many epic accounts were online from each country each day, kept forever and shown only to the author.
+  cloudflare, which runs the server, works the country out from the connection; your address isn't kept. so that each
+  account counts once a day, a scrambled mark that changes every day is kept until the day is over, without the country.
 - unique users: an estimate of how many different epic accounts have used weener (a hyperloglog sketch: it can
   count accounts but can't tell whether any particular account is in it).
 
