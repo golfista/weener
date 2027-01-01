@@ -13,11 +13,13 @@ import { call, on } from '../ipc';
 import { chooseLaunchAccount } from './installs';
 import { openInSteamBrowser } from '../steam/router';
 import { allEpicGames } from './state';
-import { emitGameActionEnd, emitGameActionShowError, emitGameActionStart, emitGameActionTaskFor, emitGameActionUserRequest, setEpicLaunchActions, setEulaProvider, setLaunchChoiceProvider } from '../steam/clienthooks';
+import { beforeAppOverviewChanges, emitGameActionEnd, emitGameActionShowError, emitGameActionStart, emitGameActionTaskFor, emitGameActionUserRequest, setEpicLaunchActions, setEulaProvider, setLaunchChoiceProvider } from '../steam/clienthooks';
 
 // Steam's EDisplayStatus values (from Steam's own table).
 const LAUNCHING = 1;
+const RUNNING = 4;
 const SYNCHRONIZING = 8;
+const READY = 11;
 const TERMINATING = 36;
 
 interface Launch {
@@ -162,6 +164,50 @@ function endAction(l: Launch, task: 'Completed' | 'Failed') {
   emitGameActionEnd(id);
 }
 
+/**
+ * Steam signing in again while a game runs (its "Refresh Sign In", a lost connection) loads its non-Steam
+ * shortcuts anew and forgets that one of them is running: PLAY instead of STOP on a running Epic game (user,
+ * 2026-12-31: "when refreshing sign in it does not show that im playing fortnite anymore"). epicd still
+ * follows the game, so its overview says Running again until epicd says it ended. Only when Steam says
+ * "ready to play": anything else Steam says stays.
+ */
+const keptRunning = new Set<number>();
+function keepRunning(o: any): boolean {
+  const l = o && launches.get(Number(o.appid));
+  const own = l && l.phase === 'running' && o.local_per_client_data;
+  if (!own || Number(own.display_status) !== READY) return false;
+  own.display_status = RUNNING;
+  if (Number(own.display_status) !== RUNNING) return false;
+  keptRunning.add(l!.appId);
+  return true;
+}
+/** Steam's list of running games (its STOP, the overlay, Big Picture), made again from the overviews. */
+function scopeRunning() {
+  try {
+    (window as any).SteamUIStore?.ScopeRunningApps?.();
+  } catch {}
+}
+/** For an overview changed outside Steam's own updates: Steam's lists and pages hear of it. */
+function tellSteam(o: any) {
+  scopeRunning();
+  try {
+    (window as any).collectionStore?.OnAppOverviewChange?.([o], []);
+  } catch {}
+}
+function overviewOf(appId: number): any {
+  return (window as any).appStore?.GetAppOverviewByAppID?.(appId);
+}
+function letGoRunning(appId: number) {
+  if (!keptRunning.delete(appId)) return;
+  try {
+    const o = overviewOf(appId);
+    const own = o && o.local_per_client_data;
+    if (!own || Number(own.display_status) !== RUNNING) return;
+    own.display_status = READY;
+    tellSteam(o);
+  } catch {}
+}
+
 let latest: any[] = [];
 let retry: any = 0;
 function apply(list: any[]) {
@@ -258,7 +304,14 @@ function apply(list: any[]) {
     } else {
       // Running (or past it): the launch action is done; Steam shows the game as running.
       endAction(l, 'Completed');
-      if (l.phase === 'running' && before !== 'running') showRunningGame(l.appId);
+      if (l.phase === 'running' && before !== 'running') {
+        // (weener's page started anew, or Steam signed in again, before epicd said "running")
+        const o = overviewOf(l.appId);
+        try {
+          if (keepRunning(o)) tellSteam(o);
+        } catch {}
+        showRunningGame(l.appId);
+      }
     }
     if (before !== l.phase) listeners.forEach((cb) => cb());
   }
@@ -269,6 +322,7 @@ function apply(list: any[]) {
     if ((l.phase === 'finishing' || l.phase === 'stopping') && runningInSteam(appId)) watchClosing(appId);
     endAction(l, l.phase === 'running' || l.phase === 'stopping' || l.phase === 'finishing' ? 'Completed' : 'Failed');
     launches.delete(appId);
+    letGoRunning(appId);
     listeners.forEach((cb) => cb());
   }
 }
@@ -402,6 +456,18 @@ export function startEpicLaunches() {
       .catch(() => []);
   });
   on('launch.status', apply);
+  beforeAppOverviewChanges((apps) => {
+    if (!launches.size) return;
+    let kept = false;
+    for (const o of apps) kept = keepRunning(o) || kept;
+    // Steam has just taken the game off its list, and dropped where its notifications go with it
+    // (fortniteOverlay.ts listens; user, 2026-12-31: "it also like reset the placement for the overlay")
+    if (kept)
+      setTimeout(() => {
+        scopeRunning();
+        listeners.forEach((cb) => cb());
+      }, 0);
+  });
   // A store page from an Epic launcher link (epicd uri.rs): Steam's browser.
   on('open.url', (r: any) => r && r.url && openInSteamBrowser(String(r.url)));
   call('launch.list').then(apply).catch(() => {});

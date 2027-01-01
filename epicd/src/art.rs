@@ -764,6 +764,36 @@ pub fn resolve_lite(game: &Value, cache_dir: &Path, sgdb_key: Option<&str>) -> R
     resolve(game, cache_dir, sgdb_key).map(|v| (v, false))
 }
 
+/// Lookups at once in `warm`: each is a few requests to different servers, mostly waiting.
+const LOOKUPS: usize = 6;
+
+/// Looks up the games of a batch that have no current record, a few at a time, so that deciding what to
+/// apply (one game after the other) finds them on disk. One by one a first sync of 215 games took 6
+/// minutes, and the most played game's picture came after 4 (a Linux PC, 2027-01-01). Returns the answers
+/// that couldn't be kept on disk (nothing found, offline), so those aren't looked up twice.
+pub fn warm(games: &[&Value], cache_dir: &Path, sgdb_key: Option<&str>) -> std::collections::HashMap<String, Value> {
+    let current = |g: &Value| g["appName"].as_str().is_some_and(|app| cached_meta(&cache_dir.join(format!("{app}.json"))).is_some_and(|v| cache_fresh(&v, g, sgdb_key, crate::accounts::now())));
+    let due: Vec<&Value> = games.iter().copied().filter(|g| g["appName"].is_string() && !current(g)).collect();
+    let kept = std::sync::Mutex::new(std::collections::HashMap::new());
+    if due.len() < 2 {
+        return Default::default();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..LOOKUPS.min(due.len()) {
+            s.spawn(|| {
+                while let Some(g) = due.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let Ok(v) = resolve(g, cache_dir, sgdb_key) else { continue };
+                    if !current(g) {
+                        kept.lock().unwrap_or_else(|e| e.into_inner()).insert(g["appName"].as_str().unwrap_or_default().to_string(), v);
+                    }
+                }
+            });
+        }
+    });
+    kept.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The record that stays when the relay gave no answer: the previous one, if it was SteamGridDB's with a cover,
 /// tried again in 2 hours with the inputs of this lookup.
 fn keep_for_silent_relay(old: Option<&Value>, now: u64, inputs: &str) -> Option<Value> {
@@ -1378,6 +1408,43 @@ mod tests {
     fn new_art_is_applied_when_nothing_is_there() {
         let g = grid();
         assert_eq!(kinds(&pending(&art("a"), &Value::Null, &g, 7, &Value::Null)), ["capsule"]);
+    }
+
+    /// Real lookups, by hand: WEENER_DATA = a weener data folder (only read); an empty cache in a temp folder.
+    /// One by one for 24 games, then all together in the UI's batches, then the sources against WEENER_DATA's.
+    #[test]
+    #[ignore]
+    fn warm_timing() {
+        let data = std::path::PathBuf::from(std::env::var("WEENER_DATA").expect("WEENER_DATA"));
+        let lib: Value = serde_json::from_str(&std::fs::read_to_string(data.join("library.json")).unwrap()).unwrap();
+        let games: Vec<&Value> = lib["games"].as_array().unwrap().iter().collect();
+        let tmp = std::env::temp_dir().join(format!("weener-warm-{}", std::process::id()));
+        let t = std::time::Instant::now();
+        for g in games.iter().step_by(games.len().div_ceil(24)) {
+            let _ = resolve(g, &tmp.join("serial"), None);
+        }
+        println!("one by one, 24 games: {:.1} s", t.elapsed().as_secs_f64());
+        let (t, mut i, mut size, mut kept) = (std::time::Instant::now(), 0, 4, 0);
+        while i < games.len() {
+            let batch = &games[i..(i + size).min(games.len())];
+            kept += warm(batch, &tmp.join("warm"), None).len();
+            i += size;
+            if i <= 28 {
+                println!("first {i}: {:.1} s", t.elapsed().as_secs_f64());
+            }
+            size = (size * 2).min(20);
+        }
+        println!("together, {} games: {:.1} s, {kept} not kept on disk", games.len(), t.elapsed().as_secs_f64());
+        let (mut same, mut sources) = (0, std::collections::BTreeMap::new());
+        for g in &games {
+            let app = g["appName"].as_str().unwrap();
+            let src = |d: &Path| cached_meta(&d.join(format!("{app}.json"))).map(|v| v["source"].as_str().unwrap_or("?").to_string()).unwrap_or("none".into());
+            let (new, old) = (src(&tmp.join("warm")), src(&data.join("art")));
+            *sources.entry(new.clone()).or_insert(0) += 1;
+            if new == old { same += 1 } else { println!("{}: {old} -> {new}", g["title"]) }
+        }
+        println!("sources {sources:?}; same as before {same}");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -25,7 +25,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,11 @@ impl Limiter {
 
     pub fn rate(&self) -> u64 {
         self.rate.load(Ordering::Relaxed)
+    }
+
+    /// Connections open through the proxy now.
+    pub fn open(&self) -> usize {
+        self.conns.load(Ordering::Relaxed)
     }
 
     /// Sets the cap in bytes per second (0 = none). True when it changed.
@@ -347,21 +352,35 @@ impl Drop for Counted {
     }
 }
 
+/// A tunnel whose server says nothing for this long is closed: legendary gives a request up after 10 s
+/// (Epic's API after 20) and asks again on a new connection.
+const SILENT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
 /// Carries bytes both ways until either side closes. `to_upstream`: what the client already sent.
 /// Only what comes back from the server is paced.
 fn tunnel(p: &Proxy, client: TcpStream, upstream: TcpStream, to_upstream: Vec<u8>) {
     let _ = upstream.set_nodelay(true);
+    // (read in short steps: on Windows a read that waits isn't ended by the other thread's shutdown)
+    let (client_done, server_done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    for s in [&upstream, &client] {
+        let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = s.set_write_timeout(Some(SILENT * 2));
+    }
     let _share = Counted::new(&p.limiter);
     p.served.fetch_add(1, Ordering::Relaxed);
     let (Ok(mut client_r), Ok(mut up_w)) = (client.try_clone(), upstream.try_clone()) else { return };
     let (up_for_shutdown, client_for_shutdown) = (upstream.try_clone(), client.try_clone());
+    let waited = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut);
+    let (done, over) = (client_done.clone(), server_done.clone());
     let sender = std::thread::spawn(move || {
         if !to_upstream.is_empty() && up_w.write_all(&to_upstream).is_err() {
+            done.store(true, Ordering::SeqCst);
             return;
         }
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             match client_r.read(&mut buf) {
+                Err(e) if waited(&e) && !over.load(Ordering::SeqCst) => {}
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     if up_w.write_all(&buf[..n]).is_err() {
@@ -370,15 +389,22 @@ fn tunnel(p: &Proxy, client: TcpStream, upstream: TcpStream, to_upstream: Vec<u8
                 }
             }
         }
-        let _ = up_w.shutdown(Shutdown::Write);
+        // legendary closed it (it has what it wanted, or gave up on a silent server): so is the other side.
+        // Closing only the sending half left the tunnel open for ever when the server never answered (45
+        // of them in a download that stood still, 2027-01-01).
+        done.store(true, Ordering::SeqCst);
+        let _ = up_w.shutdown(Shutdown::Both);
     });
     let (mut up_r, mut client_w) = (upstream, client);
     let mut buf = vec![0u8; 64 * 1024];
+    let mut heard = Instant::now();
     loop {
         let want = p.limiter.slice().min(buf.len());
         match up_r.read(&mut buf[..want]) {
+            Err(e) if waited(&e) && !client_done.load(Ordering::SeqCst) && heard.elapsed() < SILENT => {}
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                heard = Instant::now();
                 p.limiter.pace(n);
                 if client_w.write_all(&buf[..n]).is_err() {
                     break;
@@ -386,6 +412,7 @@ fn tunnel(p: &Proxy, client: TcpStream, upstream: TcpStream, to_upstream: Vec<u8
             }
         }
     }
+    server_done.store(true, Ordering::SeqCst);
     let _ = client_w.shutdown(Shutdown::Both);
     if let Ok(u) = &up_for_shutdown {
         let _ = u.shutdown(Shutdown::Both);
@@ -513,6 +540,61 @@ mod tests {
         assert!(s < 0.3, "took {s} s");
     }
 
+    /// A server that takes connections and never says anything; counts how many it still holds open.
+    fn silent_server() -> (u16, Arc<AtomicUsize>) {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let open = Arc::new(AtomicUsize::new(0));
+        let o = open.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let o = o.clone();
+                o.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut b = [0u8; 64];
+                    while c.read(&mut b).is_ok_and(|n| n > 0) {}
+                    o.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (port, open)
+    }
+
+    fn connected(p: &Proxy, up: u16) -> TcpStream {
+        let mut c = TcpStream::connect(("127.0.0.1", p.port())).unwrap();
+        c.write_all(format!("CONNECT 127.0.0.1:{up} HTTP/1.1\r\n{}\r\n", auth_line(p)).as_bytes()).unwrap();
+        let (mut head, mut b) = (Vec::new(), [0u8; 1]);
+        while !head.ends_with(b"\r\n\r\n") {
+            assert_eq!(c.read(&mut b).unwrap(), 1);
+            head.push(b[0]);
+        }
+        c
+    }
+
+    #[test]
+    fn nothing_stays_open_after_either_side_is_done() {
+        let (up, open) = silent_server();
+        let (p, l) = proxy_for(up, 0);
+        let soon = |what: &str, done: &dyn Fn() -> bool, within: Duration| {
+            let t = Instant::now();
+            while !done() {
+                assert!(t.elapsed() < within, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // the client gives up: the server's side closes at once, not after its silence
+        let c = connected(&p, up);
+        soon("connected", &|| open.load(Ordering::SeqCst) == 1 && l.open() == 1, Duration::from_secs(1));
+        drop(c);
+        soon("closed with the client", &|| open.load(Ordering::SeqCst) == 0 && l.open() == 0, Duration::from_millis(600));
+        // the server goes silent: the client is told after SILENT
+        let mut c = connected(&p, up);
+        let t = Instant::now();
+        assert!(matches!(c.read(&mut [0u8; 8]), Ok(0) | Err(_)));
+        assert!(t.elapsed() >= SILENT - Duration::from_millis(100) && t.elapsed() < SILENT * 3, "{:?}", t.elapsed());
+        soon("closed after the silence", &|| open.load(Ordering::SeqCst) == 0 && l.open() == 0, Duration::from_secs(1));
+    }
+
     #[test]
     fn the_cap_is_shared_by_all_connections() {
         let up = bytes_server(200_000);
@@ -614,6 +696,47 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stderr).into_owned();
         let _ = std::fs::remove_dir_all(&cfg);
         assert!(p.served.load(Ordering::Relaxed) >= 1, "legendary didn't use the proxy: {text}");
+    }
+
+    /// By hand, real downloads: turns with and without the proxy, each going on where the last stopped.
+    /// WEENER_CFG = an account's legendary folder, WEENER_APP = a game not installed, WEENER_TO = a folder
+    /// to fill (removed by hand), WEENER_SECS = length of a turn. Prints MB per second of each turn.
+    #[test]
+    #[ignore]
+    fn real_speed_with_and_without() {
+        use std::io::BufRead;
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+        let exe = r"C:\Program Files (x86)\Steam\weener\legendary\legendary.exe";
+        let secs: u64 = env("WEENER_SECS").parse().unwrap();
+        let p = Proxy::start(Arc::new(Limiter::new()), vec![443], vec![80]).unwrap();
+        for turn in 0..4 {
+            let proxied = turn % 2 == 1;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["-y", "install", &env("WEENER_APP"), "--no-install", "--skip-dlcs", "--skip-sdl", "--base-path", &env("WEENER_TO")]);
+            cmd.env("LEGENDARY_CONFIG_PATH", env("WEENER_CFG")).env("PYTHONUNBUFFERED", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+            if proxied {
+                cmd.env("HTTPS_PROXY", p.url()).env("HTTP_PROXY", p.url()).env("NO_PROXY", "");
+            }
+            let mut child = cmd.spawn().unwrap();
+            let (pid, err) = (child.id(), child.stderr.take().unwrap());
+            let (mut first, mut last, mut per_sec, mut odd) = (None, 0.0, Vec::new(), 0);
+            for line in std::io::BufReader::new(err).split(10).map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line).into_owned();
+                if line.contains("WARN") || line.contains("ERROR") {
+                    odd += 1;
+                }
+                let Some(mib) = line.split("Downloaded: ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse::<f64>().ok()) else { continue };
+                let t = *first.get_or_insert_with(Instant::now);
+                per_sec.push((mib - last).round() as i64);
+                last = mib;
+                if t.elapsed() > Duration::from_secs(secs) {
+                    crate::sys::kill_tree(pid);
+                }
+            }
+            let _ = child.wait();
+            let slow = per_sec.iter().skip(2).filter(|n| **n < 5).count();
+            println!("{}: {last:.0} MiB, seconds under 5 MiB: {slow} of {}, warnings {odd}, open now {}: {per_sec:?}", if proxied { "proxy " } else { "direct" }, per_sec.len(), p.limiter.open());
+        }
     }
 
     #[test]

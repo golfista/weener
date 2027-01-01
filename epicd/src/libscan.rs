@@ -141,7 +141,7 @@ pub fn import_found(state: &Arc<State>, lib: &Value) -> usize {
             let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);
             let result = {
                 let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
-                state.legendary.run(&cfg, &["import", app, &folder.to_string_lossy(), "--with-dlcs"])
+                crate::addons::import(state, &cfg, app, &folder)
             };
             match result {
                 Ok(o) if o.ok => {

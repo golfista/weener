@@ -831,9 +831,16 @@ export async function syncLibrary(): Promise<void> {
 
     // Pass 2: artwork and icons. epicd answers 20 games at a time (art.pendingAll reads its files once
     // for all of them; performance review 2026-12-15), then a few are applied at once.
+    // The games the person has on this PC and plays most come first, in small batches: on a first sync
+    // (every picture still to be looked up) Fortnite's came after 100 others (user, 2027-01-01: "while
+    // Fortnite shows, the image don't load").
     const account = steamAccount();
-    for (let i = 0; i < ready.length; i += 20) {
-      const chunk = ready.slice(i, i + 20);
+    const num = (x: any) => Number(x) || 0;
+    const order = [...ready].sort(
+      (a, b) => num(!!b.g.installed) - num(!!a.g.installed) || num(b.g.epicPlaytimeTwoWeeks) - num(a.g.epicPlaytimeTwoWeeks) || num(b.g.epicPlaytime) - num(a.g.epicPlaytime),
+    );
+    for (let i = 0, size = 4; i < order.length; i += size, size = Math.min(20, size * 2)) {
+      const chunk = order.slice(i, i + size);
       let answers: Record<string, any> = {};
       if (account)
         answers = await call('art.pendingAll', { steamAccount: account, games: chunk.map(({ g, appId }) => ({ appName: g.appName, appId })), maxBytes: 16 * 1024 * 1024 }, 120000).catch(() => ({}));

@@ -1000,11 +1000,14 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let max_bytes = p["maxBytes"].as_u64();
             let mut bytes = 0u64;
             let mut out = serde_json::Map::new();
+            // the games with no current record are looked up together first (art::warm)
+            let batch: Vec<&Value> = games.iter().filter_map(|g| index.get(g["appName"].as_str()?).copied()).collect();
+            let mut looked_up = art::warm(&batch, &env.data_dir.join("art"), env.key.as_deref());
             for g in games {
                 let (Some(app), Some(app_id)) = (g["appName"].as_str(), g["appId"].as_u64()) else { continue };
                 let r = match index.get(app) {
                     None => Err("unknown game".to_string()),
-                    Some(game) => art_pending_core(&env, game, &mut map, vdf.as_deref(), app, app_id, true),
+                    Some(game) => art_pending_with(&env, game, &mut map, vdf.as_deref(), app, app_id, true, looked_up.remove(app)),
                 };
                 out.insert(
                     app.to_string(),
@@ -1240,16 +1243,20 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         // the background. `prefetch` (from the game page) only warms the cache.
         "games.installInfo" => {
             let app = p["appName"].as_str().ok_or("appName missing")?.to_string();
-            let file = install_info_file(state, &app);
-            let cached: Option<Value> = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok());
-            if let Some(c) = cached {
+            let asked = p["prefetch"].as_bool() != Some(true);
+            // Someone else on this PC downloads it: the copy shares its disk space, nothing more is needed.
+            if asked && crate::shared::coming(state, &app) {
+                return Ok(json!({ "installSize": 0, "downloadSize": 0, "shared": true }));
+            }
+            let (file, file_app) = (install_info_file(state, &app), app.clone());
+            if let Some(c) = cached_install_info(&file, &app) {
                 if crate::accounts::now().saturating_sub(c["at"].as_u64().unwrap_or(0)) > INSTALL_INFO_MAX_AGE {
                     let st = state.clone();
                     std::thread::spawn(move || {
                         let _ = fetch_install_info(&st, &app);
                     });
                 }
-                return Ok(c);
+                return Ok(if asked { with_finished(state, &file_app, &p["folders"], c) } else { c });
             }
             if p["prefetch"].as_bool() == Some(true) {
                 let st = state.clone();
@@ -1258,7 +1265,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 });
                 return Ok(json!({ "prefetching": true }));
             }
-            fetch_install_info(&state, &app)
+            fetch_install_info(&state, &app).map(|c| with_finished(state, &app, &p["folders"], c))
         }
         // Every cached install size (bytes) by AppName: Steam's "Space required" on game pages.
         "games.installSizes" => Ok(install_sizes(state)),
@@ -1537,6 +1544,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             Ok(json!(true))
         }
         "lan.stopTransfer" => {
+            crate::shared::stop();
             if let Some(l) = crate::lan::get() {
                 l.stop_transfer();
             }
@@ -1807,6 +1815,28 @@ fn install_info_file(state: &State, app: &str) -> std::path::PathBuf {
     state.data_dir.join("installinfo").join(format!("{name}.json"))
 }
 
+/// For Steam's install window: what an earlier install finished in each of the
+/// window's libraries (`folders`: their Epic folders; `have`: folder → bytes).
+fn with_finished(state: &State, app: &str, folders: &Value, mut info: Value) -> Value {
+    let Some(account) = info["account"].as_str() else { return info };
+    let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(account);
+    let have: serde_json::Map<String, Value> = folders
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.as_str())
+        .map(|f| (f.to_string(), json!(crate::lan::finished_bytes(&cfg, app, std::path::Path::new(f)))))
+        .collect();
+    info["have"] = Value::Object(have);
+    info
+}
+
+/// A stored size; not one from before the parts of a game were told apart (`fetch_install_info_as`).
+fn cached_install_info(file: &std::path::Path, app: &str) -> Option<Value> {
+    let v: Value = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok())?;
+    (v["parts"] == json!(true) || !crate::sdl::may_have_parts(app)).then_some(v)
+}
+
 fn install_sizes(state: &State) -> Value {
     let lib = read_library(state);
     let mut out = serde_json::Map::new();
@@ -1819,7 +1849,7 @@ fn install_sizes(state: &State) -> Value {
         .collect();
     for app in &names {
         let app = app.as_str();
-        let c: Option<Value> = std::fs::read_to_string(install_info_file(state, app)).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let c = cached_install_info(&install_info_file(state, app), app);
         if let Some(size) = c.and_then(|c| c["installSize"].as_u64().filter(|s| *s > 0).or(c["downloadSize"].as_u64())) {
             out.insert(app.to_string(), json!(size));
         }
@@ -1838,7 +1868,7 @@ fn warm_install_info(state: Arc<State>, lib: &Value) {
         .flatten()
         .filter(|g| g["installed"].is_null() && g["owners"].as_array().is_some_and(|o| !o.is_empty()))
         .filter_map(|g| g["appName"].as_str().map(str::to_string))
-        .filter(|app| !install_info_file(&state, app).exists())
+        .filter(|app| cached_install_info(&install_info_file(&state, app), app).is_none())
         .collect();
     // Installable DLC of installed games (Steam's Size column in Properties → DLC), looked up with
     // the account that installed the game.
@@ -1891,10 +1921,26 @@ fn fetch_install_info_as(state: &State, app: &str, account: Option<&str>) -> Res
     let info = state.legendary.json(&cfg, &["info", app, "--json"]).map_err(|e| if legendary::network_error(&e) { epic_unreachable() } else { e })?;
     let m = &info["manifest"];
     let size = |keys: &[&str]| keys.iter().find_map(|k| m[*k].as_u64()).unwrap_or(0);
+    let (mut install, mut download) = (size(&["disk_size", "install_size"]), size(&["download_size"]));
+    // A game that comes in parts: legendary's totals count every optional one (Fortnite: 157 GB shown, and
+    // no Install button with less free, for an install of 44; user, 2027-01-01: "I don't know why it says
+    // Fortnite requires 157 gigabytes of storage"). Counted: what an install without choices brings.
+    let tags = m["install_tags"].as_array().filter(|t| t.len() > 1).and_then(|_| crate::sdl::default_tags(&cfg, app));
+    // (no list to be had: the full size stands for now and is looked up again next time)
+    let told_apart = tags.is_some() || !crate::sdl::has_parts(&cfg, app);
+    if let Some(tags) = tags {
+        let files = state.legendary.json(&cfg, &["list-files", app, "--json"])?;
+        let part = crate::sdl::size_of(&files, &tags);
+        if part > 0 && part < install {
+            download = (download as u128 * part as u128 / install as u128) as u64; // (about: packed sizes are per chunk)
+            install = part;
+        }
+    }
     let out = json!({
         "account": account,
-        "installSize": size(&["disk_size", "install_size"]),
-        "downloadSize": size(&["download_size"]),
+        "installSize": install,
+        "downloadSize": download,
+        "parts": told_apart,
         "at": crate::accounts::now(),
     });
     let file = install_info_file(state, app);
@@ -1931,9 +1977,15 @@ impl<'a> ArtEnv<'a> {
 /// the caller (once for a batch); `map` is replaced by what an "adopt" (below) writes. `lite` decides from
 /// the cache's metadata sidecar without parsing its base64 (the answer is the same; the tests compare).
 fn art_pending_core(env: &ArtEnv, game: &Value, map: &mut Value, vdf: Option<&[(String, crate::shortcutsvdf::Node)]>, app: &str, app_id: u64, lite: bool) -> Result<Value, String> {
+    art_pending_with(env, game, map, vdf, app, app_id, lite, None)
+}
+
+/// `art_pending_core` with the game's record when the caller just looked it up (art::warm).
+#[allow(clippy::too_many_arguments)]
+fn art_pending_with(env: &ArtEnv, game: &Value, map: &mut Value, vdf: Option<&[(String, crate::shortcutsvdf::Node)]>, app: &str, app_id: u64, lite: bool, record: Option<Value>) -> Result<Value, String> {
     let (grid, acct) = (&env.grid, env.acct.as_str());
     let cache_dir = env.data_dir.join("art");
-    let (mut art, is_lite) = if lite { art::resolve_lite(game, &cache_dir, env.key.as_deref())? } else { (art::resolve(game, &cache_dir, env.key.as_deref())?, false) };
+    let (mut art, is_lite) = if let Some(r) = record { (r, false) } else if lite { art::resolve_lite(game, &cache_dir, env.key.as_deref())? } else { (art::resolve(game, &cache_dir, env.key.as_deref())?, false) };
     // No icon from any source (a Steam app with no community icon, a SteamGridDB game with none, and
     // not installed here, so no exe icon either): the middle of the cover, as for Epic's own art.
     // Without it the shortcut had no icon path and Steam showed Windows' generic program icon (second
@@ -3035,7 +3087,7 @@ fn import_from_launcher(state: &Arc<State>, apps: &[String]) {
         let dir = g["installLocation"].as_str().unwrap_or_default().to_string();
         let result = {
             let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.legendary.run(&cfg, &["import", app, &dir, "--with-dlcs"])
+            crate::addons::import(state, &cfg, app, std::path::Path::new(&dir))
         };
         match result {
             Ok(o) if o.ok => {
@@ -3057,7 +3109,7 @@ fn import_orphans(state: &Arc<State>, list: &[(String, String, Vec<String>)]) {
         let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&account);
         let result = {
             let _guard = state.library_lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.legendary.run(&cfg, &["import", app, dir, "--with-dlcs"])
+            crate::addons::import(state, &cfg, app, std::path::Path::new(dir))
         };
         match result {
             Ok(o) if o.ok => {

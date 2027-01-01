@@ -48,7 +48,11 @@ interface Session {
   appName: string;
   folders: any[];
   index: number;
+  /** What is shown as needed (`stillNeeded`). */
   size: number;
+  /** The whole install, and what an earlier one finished per library folder. */
+  full?: number;
+  have?: Record<string, number>;
   available: number;
   desktop: boolean;
   menu: boolean;
@@ -84,6 +88,12 @@ function folderPath(f: any) {
   return String(f.strFolderPath || '').replace(/[\\/]+$/, '');
 }
 
+/** What an install into this library still has to write: the game without the files an earlier install finished there. */
+function stillNeeded(s: Session, folder: any): number {
+  const have = folder && s.have ? Number(s.have[epicFolder(folderPath(folder))]) || 0 : 0;
+  return Math.max(0, (s.full || 0) - have);
+}
+
 // Where the game really goes: on Linux `steamapps` can be another drive than the library folder it is in.
 async function freeSpace(f: any): Promise<number> {
   try {
@@ -108,8 +118,10 @@ async function openInstallWizard(appids: number[]) {
   session = { appId, appName: game.appName, folders, index: def ? def.nFolderIndex : 0, size: 0, available: 0, desktop: false, menu: true };
   showInstallWizard(wizardInfo(S.WaitAppInfo));
   try {
-    const info = await call('games.installInfo', { appName: game.appName }, 120000);
-    session.size = info.installSize || info.downloadSize || 0;
+    const info = await call('games.installInfo', { appName: game.appName, folders: folders.map((f) => epicFolder(folderPath(f))) }, 120000);
+    session.full = info.installSize || info.downloadSize || 0;
+    session.size = session.full || 0;
+    session.have = info.have && typeof info.have === 'object' ? info.have : {};
   } catch (e: any) {
     const msg = String(e.message || e);
     // epicd's code says what failed (its English, `e.english`, for errors without one); the text shown is translated
@@ -128,6 +140,8 @@ async function openInstallWizard(appids: number[]) {
   // Steam's behaviour asked for by the user: one library, no dialog, unless the game doesn't fit:
   // Steam then shows its dialog anyway (its install manager skips it only while required <
   // available), with "Not enough space" and Manage Storage instead of Install.
+  // (of a game an earlier install began, only the rest: epicd's `have`)
+  session.size = stillNeeded(session, folders.find((f) => f.nFolderIndex === session!.index) || folders[0]);
   if (folders.length === 1 && session.size > 0) {
     session.available = await freeSpace(folders[0]);
     if (session.size >= session.available) {
@@ -159,6 +173,7 @@ async function setInstallFolder(index: number) {
   if (!session) return;
   session.index = index;
   const folder = session.folders.find((f) => f.nFolderIndex === index);
+  session.size = stillNeeded(session, folder);
   session.available = folder ? await freeSpace(folder) : 0;
   showInstallWizard(wizardInfo(S.ShowConfig));
 }

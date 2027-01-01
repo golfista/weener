@@ -5,6 +5,27 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.8-alpha, 1 january 2027
+
+### installs and downloads
+- **fortnite's real size**: steam's install window said 157 gb for fortnite, because it counted every optional part. it now
+  shows what really gets installed, about 44 gb. other games that come in parts show their real size too.
+- **no unreal editor by surprise**: installing fortnite also downloaded the unreal editor for fortnite (26 gb more) if your
+  epic account has it. it's now only installed when you tick it under dlc. bringing in an existing fortnite folder no longer
+  adds it either.
+- **one download**: a game and its add-ons are one download with one total. fortnite's lego and save the world files, which
+  fortnite already brings, are no longer downloaded a second time.
+- **stuck downloads start again**: a download that gets nothing for 2 minutes is started again by itself and goes on where it
+  was.
+- **going on after a failed install**: steam's window only asks for the space that is still missing, and all files are checked
+  at the end.
+
+### library and games
+- **pictures come faster**: after the first sign-in, games you have installed and play most get their pictures first, and
+  several are fetched at once.
+- **refresh sign in while playing**: when steam signs in again during an epic game, the game's page no longer goes back to
+  play, and fortnite's notifications stay at the bottom left.
+
 ## 0.12.7-alpha, 29 december 2026
 
 please update: this fixes a bug that could empty your steam favorites.

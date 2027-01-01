@@ -197,6 +197,62 @@ pub fn tags_for(entry: &Value, chosen: &BTreeSet<String>) -> Vec<String> {
     out
 }
 
+// ---- What an install without choices brings (legendary's --skip-sdl) ---------------------------------
+
+/// legendary's name for a game it installs in parts (`get_sdl_appname`: its two built-in ones, then the
+/// list in its cached version.json; the game's name starts with it). None = it installs every file.
+fn parts_name(cfg: &Path, app: &str) -> Option<(String, u64)> {
+    let v: Value = std::fs::read_to_string(cfg.join("version.json")).ok().and_then(|t| serde_json::from_str(&t).ok())?;
+    let list = v["data"]["game_overrides"]["sdl_config"].as_object()?;
+    ["Fortnite", "Ginger"].into_iter().chain(list.keys().map(String::as_str)).find(|k| !k.ends_with("_Mac") && app.starts_with(k)).map(|k| (k.to_string(), list.get(k).and_then(Value::as_u64).unwrap_or(0)))
+}
+
+/// Whether legendary installs the game in parts.
+pub fn has_parts(cfg: &Path, app: &str) -> bool {
+    may_have_parts(app) || parts_name(cfg, app).is_some()
+}
+
+/// Games whose stored size may be from before the parts were counted (2027-01-01).
+pub fn may_have_parts(app: &str) -> bool {
+    ["Fortnite", "Ginger", "UE_"].iter().any(|k| app.starts_with(k))
+}
+
+/// The install tags legendary installs a game with when nothing is chosen (`--skip-sdl`): the files
+/// without a tag and the required part. Its list for the game comes from legendary's own cache
+/// (`tmp/<name>.json`), or from its server, as legendary gets it, and is then kept in that cache, so the
+/// install doesn't ask again. None: no parts (every file), or the list couldn't be had.
+pub fn default_tags(cfg: &Path, app: &str) -> Option<BTreeSet<String>> {
+    let (name, latest) = parts_name(cfg, app)?;
+    let file = cfg.join("tmp").join(format!("{name}.json"));
+    let kept: Option<Value> = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let data = match kept.filter(|k| k["data"].is_object() && k["version"].as_u64().unwrap_or(0) >= latest) {
+        Some(k) => k["data"].clone(),
+        None => {
+            let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(10))).build().new_agent();
+            let mut buf = Vec::new();
+            let mut res = agent.get(&format!("https://api.legendary.gl/v1/sdl/{name}.json")).call().ok()?;
+            std::io::Read::read_to_end(&mut std::io::Read::take(res.body_mut().as_reader(), 4 * 1024 * 1024), &mut buf).ok()?;
+            let data: Value = serde_json::from_slice(&buf).ok().filter(Value::is_object)?;
+            let _ = std::fs::create_dir_all(cfg.join("tmp"));
+            let _ = crate::sys::write_atomic(&file, json!({ "data": data, "version": latest }).to_string());
+            data
+        }
+    };
+    let required = data["__required"]["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string));
+    Some(std::iter::once(String::new()).chain(required).collect())
+}
+
+/// The bytes of a build's files (`legendary list-files --json`) that an install with these tags brings,
+/// each file once (a file can have several tags; adding up legendary's per-tag sizes counted 24 GB of
+/// Fortnite twice).
+pub fn size_of(files: &Value, tags: &BTreeSet<String>) -> u64 {
+    let wanted = |f: &Value| match f["install_tags"].as_array() {
+        Some(t) if !t.is_empty() => t.iter().any(|t| t.as_str().is_some_and(|t| tags.contains(t))),
+        _ => tags.contains(""),
+    };
+    files.as_array().into_iter().flatten().filter(|f| wanted(f)).filter_map(|f| f["file_size"].as_u64()).sum()
+}
+
 /// Which visible optional components are installed, from the game's install tags (empty = every
 /// file, a game installed without choosing). A component whose files come from another choice
 /// (Fortnite's High Quality data inside Epic Quality) counts only when chosen for itself.
@@ -359,5 +415,36 @@ mod tests {
         assert_eq!(installed(&f, &tags(&["", "Core", "Epic", "HighA", "HighB"])), ["EPIC".to_string(), "HIGH".to_string()].into());
         // Installed without choosing (no tags): everything.
         assert_eq!(installed(&f, &[]).len(), 2);
+    }
+
+    /// By hand, with the real list: WEENER_CFG = a folder with legendary's version.json, WEENER_FILES = the
+    /// output of `legendary list-files Fortnite --json`.
+    #[test]
+    #[ignore]
+    fn real_size_without_choices() {
+        let cfg = PathBuf::from(std::env::var("WEENER_CFG").expect("WEENER_CFG"));
+        let files: Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("WEENER_FILES").expect("WEENER_FILES")).unwrap()).unwrap();
+        let tags = default_tags(&cfg, "Fortnite").expect("the list");
+        println!("{} tags, {} bytes; kept for legendary: {}", tags.len(), size_of(&files, &tags), cfg.join("tmp").join("Fortnite.json").is_file());
+    }
+
+    #[test]
+    fn size_without_choices() {
+        let files = json!([
+            { "file_size": 5, "install_tags": [] },
+            { "file_size": 7, "install_tags": ["", "Core"] },
+            { "file_size": 11, "install_tags": ["Core", "Base"] },
+            { "file_size": 1000, "install_tags": ["CoreOptional"] },
+            { "file_size": 9000, "install_tags": ["OnDemand"] },
+        ]);
+        let cfg = std::env::temp_dir().join(format!("weener-parts-{}", std::process::id()));
+        std::fs::create_dir_all(cfg.join("tmp")).unwrap();
+        std::fs::write(cfg.join("version.json"), json!({ "data": { "game_overrides": { "sdl_config": { "Fortnite": 16, "UE_5.4": 1 } } } }).to_string()).unwrap();
+        std::fs::write(cfg.join("tmp").join("Fortnite.json"), json!({ "version": 16, "data": { "__required": { "tags": ["Core", "Base"] }, "hd": { "tags": ["CoreOptional"] } } }).to_string()).unwrap();
+        let tags = default_tags(&cfg, "Fortnite").unwrap();
+        assert_eq!(size_of(&files, &tags), 23); // each file once, no optional part
+        assert!(default_tags(&cfg, "Sugar").is_none()); // no parts: every file
+        assert_eq!(parts_name(&cfg, "UE_5.4"), Some(("UE_5.4".into(), 1)));
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }

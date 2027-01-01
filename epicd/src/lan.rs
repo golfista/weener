@@ -1063,6 +1063,41 @@ pub fn resume_file(cfg: &Path, app: &str) -> PathBuf {
     cfg.join("tmp").join(clean_filename(&format!("{app}.resume")))
 }
 
+/// Bytes of a game an earlier install finished in a library's Epic folder (`epic`), which legendary skips
+/// when it goes on: the files of its resume list that are there. Steam's window asked for room for the
+/// whole game again (2027-01-01: 19 of 47 GB done, 43 free, "not enough space").
+pub fn finished_bytes(cfg: &Path, app: &str, epic: &Path) -> u64 {
+    let Ok(list) = std::fs::read_to_string(resume_file(cfg, app)) else { return 0 };
+    let meta: Value = std::fs::read_to_string(cfg.join("metadata").join(format!("{app}.json"))).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let Some(folder) = meta["metadata"]["customAttributes"]["FolderName"]["value"].as_str().and_then(crate::libscan::safe_dir_name) else { return 0 };
+    let root = epic.join(folder);
+    let files: HashSet<&str> = list.lines().filter_map(|l| l.trim().split_once(':').map(|(_, f)| f)).collect();
+    files.into_iter().filter_map(|f| safe_join(&root, f)).filter_map(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+}
+
+#[cfg(test)]
+mod finished_tests {
+    #[test]
+    fn counts_what_an_earlier_install_finished() {
+        let d = std::env::temp_dir().join(format!("weener-finished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for p in ["cfg/tmp", "cfg/metadata", "epic/Game/A", "other"] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+        }
+        let (cfg, epic) = (d.join("cfg"), d.join("epic"));
+        std::fs::write(cfg.join("metadata/App.json"), r#"{"metadata":{"customAttributes":{"FolderName":{"value":"Game"}}}}"#).unwrap();
+        std::fs::write(epic.join("Game/A/one"), vec![0; 300]).unwrap();
+        std::fs::write(epic.join("Game/two"), vec![0; 50]).unwrap();
+        std::fs::write(epic.join("Game/unfinished"), vec![0; 999]).unwrap();
+        std::fs::write(epic.join("outside"), vec![0; 999]).unwrap();
+        assert_eq!(super::finished_bytes(&cfg, "App", &epic), 0); // no earlier install
+        std::fs::write(super::resume_file(&cfg, "App"), "aa:A/one\nbb:two\nbb:two\ncc:gone\ndd:../outside\n").unwrap();
+        assert_eq!(super::finished_bytes(&cfg, "App", &epic), 350); // each once, only what is there
+        assert_eq!(super::finished_bytes(&cfg, "App", &d.join("other")), 0); // another library has nothing
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Copies what the user's (or allowed) PCs on the local network have of the build this install or
 /// update needs into `dir`, before legendary runs. Returns when done, stopped (Stop Transfer,
 /// pause), or when no PC has anything useful; legendary then fetches the rest from Epic.
@@ -1577,7 +1612,8 @@ pub fn skip_shared_with_game(state: &State, cfg: &Path, game: &str, addon: &str)
     let Some(installed) = std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
     let (g, a) = (&installed[game], &installed[addon]);
     let (Some(version), Some(root)) = (g["version"].as_str(), g["install_path"].as_str()) else { return };
-    if a["install_path"].as_str() != Some(root) {
+    // (an add-on not installed yet goes into the game's folder too)
+    if a.is_object() && a["install_path"].as_str() != Some(root) {
         return;
     }
     let root = PathBuf::from(root);
@@ -1609,6 +1645,37 @@ pub fn skip_shared_with_game(state: &State, cfg: &Path, game: &str, addon: &str)
         Ok(()) => log(&format!("{addon}: {n} file(s) shared with {game}, already written by its update; not downloaded again")),
         Err(e) => log(&format!("{addon}: couldn't note the files shared with {game}: {e}")),
     }
+}
+
+/// What each add-on brings that its game doesn't (bytes on disk; a game not installed yet): only those
+/// with something. An add-on or game whose list can't be read counts as nothing.
+pub fn beyond_game(state: &State, cfg: &Path, game: &str, addons: &[String]) -> Vec<(String, u64)> {
+    let Ok(g) = list_files(state, cfg, game, None, true) else { return Vec::new() };
+    addons.iter().filter_map(|a| Some((a.clone(), only_in_addon(&g, &list_files(state, cfg, a, None, true).ok()?)))).filter(|(_, n)| *n > 0).collect()
+}
+
+fn only_in_addon(game: &HashMap<String, (String, u64)>, addon: &HashMap<String, (String, u64)>) -> u64 {
+    addon.iter().filter(|(f, v)| game.get(*f) != Some(*v)).map(|(_, (_, size))| *size).sum()
+}
+
+#[cfg(test)]
+mod beyond_tests {
+    #[test]
+    fn counts_only_what_the_game_lacks() {
+        let l = |v: &[(&str, &str, u64)]| v.iter().map(|(f, h, n)| (f.to_string(), (h.to_string(), *n))).collect::<std::collections::HashMap<_, _>>();
+        let game = l(&[("a", "1", 10), ("b", "2", 20)]);
+        assert_eq!(super::only_in_addon(&game, &l(&[("a", "1", 10), ("b", "2", 20)])), 0); // Fortnite's LEGO content
+        assert_eq!(super::only_in_addon(&game, &l(&[("a", "1", 10), ("b", "x", 21), ("c", "3", 300)])), 321);
+    }
+}
+
+/// Whether everything an add-on brings is already there with its game, file for file (Fortnite's LEGO
+/// and Save the World content: 13 GB that were downloaded a second time at install).
+pub fn all_in_game(state: &State, cfg: &Path, game: &str, addon: &str) -> bool {
+    let Some(installed) = std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
+    let Some(root) = installed[game]["install_path"].as_str().map(PathBuf::from) else { return false };
+    let (Ok(g), Ok(a)) = (list_files(state, cfg, game, None, false), list_files(state, cfg, addon, None, true)) else { return false };
+    !a.is_empty() && shared_lines(&g, &a, |f, size| safe_join(&root, f).and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.len() == size)).len() == a.len()
 }
 
 /// legendary resume lines (`sha1:path`) for the add-on's files that its game's build has with the
