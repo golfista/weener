@@ -1,13 +1,8 @@
 //! Epic sign-in.
 //!
-//! Two ways, both ending at Epic's `/id/api/redirect` page, which shows JSON containing a
-//! one-time `authorizationCode` that `legendary auth --code` exchanges for a login:
-//! - **In Steam:** the UI shows Epic's login in Steam's main-window browser (the one the Store
-//!   uses). epicd finds the redirect page among the CDP targets and reads the code.
-//! - **In your browser (Chrome…):** for Google/Apple/console sign-in, which embedded browsers
-//!   often can't do. The page opens in the system browser; the user copies it (Ctrl+A,
-//!   Ctrl+C) and epicd picks the code up from the clipboard. The clipboard is read only while
-//!   a sign-in is waiting, and only an Epic authorization code is taken from it.
+//! The UI shows Epic's login in Steam's main-window browser (the one the Store uses), or Big Picture's. It ends at
+//! Epic's `/id/api/redirect` page, which shows JSON with a one-time `authorizationCode` that `legendary auth --code`
+//! exchanges for a login; epicd finds that page among the CDP targets and reads the code. The clipboard is never read.
 //!
 //! The password never passes through weener.
 

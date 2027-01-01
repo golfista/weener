@@ -405,8 +405,13 @@ fn run_job(state: &Arc<State>, id: u64) {
     };
     publish(state);
     log(&format!("job {} {} {} started", job.id, job.kind, job.app_name));
+    if job.kind != "verify" {
+        crate::libscan::drop_file_list(state, &job.app_name);
+    }
 
     let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(&job.account);
+    // Programs of their own that are only registered with the game never come down with it (addons.rs).
+    let not_now = if matches!(job.kind.as_str(), "update" | "repair") { crate::addons::settle(state, &cfg, &job.app_name) } else { Vec::new() };
     let installed = crate::rpc::read_library(state)["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(job.app_name.as_str()))).map(|g| g["installed"].clone()).unwrap_or(Value::Null);
     if job.kind == "update" {
         let from = installed["version"].as_str().map(str::to_string);
@@ -428,19 +433,27 @@ fn run_job(state: &Arc<State>, id: u64) {
     }
     // Someone else on this PC downloads the same game: its copy is waited for (shared.rs). Not once this
     // PC has begun the download itself.
-    if job.kind == "install" && job.install_tags.is_none() && !crate::lan::resume_file(&cfg, &job.app_name).exists() {
-        if let Some(base) = job.base_path.as_deref() {
-            crate::shared::wait(state, id, &job.app_name, std::path::Path::new(base));
+    let changes = (job.kind == "install" || job.kind == "update") && job.install_tags.is_none();
+    if changes && !crate::lan::resume_file(&cfg, &job.app_name).exists() {
+        let epic = job.base_path.as_deref().filter(|_| job.kind == "install").map(std::path::Path::new);
+        if epic.is_some() || job.kind == "update" {
+            crate::shared::wait(state, id, &job.app_name, epic);
             if with_job(state, id, |j| j.state != "running").unwrap_or(true) {
                 publish(state);
                 return; // paused or removed while waiting
             }
         }
     }
+    // The build is on this PC already. (Not for an install whose game was put in the library meanwhile, or
+    // was there: that is taken over below.)
+    let there = job.kind == "install" && !crate::lan::resume_file(&cfg, &job.app_name).exists() && job.base_path.as_deref().is_some_and(|b| crate::libscan::existing_install(std::path::Path::new(b), &job.app_name, &cfg).is_some());
+    let staged = changes && !there && crate::lan::take_from_stage(state, id, &job.app_name, &cfg, job.kind == "update", job.base_path.as_deref());
     // Steam's local network game transfer: the files other PCs here have of the build are copied
     // first and legendary downloads only the rest (lan.rs), for installs and updates alike.
-    if (job.kind == "install" || job.kind == "update") && job.install_tags.is_none() {
-        crate::lan::transfer(state, id, &job.app_name, &cfg, job.kind == "update", job.base_path.as_deref());
+    if changes {
+        if !staged {
+            crate::lan::transfer(state, id, &job.app_name, &cfg, job.kind == "update", job.base_path.as_deref());
+        }
         if with_job(state, id, |j| j.state != "running").unwrap_or(true) {
             publish(state);
             return; // paused or removed while copying
@@ -455,6 +468,9 @@ fn run_job(state: &Arc<State>, id: u64) {
     // legendary continues from it instead of taking the folder over.
     let resuming = crate::lan::resume_file(&cfg, &job.app_name).exists();
     let mut args: Vec<String> = vec!["-y".into()];
+    if matches!(job.kind.as_str(), "repair" | "verify") || (job.kind == "update" && job.install_tags.is_none() && needs_verification(&cfg, &job.app_name)) {
+        crate::sdl::note_parts(state, &cfg, &job.app_name);
+    }
     // For a move between drives: the old folder, deleted once legendary has the new one.
     let mut remove_after: Option<std::path::PathBuf> = None;
     // An install that took over files already in the library (imported, then repaired).
@@ -478,9 +494,12 @@ fn run_job(state: &Arc<State>, id: u64) {
             let ok = crate::addons::import(state, &cfg, &job.app_name, &dir).map(|o| o.ok).unwrap_or(false);
             log(&format!("job {}: existing files in {} {}", job.id, dir.display(), if ok { "taken over; repairing" } else { "couldn't be taken over; installing" }));
             took_over.set(ok);
+            if ok {
+                crate::sdl::note_parts(state, &cfg, &job.app_name);
+            }
             ok
         }) => {
-            args.extend(["install".into(), job.app_name.clone(), "--repair".into()]);
+            args.extend(["install".into(), job.app_name.clone(), "--repair".into(), "--skip-sdl".into()]);
         }
         "install" | "update" => {
             args.extend(["install".into(), job.app_name.clone(), "--skip-sdl".into()]);
@@ -512,7 +531,8 @@ fn run_job(state: &Arc<State>, id: u64) {
                 args.extend(["--base-path".into(), base.clone()]);
             }
         }
-        "repair" => args.extend(["install".into(), job.app_name.clone(), "--repair".into()]),
+        // (--skip-sdl: legendary never asks for a game's parts on its console)
+        "repair" => args.extend(["install".into(), job.app_name.clone(), "--repair".into(), "--skip-sdl".into()]),
         "verify" => args.extend(["verify".into(), job.app_name.clone()]),
         "uninstall" => {
             // Steam shows its own uninstalls with a progress bar ("Uninstalling", status 2 with a
@@ -590,7 +610,7 @@ fn run_job(state: &Arc<State>, id: u64) {
     // patched like any add-on and skips what the game's update already wrote (lan::skip_shared_with_game).
     if job.kind == "update" && job.install_tags.is_none() {
         let (dlcs, _) = installed_addons(state, &job.app_name, &cfg);
-        for addon in dlcs.into_iter().filter(|a| needs_verification(&cfg, a)) {
+        for addon in dlcs.into_iter().filter(|a| needs_verification(&cfg, a) && !not_now.contains(a)) {
             log(&format!("job {id}: add-on {addon} of {} imported unchecked; checking it first", job.app_name));
             let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, &addon));
             let a: Vec<String> = ["-y", "install", addon.as_str(), "--repair"].iter().map(|x| x.to_string()).collect();
@@ -665,7 +685,9 @@ fn run_job(state: &Arc<State>, id: u64) {
         written_apps.push(addon);
     }
     if job.kind == "update" && job.install_tags.is_none() && run.exit_ok && with_job(state, id, |j| j.state == "running").unwrap_or(false) {
-        let (dlcs, standalone) = installed_addons(state, &job.app_name, &cfg);
+        let (mut dlcs, mut standalone) = installed_addons(state, &job.app_name, &cfg);
+        dlcs.retain(|a| !not_now.contains(a));
+        standalone.retain(|(a, _, _)| !not_now.contains(a));
         written_apps.extend(dlcs.iter().cloned());
         // An add-on with its own library entry (Unreal Editor for Fortnite) is its own app: its own
         // update, on its own row (user, 2026-12-09: "uefn should be separate").
@@ -695,7 +717,7 @@ fn run_job(state: &Arc<State>, id: u64) {
     // over files already there) also checks its add-ons that were imported with it unchecked, in the
     // same entry, like a Steam game's DLC.
     if (job.kind == "repair" || took_over.get()) && run.exit_ok && with_job(state, id, |j| j.state == "running").unwrap_or(false) {
-        for addon in unverified_addons(state, &job.app_name, &cfg) {
+        for addon in unverified_addons(state, &job.app_name, &cfg).into_iter().filter(|a| !not_now.contains(a)) {
             let base = with_job(state, id, |j| (j.downloaded_bytes.max(j.total_bytes), j.total_bytes.max(j.downloaded_bytes))).unwrap_or((0, 0));
             log(&format!("job {id}: checking add-on {addon} of {}", job.app_name));
             let _ = std::fs::remove_file(crate::lan::resume_file(&cfg, &addon));
@@ -719,7 +741,7 @@ fn run_job(state: &Arc<State>, id: u64) {
                 Ok(bad) if bad.is_empty() => log(&format!("job {id}: {app}: written files checked")),
                 Ok(bad) => {
                     log(&format!("job {id}: {app}: {} damaged file(s) ({}…); repairing", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
-                    let a: Vec<String> = ["-y", "install", app.as_str(), "--repair"].iter().map(|x| x.to_string()).collect();
+                    let a: Vec<String> = ["-y", "install", app.as_str(), "--repair", "--skip-sdl"].iter().map(|x| x.to_string()).collect();
                     let base = with_job(state, id, |j| (j.downloaded_bytes, j.total_bytes)).unwrap_or((0, 0));
                     match run_legendary(state, id, &a, &cfg, base) {
                         Ok(r) => run = Run { tail: r.tail, last_err: r.last_err, exit_ok: r.exit_ok, code: r.code },
@@ -781,6 +803,10 @@ fn run_job(state: &Arc<State>, id: u64) {
                     crate::egl::repoint(&job.app_name, &src, &dest);
                     crate::thirdparty::repoint(&job.app_name, &src, &dest);
                 }
+            }
+            // (before the job says "done": that is when it's looked for)
+            if job.kind != "uninstall" {
+                crate::libscan::write_file_list(state, &cfg, &job.app_name);
             }
         }
         with_job(state, id, |j| {
@@ -1486,17 +1512,40 @@ pub fn check_unverified(state: Arc<State>) {
             a.list.iter().map(|x| (x.id.clone(), a.config_dir(&x.id))).collect()
         };
         let read = |cfg: &std::path::Path| std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+        // Programs only registered with their game are settled first (addons.rs), while no job runs.
+        let mut not_now: Vec<(usize, String)> = Vec::new();
+        for (i, (_, cfg)) in accounts.iter().enumerate() {
+            let before = read(cfg);
+            let games: std::collections::BTreeSet<String> = before.as_object().into_iter().flat_map(|m| m.iter().filter(|(_, r)| r["is_dlc"] == json!(true) && r["needs_verification"] == json!(true)).map(|(a, _)| unverified_base(m, a))).collect();
+            for g in games {
+                while busy(&state) {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                not_now.extend(crate::addons::settle(&state, cfg, &g).into_iter().map(|a| (i, a)));
+            }
+            if read(cfg) != before {
+                crate::rpc::refresh_library_async(state.clone());
+            }
+        }
         let lists: Vec<Value> = accounts.iter().map(|(_, cfg)| read(cfg)).collect();
+        // The same install in two accounts: both know which parts of it are there.
+        for (i, list) in lists.iter().enumerate() {
+            for (app, rec) in list.as_object().into_iter().flatten().filter(|(_, r)| r["is_dlc"] != json!(true)) {
+                for (k, _) in lists.iter().enumerate().filter(|(k, other)| *k != i && same_checked_install(rec, &other[app.as_str()])) {
+                    crate::sdl::copy_parts(&accounts[k].1, &accounts[i].1, app);
+                }
+            }
+        }
         let mut queued: Vec<String> = Vec::new();
         for (i, (account, cfg)) in accounts.iter().enumerate() {
             let Some(map) = lists[i].as_object() else { continue };
             for (app, rec) in map {
-                if rec["needs_verification"].as_bool() != Some(true) {
+                if rec["needs_verification"].as_bool() != Some(true) || not_now.contains(&(i, app.clone())) {
                     continue;
                 }
-                let checked_elsewhere = lists.iter().enumerate().any(|(k, other)| k != i && same_checked_install(rec, &other[app.as_str()]));
-                if checked_elsewhere {
-                    if trust_checked(&state, cfg, app) {
+                let checked_elsewhere = lists.iter().enumerate().find(|(k, other)| *k != i && same_checked_install(rec, &other[app.as_str()]));
+                if let Some((_, other)) = checked_elsewhere {
+                    if !busy(&state) && adopt_checked(cfg, app, &other[app.as_str()]) {
                         log(&format!("{app}: checked under another account; trusted"));
                     }
                     continue;
@@ -1528,14 +1577,24 @@ fn unverified_base(installed: &serde_json::Map<String, Value>, app: &str) -> Str
     app.to_string()
 }
 
-/// Clears legendary's "needs verification" mark of `app` in this account's install list (its files
-/// were checked under another account). True when it was set and is now cleared. Only while no job
-/// runs (a running legendary writes the whole list when it ends), under the account's lock.
-pub fn trust_checked(state: &State, cfg: &std::path::Path, app: &str) -> bool {
-    if busy(state) {
+/// Clears legendary's "needs verification" mark of `app` in this account's install list when `other`, another
+/// account's record, is the same install and was checked; its parts and size are then the other's too. True when
+/// it was set and is now cleared. Only while no job runs (a running legendary writes the whole list when it ends),
+/// under the account's lock.
+pub fn adopt_checked(cfg: &std::path::Path, app: &str, other: &Value) -> bool {
+    let _lock = legendary::AccountLock::take(cfg);
+    let file = cfg.join("installed.json");
+    let Some(mut v) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return false };
+    if v[app]["needs_verification"].as_bool() != Some(true) || !same_checked_install(&v[app], other) {
         return false;
     }
-    mark_checked(cfg, app)
+    v[app]["needs_verification"] = Value::Bool(false);
+    for k in ["install_tags", "install_size"] {
+        if !other[k].is_null() {
+            v[app][k] = other[k].clone();
+        }
+    }
+    serde_json::to_string_pretty(&v).ok().is_some_and(|t| crate::sys::write_atomic(&file, t).is_ok())
 }
 
 /// Clears legendary's "needs verification" mark of `app`: its files were just checked (a repair,

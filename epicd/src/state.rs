@@ -60,6 +60,9 @@ impl State {
 
     /// Pushes an event to the UI (`__weener.on(event, …)` listeners).
     pub fn emit(&self, event: &str, payload: Value) {
+        if event == "accounts.changed" {
+            crate::outside::changed(self, &payload);
+        }
         let expr = format!("window.__weener && window.__weener.ipc.emit({}, {})", json!(event), payload);
         // Before epicd has attached to Steam's UI there is nobody to tell (the UI asks for the state
         // when it starts): not worth a log line.

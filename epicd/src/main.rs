@@ -10,10 +10,12 @@
 mod accounts;
 mod addon;
 mod addons;
+mod ask;
 mod avatar;
 mod cloud;
 mod crash;
 mod freegames;
+mod gameenv;
 mod quality;
 mod art;
 mod cdp;
@@ -37,6 +39,7 @@ mod links;
 mod msg;
 mod news;
 mod orphans;
+mod outside;
 mod played;
 mod prehash;
 mod prereqs;
@@ -615,6 +618,10 @@ fn main() {
     art::start_watch(state.clone());
     // Downloads of other people on this PC (shared.rs).
     shared::start(state.clone());
+    // An account question from before this start is over (ask.rs).
+    ask::close(&state.data_dir, None);
+    // weener's accounts for that program (outside.rs).
+    outside::start(state.clone());
     freegames::start(state.clone());
     addon::start(state.clone());
     // Epic launcher links open through weener (user, 2026-12-08).
@@ -1064,7 +1071,7 @@ mod log_tests {
 mod version_tests {
     #[test]
     fn label_matches_the_shown_version() {
-        assert_eq!(super::version_label(), "0.12.8-alpha");
+        assert_eq!(super::version_label(), "0.12.9-alpha");
         assert_eq!(super::pids_from_tasklist("\"steam.exe\",\"1234\",\"Console\",\"1\",\"300,000 K\"\r\n\"steam.exe\",\"88\",\"Console\",\"1\",\"1 K\""), vec![1234, 88]);
         assert!(super::pids_from_tasklist("INFO: No tasks are running which match the specified criteria.").is_empty());
         assert_eq!(super::label_of("0.12.1-alpha"), "0.12.1-alpha");

@@ -6,7 +6,8 @@ import { reportUiError } from './boot/early'; // first of all: startup errors re
 import { installInstalledFilter } from './patches/installedFilter';
 import { mobxTrace } from './debug/mobxTrace'; // first: hooks MobX before Steam creates it (debug flag only)
 import { mobxRecoveries, startMobxGuard } from './steam/mobxGuard';
-import { openGuide, startOnboarding } from './pages/Onboarding';
+import { startSharingFaces } from './epic/avatars';
+import { openGuide, startAddFromOutside, startOnboarding } from './pages/Onboarding';
 import { applyFreeHider, hiddenByWeener, startFreeHider, unhideFree } from './epic/freeHider';
 import { applyUnplayedHider, hiddenUnplayed, startUnplayedHider, unhideUnplayed } from './epic/unplayedHider';
 import { claimIconPatch, startFreeClaimNotes, testClaimNotification } from './epic/freeClaimNotes';
@@ -164,6 +165,8 @@ import { VERSION_LABEL as VERSION } from './version';
   startMobxGuard();
   // weener's first-run guide (once, after Steam has settled).
   startOnboarding();
+  startAddFromOutside();
+  startSharingFaces();
   startFreeHider();
   startUnplayedHider();
   // Free games weener claimed, in Steam's notification list (the bell).

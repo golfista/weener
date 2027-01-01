@@ -35,8 +35,7 @@ import {
   onEpicAccountsChanged,
   onEpicBalanceChanged,
   refreshEpicBalance,
-  switchEpicAccount,
-} from '../patches/epicAccount';
+  switchEpicAccount, openChangeAccount } from '../patches/epicAccount';
 import { learnSteamClass } from '../steam/classes';
 import { startEpicSignIn } from './login';
 import { epicBalanceShown, usePillPrefs } from './pillPrefs';
@@ -302,7 +301,7 @@ function epicRow(type: any, props: any, create: any): any {
       ...box.props,
       children: [
         signOut ? create(signOut.type, { ...signOut.props, onClick: () => openHiddenMenu(0) }, 's') : null,
-        change ? create(change.type, { ...change.props, onClick: () => void openEpicAccountChooser({}).then((ok) => ok || openHiddenMenu(1)) }, 'c') : null,
+        change ? create(change.type, { ...change.props, onClick: () => void openEpicAccountChooser({}).then((ok) => ok || openChangeAccount()) }, 'c') : null,
         menus,
       ],
     });

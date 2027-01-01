@@ -21,6 +21,7 @@ import { mainWindow, openInSteamBrowser } from '../steam/router';
 import { steamChunkExports } from '../steam/modules';
 import { showMoveContent } from '../epic/moveDialog';
 import { bigPictureOnScreen } from '../epic/accountChooser';
+import { anyEpicGameRunning } from '../epic/launching';
 import { settingsParts } from '../steam/settingsParts';
 import { Group, TextInput } from '../steam/controls';
 import { t, tn, steamText, formatNumber } from '../i18n';
@@ -967,6 +968,36 @@ export function openGuide(fromStart = false): boolean {
   return true;
 }
 
+/**
+ * "Add an account" asked for in a PC's own program over Steam (epicd outside.rs; user, 2027-01-01): Epic's
+ * sign-in page in the window the person sees. epicd asks again every second until Steam can show it.
+ */
+let addAsked = false;
+export function startAddFromOutside() {
+  on('accounts.addHere', async (r: any) => {
+    // (Steam has settled, as for the guide: its start goes to the library's home after this runs)
+    if (!r || !r.id || addAsked || performance.now() < 6000 || anyEpicGameRunning()) return;
+    const bp = bigPictureOnScreen();
+    if (bp ? !bigPictureWindow() : !mainWindow()) return;
+    addAsked = true;
+    try {
+      const have: any = await call('accounts.list');
+      if (!(await call('accounts.addOpened', { id: r.id }))) return;
+      // the guide in Big Picture lies over its browser: it steps aside and comes back after
+      const guide = bp && !!open;
+      if (guide) {
+        bigPictureSignIn = true;
+        closeGuide(false);
+      }
+      startEpicSignIn((have.accounts || []).length > 0, bp ? openInBigPictureWeb : undefined, { guide });
+    } catch (e) {
+      console.warn('[weener] adding an account', e);
+    } finally {
+      addAsked = false;
+    }
+  });
+}
+
 /** First run: once Steam has settled and the guide hasn't been seen. */
 export function startOnboarding() {
   watchPendingImport();
@@ -976,6 +1007,7 @@ export function startOnboarding() {
     // Steam's window and dialog parts may not be there yet. A Steam that starts in Big Picture has
     // no desktop window until the person leaves Big Picture: the guide waits for it however long
     // that takes (it used to give up after a minute; seen on the second PC, 2026-12-09).
-    while (!openGuide(true)) await new Promise((r) => setTimeout(r, 3000));
+    // (not over a sign-in under way: one asked for outside Steam opens right after the start)
+    while (['waiting', 'signing-in'].includes(loginStatus()?.state || '') || !openGuide(true)) await new Promise((r) => setTimeout(r, 3000));
   }, 6000);
 }

@@ -1034,9 +1034,37 @@ fn clean_filename(s: &str) -> String {
     s.chars().filter(|c| !"<>:\"/\\|?*".contains(*c)).collect()
 }
 
+/// An installed game's folder, build, and the files of that build as legendary lists them
+/// (`{ filename, sha_hash, file_size, install_tags }`), from the account's own copy of its manifest.
+pub fn installed_files(state: &State, cfg: &Path, app: &str) -> Result<(PathBuf, String, Value), String> {
+    let installed: Value = std::fs::read_to_string(cfg.join("installed.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("no install list")?;
+    let (Some(version), Some(root)) = (installed[app]["version"].as_str(), installed[app]["install_path"].as_str()) else { return Err("not installed".into()) };
+    let named = |n: String| cfg.join("manifests").join(format!("{}.manifest", clean_filename(&n)));
+    let manifest = [named(format!("{app}_Windows_{version}")), named(format!("{app}_{version}"))].into_iter().find(|m| m.exists()).ok_or("no file list for the installed build")?;
+    let list = state.legendary.json(cfg, &["list-files", app, "--json", "--manifest", &manifest.to_string_lossy()])?;
+    Ok((PathBuf::from(root), version.to_string(), list))
+}
+
+/// The files of an app's installed build, else of the one Epic has now: name → (sha1, size).
+pub fn files_of(state: &State, cfg: &Path, app: &str) -> Option<HashMap<String, (String, u64)>> {
+    installed_files(state, cfg, app).map(|(_, _, l)| l).or_else(|_| list_raw(state, cfg, app, None, false)).ok().map(|l| as_map(&l)).filter(|m| !m.is_empty())
+}
+
 /// A build's files from legendary (`list-files --json`): the installed build's (`manifest`), or the
 /// newest on Epic's servers (`latest`).
 fn list_files(state: &State, cfg: &Path, app: &str, manifest: Option<&Path>, latest: bool) -> Result<HashMap<String, (String, u64)>, String> {
+    Ok(as_map(&list_raw(state, cfg, app, manifest, latest)?))
+}
+
+fn as_map(v: &Value) -> HashMap<String, (String, u64)> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some((f["filename"].as_str()?.to_string(), (f["sha_hash"].as_str()?.to_ascii_lowercase(), f["file_size"].as_u64()?))))
+        .collect()
+}
+
+fn list_raw(state: &State, cfg: &Path, app: &str, manifest: Option<&Path>, latest: bool) -> Result<Value, String> {
     let m = manifest.map(|m| m.to_string_lossy().to_string());
     let mut args = vec!["list-files", app, "--json"];
     if let Some(m) = &m {
@@ -1048,12 +1076,7 @@ fn list_files(state: &State, cfg: &Path, app: &str, manifest: Option<&Path>, lat
     if !out.ok {
         return Err(format!("couldn't read the game's file list: {}", crate::legendary::last_error(&out.stderr)));
     }
-    let v: Value = serde_json::from_str(&out.stdout).map_err(|_| "couldn't read the game's file list")?;
-    Ok(v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|f| Some((f["filename"].as_str()?.to_string(), (f["sha_hash"].as_str()?.to_ascii_lowercase(), f["file_size"].as_u64()?))))
-        .collect())
+    serde_json::from_str(&out.stdout).map_err(|_| "couldn't read the game's file list".to_string())
 }
 
 // ---- Receiving: copying a build's files before legendary runs --------------------------------
@@ -1098,6 +1121,242 @@ mod finished_tests {
     }
 }
 
+/// What an install or update still needs: where it goes, legendary's resume file, and (file, sha1, size).
+struct Needed {
+    dir: PathBuf,
+    rf: PathBuf,
+    files: Vec<(String, String, u64)>,
+}
+
+/// `changed`: an update's changed files too, not only the ones new in the build.
+fn needed(state: &State, cfg: &Path, app: &str, update: bool, base_path: Option<&str>, changed: bool) -> Result<Needed, String> {
+    // The build to install, and (an update) the build installed now.
+    let mut target = list_raw(state, cfg, app, None, update)?;
+    // (of a game installed in parts only the chosen ones: legendary deletes the others again)
+    if let (Some(tags), Some(files)) = (crate::sdl::chosen_tags(cfg, app), target.as_array_mut()) {
+        files.retain(|f| crate::sdl::wanted(f, &tags));
+    }
+    let target = as_map(&target);
+    let lib = crate::rpc::read_library(state);
+    let game = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app)).cloned().unwrap_or(Value::Null);
+    let dir = if update {
+        PathBuf::from(game["installed"]["path"].as_str().ok_or("not installed")?)
+    } else {
+        let folder = std::fs::read_to_string(cfg.join("metadata").join(format!("{app}.json")))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|m| m["metadata"]["customAttributes"]["FolderName"]["value"].as_str().map(str::to_string));
+        Path::new(base_path.ok_or("no library folder")?).join(folder.ok_or("no folder name in its metadata")?)
+    };
+    let old: HashMap<String, (String, u64)> = if update {
+        let v = game["installed"]["version"].as_str().unwrap_or("");
+        let m = cfg.join("manifests").join(format!("{}.manifest", clean_filename(&format!("{app}_Windows_{v}"))));
+        list_files(state, cfg, app, Some(&m), false).unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    let rf = resume_file(cfg, app);
+    let done: HashSet<String> = std::fs::read_to_string(&rf).unwrap_or_default().lines().filter_map(|l| l.split_once(':').map(|(_, f)| f.to_string())).collect();
+    if update && old.is_empty() {
+        return Err("couldn't read the installed build's files; updating from Epic".into());
+    }
+    let mut files: Vec<(String, String, u64)> = target.into_iter().filter(|(f, (sha, _))| old.get(f).is_none_or(|o| changed && o.0 != *sha) && !done.contains(f)).map(|(f, (sha, size))| (f, sha, size)).collect();
+    files.sort();
+    Ok(Needed { dir, rf, files })
+}
+
+/// legendary stops at "Download size is 0" without recording the install (a new install then fails, an
+/// update never records its version): when everything it needs is there, the smallest file is left for
+/// legendary to download, so it finishes its own way.
+fn leave_one(plan: &mut Vec<(String, String, u64)>, needed: usize) {
+    if plan.len() == needed {
+        if let Some(i) = plan.iter().enumerate().filter(|(_, p)| p.2 > 0).min_by_key(|(_, p)| p.2).map(|(i, _)| i) {
+            plan.remove(i);
+        }
+    }
+}
+
+/// The build is already on this PC, kept by the program that shares games between its people (shared.rs;
+/// user, 2027-01-01: "remember the game files need to share"): every new or changed file is taken from there
+/// before legendary runs, sharing its disk space where the drive can. They are checked with everything else
+/// the job wrote (`check_written`). True when files were taken.
+pub fn take_from_stage(state: &Arc<State>, job_id: u64, app: &str, cfg: &Path, update: bool, base_path: Option<&str>) -> bool {
+    let Some((stage, device)) = crate::shared::stage_of(state, app) else { return false };
+    let Needed { dir, rf, files } = match needed(state, cfg, app, update, base_path, true) {
+        Ok(n) => n,
+        Err(e) => {
+            log(&format!("{app}: this PC's copy of the build isn't used: {e}"));
+            return false;
+        }
+    };
+    let mut plan: Vec<(String, String, u64)> = files.iter().filter(|(f, _, size)| safe_join(&stage, f).and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.is_file() && m.len() == *size)).cloned().collect();
+    leave_one(&mut plan, files.len());
+    if plan.is_empty() {
+        return false;
+    }
+    let total: u64 = plan.iter().map(|p| p.2).sum();
+    crate::jobs::with_job(state, job_id, |j| (j.lan_peer = Some(device), j.total_bytes = total, j.downloaded_bytes = 0, j.written_bytes = 0, j.percent = 0.0));
+    crate::jobs::publish(state);
+    let free = || crate::space::free(state, &dir);
+    let mut shown = Instant::now();
+    let taken = take_files(&stage, &dir, &rf, &plan, &free, &mut |done| {
+        if shown.elapsed() >= Duration::from_millis(500) {
+            shown = Instant::now();
+            crate::jobs::with_job(state, job_id, |j| (j.downloaded_bytes = done, j.written_bytes = done, j.percent = (done as f64 * 100.0 / total.max(1) as f64).min(99.9)));
+            crate::jobs::publish_progress(state);
+        }
+        crate::jobs::with_job(state, job_id, |j| j.state == "running").unwrap_or(false)
+    });
+    log(&format!(
+        "{app}: {} of {} files ({} MB) taken from this PC's copy of the build, {} sharing its disk space{}",
+        taken.files,
+        files.len(),
+        taken.bytes / 1_000_000,
+        taken.shared,
+        taken.stopped.map(|e| format!("; stopped: {e}")).unwrap_or_default()
+    ));
+    crate::jobs::with_job(state, job_id, |j| {
+        j.lan_peer = None;
+        j.lan_bytes = j.lan_bytes.saturating_add(taken.bytes);
+        (j.downloaded_bytes, j.written_bytes, j.percent) = (0, 0, 0.0);
+    });
+    crate::jobs::publish(state);
+    taken.files > 0
+}
+
+#[derive(Default, Debug)]
+struct Taken {
+    files: usize,
+    bytes: u64,
+    /// Of them, the files that share their disk space with the stage's.
+    shared: usize,
+    stopped: Option<String>,
+}
+
+/// `go_on(bytes so far)`: false stops between two files.
+fn take_files(stage: &Path, dir: &Path, rf: &Path, plan: &[(String, String, u64)], free: &dyn Fn() -> u64, go_on: &mut dyn FnMut(u64) -> bool) -> Taken {
+    let mut t = Taken::default();
+    let _ = std::fs::create_dir_all(rf.parent().unwrap_or(dir));
+    let mut resume = match std::fs::OpenOptions::new().create(true).append(true).open(rf) {
+        Ok(f) => f,
+        Err(e) => return Taken { stopped: Some(format!("can't write legendary's resume file: {e}")), ..t },
+    };
+    for (file, sha, size) in plan {
+        if !go_on(t.bytes) {
+            break;
+        }
+        let (Some(src), Some(dest)) = (safe_join(stage, file), dest_path(dir, file)) else { continue };
+        let tmp = dest.with_file_name(format!("{}.weenerlan", dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+        let r = (|| -> Result<bool, String> {
+            std::fs::create_dir_all(dest.parent().unwrap_or(dir)).map_err(|e| e.to_string())?;
+            let shares = clone_file(&src, &tmp);
+            if !shares {
+                if free() < size.saturating_add(crate::space::HEADROOM) {
+                    return Err("not enough space for a copy".into());
+                }
+                std::fs::copy(&src, &tmp).map_err(|e| e.to_string())?;
+            }
+            if std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0) != *size {
+                return Err(format!("{file} changed while it was copied"));
+            }
+            std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+            // Recorded for legendary right away; a file it can't record is removed (legendary would
+            // otherwise patch the new file as the old build's).
+            writeln!(resume, "{sha}:{file}").map_err(|e| {
+                let _ = std::fs::remove_file(&dest);
+                format!("couldn't record it in legendary's resume file: {e}")
+            })?;
+            Ok(shares)
+        })();
+        match r {
+            Ok(shares) => {
+                t.files += 1;
+                t.bytes += size;
+                t.shared += usize::from(shares);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                t.stopped = Some(e);
+                break;
+            }
+        }
+    }
+    t
+}
+
+/// A copy that shares its disk space with `src` (btrfs, XFS…) until one of them changes; false where the
+/// drive can't, or the two aren't on the same one.
+fn clone_file(src: &Path, dest: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const FICLONE: u32 = 0x4004_9409;
+        let (Ok(from), Ok(to)) = (std::fs::File::open(src), std::fs::File::create(dest)) else { return false };
+        // SAFETY: both descriptors are open for the whole call, which takes no pointers.
+        return unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as _, from.as_raw_fd()) } == 0;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (src, dest);
+        false
+    }
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    /// By hand on a drive that can share space: WEENER_STAGE_DIR = a folder on it.
+    #[test]
+    fn a_build_on_this_pc_is_taken_file_by_file() {
+        let base = std::env::var("WEENER_STAGE_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+        let d = base.join(format!("weener-stage-{}", std::process::id()));
+        let (stage, game, rf) = (d.join("stage"), d.join("Game"), d.join("tmp/Game.resume"));
+        std::fs::create_dir_all(stage.join("Content")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let big = vec![7u8; 300_000];
+        std::fs::write(stage.join("Content/new.pak"), &big).unwrap();
+        std::fs::write(stage.join("changed.pak"), b"new build").unwrap();
+        std::fs::write(stage.join("odd.pak"), b"longer than listed").unwrap();
+        std::fs::write(d.join("outside"), b"123").unwrap();
+        std::fs::write(game.join("changed.pak"), b"old").unwrap();
+        std::fs::write(game.join("save.sav"), b"mine").unwrap();
+        let p = |f: &str, s: u64| (f.to_string(), format!("sha-{f}"), s);
+        let lots = || u64::MAX;
+        let t = take_files(&stage, &game, &rf, &[p("../outside", 3), p("Content/new.pak", 300_000), p("changed.pak", 9)], &lots, &mut |_| true);
+        assert_eq!((t.files, t.bytes, &t.stopped), (2, 300_009, &None));
+        assert_eq!(t.shared, if std::env::var_os("WEENER_STAGE_DIR").is_some() { 2 } else { t.shared });
+        assert_eq!(std::fs::read(game.join("Content/new.pak")).unwrap(), big);
+        assert_eq!(std::fs::read(game.join("changed.pak")).unwrap(), b"new build");
+        assert_eq!(std::fs::read(game.join("save.sav")).unwrap(), b"mine");
+        assert_eq!(std::fs::read_to_string(&rf).unwrap(), "sha-Content/new.pak:Content/new.pak\nsha-changed.pak:changed.pak\n");
+        // what is written later goes into the person's own copy only
+        std::fs::write(game.join("changed.pak"), b"patched!!").unwrap();
+        assert_eq!(std::fs::read(stage.join("changed.pak")).unwrap(), b"new build");
+        // a file of another size than Epic's stops it and leaves the old one
+        std::fs::write(game.join("odd.pak"), b"old").unwrap();
+        let t = take_files(&stage, &game, &rf, &[p("odd.pak", 4)], &lots, &mut |_| true);
+        assert!(t.files == 0 && t.stopped.is_some());
+        assert_eq!(std::fs::read(game.join("odd.pak")).unwrap(), b"old");
+        assert!(!game.join("odd.pak.weenerlan").exists());
+        // paused: nothing more is taken; no space where it has to be a real copy
+        assert_eq!(take_files(&stage, &game, &rf, &[p("changed.pak", 9)], &lots, &mut |_| false).files, 0);
+        let t = take_files(&stage, &game, &rf, &[p("changed.pak", 9)], &|| 10, &mut |_| true);
+        assert_eq!(t.files, t.shared);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn one_file_is_left_for_legendary() {
+        let p = |f: &str, s: u64| (f.to_string(), String::new(), s);
+        let mut all = vec![p("a", 5), p("empty", 0), p("b", 2)];
+        leave_one(&mut all, 3);
+        assert_eq!(all, [p("a", 5), p("empty", 0)]);
+        leave_one(&mut all, 3);
+        assert_eq!(all.len(), 2);
+    }
+}
+
 /// Copies what the user's (or allowed) PCs on the local network have of the build this install or
 /// update needs into `dir`, before legendary runs. Returns when done, stopped (Stop Transfer,
 /// pause), or when no PC has anything useful; legendary then fetches the rest from Epic.
@@ -1122,52 +1381,19 @@ pub fn transfer(state: &Arc<State>, job_id: u64, app: &str, cfg: &Path, update: 
         return;
     }
     lan.stop_transfer.store(false, Ordering::SeqCst);
-    // The build to install, and (an update) the build installed now.
-    let target = match list_files(state, cfg, app, None, update) {
-        Ok(t) => t,
+    // An update copies only files that are new in the build: legendary patches a changed file chunk by
+    // chunk, downloading far less than the whole file (a Fortnite update changed 309 files, 130 GB, 2026-12-09).
+    let Needed { dir, rf, files: needed } = match needed(state, cfg, app, update, base_path, false) {
+        Ok(n) => n,
         Err(e) => return log(&format!("local network: {app}: {e}")),
     };
-    let lib = crate::rpc::read_library(state);
-    let game = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app)).cloned().unwrap_or(Value::Null);
-    let dir = if update {
-        match game["installed"]["path"].as_str() {
-            Some(p) => PathBuf::from(p),
-            None => return,
-        }
-    } else {
-        let Some(base) = base_path else { return };
-        let folder = std::fs::read_to_string(cfg.join("metadata").join(format!("{app}.json")))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|m| m["metadata"]["customAttributes"]["FolderName"]["value"].as_str().map(str::to_string));
-        match folder {
-            Some(f) => Path::new(base).join(f),
-            None => return log(&format!("local network: {app}: no folder name in its metadata")),
-        }
-    };
-    let old: HashMap<String, (String, u64)> = if update {
-        let v = game["installed"]["version"].as_str().unwrap_or("");
-        let m = cfg.join("manifests").join(format!("{}.manifest", clean_filename(&format!("{app}_Windows_{v}"))));
-        list_files(state, cfg, app, Some(&m), false).unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
-    let rf = resume_file(cfg, app);
-    let done: HashSet<String> = std::fs::read_to_string(&rf).unwrap_or_default().lines().filter_map(|l| l.split_once(':').map(|(_, f)| f.to_string())).collect();
-    if update && old.is_empty() {
-        return log(&format!("local network: {app}: couldn't read the installed build's files; updating from Epic"));
-    }
-    // Files this PC still needs and not copied already. An update copies only files that are new in
-    // the build: legendary patches a changed file chunk by chunk, downloading far less than the
-    // whole file (a Fortnite update changed 309 files, 130 GB, 2026-12-09).
-    let needed: Vec<(&String, &(String, u64))> = target.iter().filter(|(f, (sha, _))| if update { !old.contains_key(*f) } else { old.get(*f).map(|o| &o.0) != Some(sha) } && !done.contains(*f)).collect();
     if needed.is_empty() {
         return;
     }
     // Nothing is copied that the drive can't hold (user, 2026-12-13: copies from another PC
     // never checked free space): an install needs all of what's left of the build, an update at
     // least its new files. Then legendary's own check gives Steam's "Not enough free disk space".
-    let need: u64 = needed.iter().map(|(_, (_, size))| *size).sum();
+    let need: u64 = needed.iter().map(|(_, _, size)| *size).sum();
     let free = crate::space::free(state, &dir);
     if free < need.saturating_add(crate::space::HEADROOM) {
         return log(&format!("local network: {app}: not copying, the drive has {} MB free and the files need {} MB", free / 1_000_000, need / 1_000_000));
@@ -1178,15 +1404,8 @@ pub fn transfer(state: &Arc<State>, job_id: u64, app: &str, cfg: &Path, update: 
             Err(_) => continue,
         };
         let theirs: HashMap<&str, &str> = list["files"].as_array().into_iter().flatten().filter_map(|f| Some((f[0].as_str()?, f[1].as_str()?))).collect();
-        let mut plan: Vec<(String, String, u64)> = needed.iter().filter(|(f, (sha, _))| theirs.get(f.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(sha))).map(|(f, (sha, size))| ((*f).clone(), sha.clone(), *size)).collect();
-        // legendary stops at "Download size is 0" without recording the install (a new install
-        // then fails, an update never records its version): when this PC has every file, the
-        // smallest one is left for legendary to download, so it finishes the install its own way.
-        if plan.len() == needed.len() {
-            if let Some(i) = plan.iter().enumerate().filter(|(_, p)| p.2 > 0).min_by_key(|(_, p)| p.2).map(|(i, _)| i) {
-                plan.remove(i);
-            }
-        }
+        let mut plan: Vec<(String, String, u64)> = needed.iter().filter(|(f, sha, _)| theirs.get(f.as_str()).is_some_and(|s| s.eq_ignore_ascii_case(sha))).cloned().collect();
+        leave_one(&mut plan, needed.len());
         if plan.is_empty() {
             continue;
         }

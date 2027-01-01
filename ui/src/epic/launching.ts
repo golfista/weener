@@ -51,6 +51,11 @@ export function runningEpicAppId(): number | undefined {
   return undefined;
 }
 
+/** Epic's launcher is there for this game: starting it, or running it. */
+export function launchUnderWay(appId: number): boolean {
+  return launches.has(appId);
+}
+
 export function onLaunchChanged(cb: () => void): () => void {
   listeners.add(cb);
   return () => listeners.delete(cb);

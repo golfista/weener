@@ -5,6 +5,22 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.9-alpha, 1 january 2027
+
+please update if you play fortnite with weener.
+
+### fixes
+- **importing fortnite**: the check after bringing in a fortnite that was already on your pc always stopped with an error
+  ("eof when reading a line"), so missing or damaged files weren't repaired. it now finishes, and only looks after the parts
+  of fortnite you have.
+- **no unreal editor through a second epic account**: starting fortnite with another of your epic accounts could download the
+  unreal editor for fortnite (26 gb) by itself after the next steam start. it no longer does. if the editor was only half
+  downloaded that way, weener stops there; it doesn't delete the files it already got.
+- **updates with a second epic account** bring only the parts of fortnite you have, not all of it.
+- **account window in big picture**: "change account" and the question which epic account to play with now show up in big
+  picture with only one saved steam sign-in. before, play could wait for a window nobody saw.
+- **signing out** of an epic account also deletes its picture, and weener checks that the saved sign-in is really gone.
+
 ## 0.12.8-alpha, 1 january 2027
 
 ### installs and downloads

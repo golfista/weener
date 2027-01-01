@@ -11,6 +11,10 @@
 //!   ("Transferring game files on local network from device"), and Install waits for it. Stop Transfer
 //!   downloads it here instead. So does the other download pausing, failing or going quiet.
 //!
+//! - After an update the program keeps a copy of the new build's files and names it in the same file:
+//!   `"_stages": { "<AppName>": { "version", "folder" } }`. An update (or install) of that build takes the files
+//!   from there instead of from Epic (lan.rs `take_from_stage`), and waits for a download that will bring one.
+//!
 //! Only on a Linux PC where `SHARED` names a file that exists; everywhere else nothing is read or written. A job that only
 //! waits is not in `progress.json`: two people can't wait for each other.
 
@@ -40,6 +44,11 @@ fn file() -> Option<PathBuf> {
     #[cfg(not(test))]
     let f = PathBuf::from(std::env::var_os(SHARED)?);
     (cfg!(target_os = "linux") && f.is_file()).then_some(f)
+}
+
+/// This PC has a program of its own beside weener, for several people.
+pub fn on() -> bool {
+    file().is_some()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +111,21 @@ pub fn coming(state: &State, app: &str) -> bool {
     want.is_some_and(|w| read().1.iter().any(|(a, e)| a == app && e.coming() && same_build(&e.version, &w)))
 }
 
+/// The folder with the files of that very build, if this PC's program keeps one.
+fn stage_in(text: &str, app: &str, version: &str) -> Option<PathBuf> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let s = &v["_stages"][app];
+    let dir = PathBuf::from(s["folder"].as_str()?);
+    (!version.is_empty() && s["version"].as_str() == Some(version) && dir.is_absolute() && dir.is_dir()).then_some(dir)
+}
+
+/// The files of the build Epic has now of a game owned here, on this PC; and the PC's name.
+pub fn stage_of(state: &State, app: &str) -> Option<(PathBuf, String)> {
+    let text = std::fs::read_to_string(file()?).ok().filter(|t| t.len() <= 256 * 1024)?;
+    let dir = stage_in(&text, app, &latest(&crate::rpc::read_library(state), app)?)?;
+    Some((dir, parse(&text, 0).0))
+}
+
 /// A finished copy: its manifest (written last) and its folder are in the library.
 fn arrived(epic: &Path, app: &str) -> bool {
     let m: Value = std::fs::read_to_string(epic.join(format!("weenermanifest_{}.json", crate::launch::file_name(app)))).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
@@ -143,10 +167,12 @@ fn next(entry: Option<&Entry>, here: bool, stop: bool, seen: Option<Instant>, en
     }
 }
 
-/// Before an install downloads: while somebody else here fetches the same build, it waits and shows that
-/// progress. Returns when the copy has arrived, or it's time to download here.
-pub fn wait(state: &Arc<State>, id: u64, app: &str, epic: &Path) {
-    if !coming(state, app) || arrived(epic, app) {
+/// Before an install or update downloads: while somebody else here fetches the same build, it waits and shows
+/// that progress. Returns when the copy has arrived, or it's time to download here. `epic`: where an
+/// install's copy is put (an update's files come from the stage).
+pub fn wait(state: &Arc<State>, id: u64, app: &str, epic: Option<&Path>) {
+    let here = || epic.is_some_and(|e| arrived(e, app)) || stage_of(state, app).is_some();
+    if !coming(state, app) || here() {
         return;
     }
     let want = latest(&crate::rpc::read_library(state), app).unwrap_or_default();
@@ -167,7 +193,7 @@ pub fn wait(state: &Arc<State>, id: u64, app: &str, epic: &Path) {
         if ended.is_none() && entry.as_ref().is_some_and(|e| matches!(e.state.as_str(), "done" | "ready")) {
             ended = Some(now);
         }
-        let here = arrived(epic, app);
+        let here = here();
         if next(entry.as_ref(), here, STOP.load(Ordering::SeqCst), seen, ended, now) == Next::Go {
             crate::log(&format!("job {id}: {app}: {}", if here { "the copy has arrived" } else { "no copy from the other download; downloading it here" }));
             break;
@@ -232,6 +258,9 @@ pub fn start(state: Arc<State>) {
     if !cfg!(target_os = "linux") {
         return;
     }
+    // (also while the file itself isn't there: the launcher then knows that it couldn't be read)
+    #[cfg(not(test))]
+    crate::gameenv::note_path(&state.data_dir, std::env::var_os(SHARED).filter(|p| !p.is_empty()).map(PathBuf::from).as_deref());
     std::thread::spawn(move || {
         let out = state.data_dir.join("progress.json");
         let _ = std::fs::remove_file(&out); // from a weener that stopped mid-download
@@ -412,7 +441,7 @@ mod tests {
         std::fs::write(&shared, "{}").unwrap();
         *FILE.lock().unwrap() = Some(shared.clone());
         // a downloads; each round: (its job's state then, what b does)
-        for round in ["done", "error", "stop"] {
+        for round in ["done", "error", "stop", "stage"] {
             jobs::with_job(&a, ja, |j| (j.state, j.downloaded_bytes, j.total_bytes, j.finished_at) = ("running".into(), 26, 100, 0));
             let t = Instant::now();
             // (not the "done" the round before left)
@@ -425,7 +454,7 @@ mod tests {
             let jb = add(&b);
             let waiting = {
                 let (b, epic) = (b.clone(), epic.clone());
-                std::thread::spawn(move || wait(&b, jb, "Game", &epic))
+                std::thread::spawn(move || wait(&b, jb, "Game", (round != "stage").then_some(epic.as_path())))
             };
             std::thread::sleep(Duration::from_millis(1500));
             let seen = jobs::with_job(&b, jb, |j| (j.lan_peer.clone(), j.percent, j.waits_for_other)).unwrap();
@@ -435,6 +464,7 @@ mod tests {
             match round {
                 "stop" => stop(),
                 end => {
+                    let end = if end == "stage" { "done" } else { end };
                     jobs::with_job(&a, ja, |j| (j.state, j.finished_at) = (end.into(), crate::accounts::now()));
                     std::thread::sleep(Duration::from_millis(1300));
                     pass_on();
@@ -445,6 +475,16 @@ mod tests {
                 assert!(!waiting.is_finished(), "waits for the copy");
                 std::fs::create_dir_all(epic.join("Game")).unwrap();
                 std::fs::write(epic.join("weenermanifest_Game.json"), json!({ "appName": "Game", "installDir": "Game" }).to_string()).unwrap();
+            }
+            if round == "stage" {
+                // an update: the other's is done, and its files are kept for everybody; of the new build only
+                assert!(!waiting.is_finished(), "waits for the files");
+                let stage = |v: &str| json!({ "_device": "Den PC", "_stages": { "Game": { "version": v, "folder": root.to_string_lossy() } } }).to_string();
+                std::fs::write(&shared, stage("1")).unwrap();
+                std::thread::sleep(Duration::from_millis(1300));
+                assert!(!waiting.is_finished() && stage_of(&b, "Game").is_none());
+                std::fs::write(&shared, stage("2")).unwrap();
+                assert_eq!(stage_of(&b, "Game"), Some((root.clone(), "Den PC".to_string())));
             }
             let t = Instant::now();
             while !waiting.is_finished() {

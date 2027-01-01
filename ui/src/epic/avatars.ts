@@ -7,6 +7,7 @@ import { call, on } from '../ipc';
 interface Pic {
   name: string;
   dataUrl: string;
+  outfit?: string;
   /** Fortnite's background colours for the item (inner, outer): series or rarity. */
   colors?: [string, string];
 }
@@ -34,7 +35,7 @@ export function epicPictureUrl(accountId: string): string | undefined {
   if (!loaded) load();
   const pic = pics[accountId];
   if (!pic) return undefined;
-  const key = accountId + '|' + pic.dataUrl.length + '|' + (pic.colors || []).join();
+  const key = accountId + '|' + pic.outfit + '|' + pic.dataUrl.length + '|' + (pic.colors || []).join();
   const done = composed.get(key);
   if (done) return done;
   if (!composed.has(key + ':busy')) {
@@ -75,6 +76,36 @@ export function prepareEpicPictures(ids: string[], maxMs = 600): Promise<void> {
     const tick = () => (pending().length && Date.now() - t0 < maxMs ? setTimeout(tick, 40) : resolve());
     tick();
   });
+}
+
+/**
+ * The finished pictures for a PC's own program that shows the Epic accounts (epicd outside.rs; user, 2027-01-01:
+ * "can you make it show the pfps of the epic accounts?"). epicd names the missing ones; on other PCs none.
+ */
+let sharing = false;
+async function shareFaces() {
+  if (sharing) return;
+  sharing = true;
+  try {
+    const wanted: Array<{ id: string; outfit: string }> = (await call('avatars.wanted')) || [];
+    if (!wanted.length) return;
+    pics = (await call('avatars.get')) || {};
+    loaded = true;
+    notify();
+    await prepareEpicPictures(wanted.map((w) => w.id), 10000);
+    for (const w of wanted) {
+      const url = pics[w.id] && pics[w.id].outfit === w.outfit ? epicPictureUrl(w.id) : undefined;
+      if (url) await call('avatars.face', { id: w.id, outfit: w.outfit, dataUrl: url });
+    }
+  } catch (e) {
+    console.warn('[weener] account pictures', e);
+  } finally {
+    sharing = false;
+  }
+}
+export function startSharingFaces() {
+  setTimeout(shareFaces, 10000);
+  on('avatars.changed', () => void shareFaces());
 }
 
 /**

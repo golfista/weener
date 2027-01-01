@@ -302,6 +302,15 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             // its queued and running downloads would fail against the deleted folder (review 2026-12-15 nit)
             jobs::drop_for_account(state, &id);
             let _ = state.legendary.run(&cfg, &["auth", "--delete"]);
+            // The sign-in really goes; while it can't, the account stays in the list, with what is still here.
+            for f in ["user.json", "web-session.json"] {
+                let _ = std::fs::remove_file(cfg.join(f));
+                if cfg.join(f).exists() {
+                    log(&format!("signing out: {f} couldn't be deleted"));
+                    state.emit("accounts.changed", accounts_json(state));
+                    return Err(format!("{f} couldn't be deleted"));
+                }
+            }
             {
                 let mut accts = state.accounts.lock().unwrap_or_else(|e| e.into_inner());
                 accts.remove(&id);
@@ -317,6 +326,9 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
                 log(&format!("account removed: {kept} installed game(s) kept in the library"));
             }
             let _ = std::fs::remove_dir_all(&cfg);
+            if crate::avatar::forget(&state.data_dir, &id) {
+                state.emit("avatars.changed", crate::avatar::all(&state.data_dir));
+            }
             state.emit("accounts.changed", accounts_json(state));
             refresh_library_async(state.clone());
             Ok(json!(true))
@@ -473,6 +485,14 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let dir = state.data_dir.join("launch");
             let _ = std::fs::create_dir_all(&dir);
             crate::sys::write_atomic(dir.join(format!("{}.asked", crate::launch::file_name(app))), crate::accounts::now().to_string()).map_err(|e| e.to_string())?;
+            Ok(json!(true))
+        }
+        // The account question of a launch is open / over, for a PC's own program over Steam (ask.rs).
+        "ask.open" => crate::ask::open(state, &p, &accounts_json(state)["accounts"]),
+        // Epic's sign-in page opens for an "add" asked for outside Steam (outside.rs).
+        "accounts.addOpened" => Ok(json!(crate::outside::opened(&state.data_dir, p["id"].as_str().unwrap_or("")))),
+        "ask.close" => {
+            crate::ask::close(&state.data_dir, p["id"].as_str());
             Ok(json!(true))
         }
         "launch.choice" => {
@@ -1162,6 +1182,9 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
         }
         // Account pictures (the Fortnite outfit each account last wore): { accountId: { name, dataUrl } }.
         "avatars.get" => Ok(crate::avatar::all(&state.data_dir)),
+        // ...and as finished images for a PC's own program (outside.rs): which are missing, and one drawn.
+        "avatars.wanted" => Ok(crate::outside::faces_wanted(state, &accounts_json(state))),
+        "avatars.face" => crate::outside::take_face(state, &accounts_json(state), p),
         "art.saveIcon" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
             let path = art::save_icon(&state.data_dir, app, p["b64"].as_str().ok_or("b64 missing")?)?;
@@ -1245,7 +1268,7 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             let app = p["appName"].as_str().ok_or("appName missing")?.to_string();
             let asked = p["prefetch"].as_bool() != Some(true);
             // Someone else on this PC downloads it: the copy shares its disk space, nothing more is needed.
-            if asked && crate::shared::coming(state, &app) {
+            if asked && (crate::shared::coming(state, &app) || crate::shared::stage_of(state, &app).is_some()) {
                 return Ok(json!({ "installSize": 0, "downloadSize": 0, "shared": true }));
             }
             let (file, file_app) = (install_info_file(state, &app), app.clone());

@@ -27,9 +27,26 @@ use crate::log;
 
 const MARKER: &str = "UpdateMemberRepDataWithMpLoadout - publishing character AthenaCharacter:";
 
-/// Fortnite's log folder (Windows: %LOCALAPPDATA%; Linux: inside the Proton prefix, later).
-fn log_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("FortniteGame").join("Saved").join("Logs"))
+/// Fortnite's log folder (Windows: %LOCALAPPDATA%; Linux: inside its Proton prefix).
+fn log_dir(data_dir: &Path) -> Option<PathBuf> {
+    let local = if cfg!(target_os = "linux") {
+        Some(data_dir.join("prefixes").join("Fortnite").join("pfx").join("drive_c").join("users").join("steamuser").join("AppData").join("Local"))
+    } else {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    };
+    local.map(|d| d.join("FortniteGame").join("Saved").join("Logs"))
+}
+
+/// A signed-out account's picture goes too. True if there was one.
+pub fn forget(data_dir: &Path, account: &str) -> bool {
+    let index_file = data_dir.join("avatars.json");
+    let mut index: Value = std::fs::read_to_string(&index_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let known = index.as_object_mut().is_some_and(|m| m.remove(account).is_some());
+    if known {
+        let _ = std::fs::remove_file(data_dir.join("avatars").join(format!("{account}.png")));
+        let _ = crate::sys::write_atomic(&index_file, index.to_string());
+    }
+    known
 }
 
 /// The outfit the log's player published last, and which of `accounts` the log belongs to.
@@ -149,7 +166,7 @@ fn store(data_dir: &Path, index: &mut Value, account: &str, cosmetic: &str, sour
 }
 
 fn update_from_logs(data_dir: &Path, index: &mut Value, accounts: &[String]) -> bool {
-    let Some(dir) = log_dir() else { return false };
+    let Some(dir) = log_dir(data_dir) else { return false };
     let mut logs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()

@@ -212,7 +212,7 @@ must be built before epicd.
 | `state.rs` | Shared state: `eval` (JS in SharedJSContext), `emit` (push event to UI), paths. |
 | `accounts.rs` | `data\accounts.json`, per-account legendary config dirs, active account, `lastUsed` per account (`by_last_used`: lists show the most recently used first, the active one on top). |
 | `legendary.rs` | Runs `legendary -y <args>` with `LEGENDARY_CONFIG_PATH`; never interactive. |
-| `login.rs` | Epic sign-in: read the authorization code from Steam's browser over CDP (or clipboard fallback), exchange codes, website cookie save/restore/clear, `web_signed_in`. |
+| `login.rs` | Epic sign-in: read the authorization code from Steam's browser over CDP, exchange codes, website cookie save/restore/clear, `web_signed_in`. |
 | `jobs.rs` | Download queue: install/update/repair/verify/uninstall/move, one at a time, legendary text progress parsing, pause = kill, resume = rerun, cross-drive copy; after a move the Epic Games Launcher's files are repointed (`egl::repoint`). |
 | `launch.rs` | `epicd launch`: account choice, prerequisites, cloud sync down, `legendary launch --json`, run the game inside a job object / subreaper, wait, sync up, report play time; step file for Launching/Stopping. |
 | `prereqs.rs` | A game's prerequisites (legendary's `prereq_info` in `installed.json`): which one is still to run, run it, record it done (§9.5). |

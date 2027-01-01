@@ -1,6 +1,6 @@
 //! Epic games on Linux and the Steam Deck run through Proton (user, 2026-12-16: "wait isnt weener native
 //! linux?" → weener is; the games are Windows games). epicd, started natively by the game's shortcut,
-//! runs the game the way Steam runs a Proton game: Steam's Linux runtime (sniper) and the chosen Proton's
+//! runs the game the way Steam runs a Proton game: the Steam Linux Runtime that Proton asks for and the chosen Proton's
 //! `proton waitforexitandrun`, with a Wine prefix of the game's own under weener's data folder.
 //!
 //! Which Proton: the game's choice from Steam's Properties → Compatibility (weener keeps it for Epic games,
@@ -91,14 +91,19 @@ pub fn installed(steam: &Path) -> Vec<Tool> {
             }
         }
     }
-    for e in std::fs::read_dir(steam.join("compatibilitytools.d")).into_iter().flatten().flatten() {
+    // Custom tools where Steam looks for them: its own folder first, then the system's.
+    let extra = std::env::var("STEAM_EXTRA_COMPAT_TOOLS_PATHS").unwrap_or_default();
+    let places = std::iter::once(steam.join("compatibilitytools.d")).chain(extra.split(':').filter(|p| !p.is_empty()).map(PathBuf::from)).chain(["/usr/share/steam/compatibilitytools.d", "/usr/local/share/steam/compatibilitytools.d"].map(PathBuf::from));
+    for e in places.flat_map(|p| std::fs::read_dir(p).into_iter().flatten().flatten()) {
         let dir = e.path();
         if !dir.join("proton").is_file() {
             continue;
         }
         let folder = e.file_name().to_string_lossy().to_string();
         let name = std::fs::read_to_string(dir.join("compatibilitytool.vdf")).ok().and_then(|t| custom_name(&t)).unwrap_or_else(|| folder.clone());
-        out.push(Tool { name, display: folder, dir });
+        if !out.iter().any(|t: &Tool| t.name == name) {
+            out.push(Tool { name, display: folder, dir });
+        }
     }
     out
 }
@@ -145,22 +150,78 @@ fn version_key(name: &str) -> Vec<u64> {
     name.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect()
 }
 
-/// The command that runs `argv` (the game's .exe and its arguments) through `tool`, as Steam runs a
-/// Proton game: inside Steam's sniper runtime when it's installed. With the environment it needs.
-pub fn command(steam: &Path, tool: &Tool, prefix: &Path, game_dir: &Path, argv: &[String]) -> (Vec<String>, Vec<(String, String)>) {
-    let proton = tool.dir.join("proton").to_string_lossy().to_string();
+/// The value of `"key"  "value"` in one of Steam's text files (the first one).
+fn vdf_value(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let p: Vec<&str> = l.trim().split('"').collect();
+        (p.len() >= 4 && p[1].eq_ignore_ascii_case(key)).then(|| p[3].to_string())
+    })
+}
+
+/// Steam Linux Runtime 3.0 (sniper): what a Proton without a word about it was built for.
+const SNIPER: u64 = 1628350;
+
+/// A runtime a Proton needs that isn't installed.
+#[derive(Debug, PartialEq)]
+pub struct NoRuntime {
+    pub app_id: u64,
+}
+
+impl NoRuntime {
+    pub fn name(&self) -> String {
+        match self.app_id {
+            1391110 => "Steam Linux Runtime 2.0 (soldier)".into(),
+            SNIPER => "Steam Linux Runtime 3.0 (sniper)".into(),
+            4183110 => "Steam Linux Runtime 4.0".into(),
+            id => format!("the Steam Linux Runtime with the app id {id}"),
+        }
+    }
+}
+
+/// The Steam Linux Runtime a Proton runs in: the one its `toolmanifest.vdf` asks for
+/// (`require_tool_appid`), found by its app manifest in any library. Always sniper before: Proton 11 is
+/// built for runtime 4.0, and with sniper's older libraries no TLS connection worked (2027-01-01,
+/// Fortnite's anti-cheat "could not reach" its server). None = the Proton asks for none.
+pub fn runtime(steam: &Path, tool: &Tool) -> Result<Option<PathBuf>, NoRuntime> {
+    let app_id = match std::fs::read_to_string(tool.dir.join("toolmanifest.vdf")) {
+        Ok(t) => match vdf_value(&t, "require_tool_appid").and_then(|v| v.parse::<u64>().ok()) {
+            Some(id) => id,
+            None => return Ok(None),
+        },
+        Err(_) => SNIPER,
+    };
+    let mut libs = vec![steam.to_path_buf()];
+    if let Ok(t) = std::fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")) {
+        libs.extend(crate::thirdparty::library_paths(&t));
+    }
+    let found = libs.iter().map(|l| l.join("steamapps")).find_map(|apps| {
+        let manifest = std::fs::read_to_string(apps.join(format!("appmanifest_{app_id}.acf"))).ok()?;
+        let dir = apps.join("common").join(vdf_value(&manifest, "installdir")?);
+        dir.join("_v2-entry-point").is_file().then_some(dir)
+    });
+    // (sniper's folder without its manifest still counts, as before)
     let sniper = steam.join("steamapps").join("common").join("SteamLinuxRuntime_sniper");
-    let entry = sniper.join("_v2-entry-point");
+    match found.or_else(|| (app_id == SNIPER && sniper.join("_v2-entry-point").is_file()).then_some(sniper)) {
+        Some(d) => Ok(Some(d)),
+        None => Err(NoRuntime { app_id }),
+    }
+}
+
+/// The command that runs `argv` (the game's .exe and its arguments) through `tool`, as Steam runs a
+/// Proton game: inside the runtime that Proton needs (`runtime`). With the environment it needs.
+pub fn command(steam: &Path, tool: &Tool, runtime: Option<&Path>, prefix: &Path, game_dir: &Path, argv: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+    let proton = tool.dir.join("proton").to_string_lossy().to_string();
     let mut cmd = Vec::new();
-    if entry.is_file() {
+    if let Some(rt) = runtime {
+        let entry = rt.join("_v2-entry-point");
         cmd.extend([entry.to_string_lossy().to_string(), "--verb=waitforexitandrun".into(), "--".into()]);
     }
     cmd.extend([proton, "waitforexitandrun".into()]);
     cmd.extend(argv.iter().cloned());
     let mut tool_paths = tool.dir.to_string_lossy().to_string();
-    if entry.is_file() {
+    if let Some(rt) = runtime {
         tool_paths.push(':');
-        tool_paths.push_str(&sniper.to_string_lossy());
+        tool_paths.push_str(&rt.to_string_lossy());
     }
     let env = vec![
         ("STEAM_COMPAT_DATA_PATH".to_string(), prefix.to_string_lossy().to_string()),
@@ -171,12 +232,30 @@ pub fn command(steam: &Path, tool: &Tool, prefix: &Path, game_dir: &Path, argv: 
     (cmd, env)
 }
 
-/// legendary's `config.ini` text with `[<app>] wine_prefix = <pfx>` set (the section and the line added or
-/// replaced), so its cloud saves find a Windows save folder (`%APPDATA%`, Documents…) inside the game's
-/// Proton prefix. None when it's already so.
+/// Environment a game needs on this graphics card until its bug is fixed elsewhere; what the person (or
+/// Steam) already sets stays theirs. Fortnite on NVIDIA crashes in matches through vkd3d-proton: with Lumen
+/// unless descriptor heaps are off, otherwise through NVIDIA's raw access chains (vkd3d-proton issue 3558,
+/// open since 2026-12-03; seen on a 3080 Ti, 2027-01-01).
+pub fn workarounds(app: &str, nvidia: bool, set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+    let all: &[(&str, &str)] = if app == "Fortnite" && nvidia { &[("VKD3D_CONFIG", "no_descriptor_heap"), ("VKD3D_DISABLE_EXTENSIONS", "VK_NV_raw_access_chains")] } else { &[] };
+    all.iter().copied().filter(|(k, _)| !set(k)).collect()
+}
+
+/// Whether NVIDIA's own driver runs this PC's graphics.
+pub fn nvidia() -> bool {
+    Path::new("/proc/driver/nvidia/version").exists() || Path::new("/dev/nvidiactl").exists()
+}
+
+/// legendary's `config.ini` text with `[<app>] wine_prefix = <pfx>` set, so its cloud saves find a Windows
+/// save folder (`%APPDATA%`, Documents…) inside the game's Proton prefix. None when it's already so.
 pub fn with_wine_prefix(ini: &str, app: &str, pfx: &str) -> Option<String> {
+    with_option(ini, app, "wine_prefix", pfx)
+}
+
+/// The same for any of a game's options: the section and the line added or replaced.
+pub fn with_option(ini: &str, app: &str, key: &str, value: &str) -> Option<String> {
     let header = format!("[{app}]");
-    let line = format!("wine_prefix = {pfx}");
+    let line = format!("{key} = {value}");
     let mut out: Vec<String> = Vec::new();
     let mut in_section = false;
     let mut found_section = false;
@@ -190,7 +269,7 @@ pub fn with_wine_prefix(ini: &str, app: &str, pfx: &str) -> Option<String> {
             }
             in_section = t == header;
             found_section |= in_section;
-        } else if in_section && t.split('=').next().map(str::trim) == Some("wine_prefix") {
+        } else if in_section && t.split('=').next().map(str::trim) == Some(key) {
             if t == line {
                 return None;
             }
@@ -285,6 +364,60 @@ mod tests {
 #[cfg(test)]
 mod choose_tests {
     use super::*;
+
+    #[test]
+    fn fortnite_on_nvidia_gets_its_workarounds() {
+        let names = |v: Vec<(&str, &str)>| v.into_iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>();
+        assert_eq!(names(workarounds("Fortnite", true, |_| false)), ["VKD3D_CONFIG", "VKD3D_DISABLE_EXTENSIONS"]);
+        // the person's own value stays, the other is still set
+        assert_eq!(names(workarounds("Fortnite", true, |k| k == "VKD3D_CONFIG")), ["VKD3D_DISABLE_EXTENSIONS"]);
+        assert!(workarounds("Fortnite", false, |_| false).is_empty() && workarounds("Sugar", true, |_| false).is_empty());
+    }
+
+    #[test]
+    fn the_runtime_its_proton_asks_for() {
+        let root = std::env::temp_dir().join(format!("weener-runtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (steam, other) = (root.join("steam"), root.join("library two"));
+        let write = |p: PathBuf, t: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, t).unwrap();
+        };
+        let proton = |name: &str, needs: Option<&str>| {
+            let dir = steam.join("steamapps/common").join(name);
+            write(dir.join("proton"), "");
+            if let Some(n) = needs {
+                write(dir.join("toolmanifest.vdf"), &format!("\"manifest\"\n{{\n  \"version\" \"2\"\n  \"commandline\" \"/proton %verb%\"\n{n}}}\n"));
+            }
+            Tool { name: name.into(), display: name.into(), dir }
+        };
+        let p11 = proton("Proton - Experimental", Some("  \"require_tool_appid\" \"4183110\"\n"));
+        let p10 = proton("Proton 10.0", Some("  \"require_tool_appid\" \"1628350\"\n"));
+        let (old, free) = (proton("Proton old", None), proton("Own", Some("")));
+        // nothing installed: which one is missing
+        assert_eq!(runtime(&steam, &p11), Err(NoRuntime { app_id: 4183110 }));
+        assert_eq!(runtime(&steam, &p11).unwrap_err().name(), "Steam Linux Runtime 4.0");
+        // found by its manifest, in another library too; sniper isn't taken for it
+        write(steam.join("steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point"), "");
+        assert!(runtime(&steam, &p11).is_err());
+        write(steam.join("steamapps/libraryfolders.vdf"), &format!("\"libraryfolders\"\n{{\n\"1\"\n{{\n\"path\" \"{}\"\n}}\n}}\n", other.display()));
+        write(other.join("steamapps/appmanifest_4183110.acf"), "\"AppState\"\n{\n\t\"appid\"\t\t\"4183110\"\n\t\"installdir\"\t\t\"SteamLinuxRuntime_4\"\n}\n");
+        assert!(runtime(&steam, &p11).is_err()); // still downloading: no entry point yet
+        write(other.join("steamapps/common/SteamLinuxRuntime_4/_v2-entry-point"), "");
+        let rt4 = other.join("steamapps/common/SteamLinuxRuntime_4");
+        assert_eq!(runtime(&steam, &p11), Ok(Some(rt4.clone())));
+        let sniper = steam.join("steamapps/common/SteamLinuxRuntime_sniper");
+        assert_eq!(runtime(&steam, &p10), Ok(Some(sniper.clone())));
+        assert_eq!(runtime(&steam, &old), Ok(Some(sniper)));
+        assert_eq!(runtime(&steam, &free), Ok(None));
+        // and the command and STEAM_COMPAT_TOOL_PATHS name it
+        let (cmd, env) = command(&steam, &p11, Some(&rt4), Path::new("/p"), Path::new("/g"), &["game.exe".to_string()]);
+        assert_eq!(cmd, [rt4.join("_v2-entry-point").to_string_lossy().to_string(), "--verb=waitforexitandrun".into(), "--".into(), p11.dir.join("proton").to_string_lossy().to_string(), "waitforexitandrun".into(), "game.exe".into()]);
+        assert!(env.iter().any(|(k, v)| k == "STEAM_COMPAT_TOOL_PATHS" && *v == format!("{}:{}", p11.dir.display(), rt4.display())));
+        let (cmd, _) = command(&steam, &free, None, Path::new("/p"), Path::new("/g"), &[]);
+        assert_eq!(cmd, [free.dir.join("proton").to_string_lossy().to_string(), "waitforexitandrun".into()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn steam_names() {

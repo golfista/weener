@@ -49,6 +49,93 @@ fn manifest_file(epic: &Path, app: &str) -> PathBuf {
     epic.join(format!("weenermanifest_{}.json", crate::launch::file_name(app)))
 }
 
+fn list_file(epic: &Path, app: &str) -> PathBuf {
+    epic.join(format!("weenerfiles_{}.json", crate::launch::file_name(app)))
+}
+
+/// Epic's own files of an installed build that are on disk at their size: `[["relative/path", size], ...]`.
+/// Saves, mods and logs in the folder, a mod in place of Epic's file, and parts not installed aren't in it.
+fn own_files(root: &Path, files: &Value) -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = files
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some((f["filename"].as_str()?.replace('\\', "/"), f["file_size"].as_u64()?)))
+        .filter(|(f, size)| crate::lan::safe_join(root, f).and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.is_file() && m.len() == *size))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Beside the manifest, on a PC whose own program hands finished games on to the other people there
+/// (shared.rs; user, 2027-01-01: "remember the game files need to share", "same for other egs games"): which
+/// files are Epic's, `weenerfiles_<AppName>.json` `{ appName, version, files }`. Not there while a job
+/// changes the game. An add-on's files that the game's own build doesn't list aren't in it: not
+/// everybody who owns the game owns the add-on.
+pub fn write_file_list(state: &State, cfg: &Path, app: &str) {
+    if !crate::shared::on() {
+        return;
+    }
+    let (root, version, files) = match crate::lan::installed_files(state, cfg, app) {
+        Ok(f) => f,
+        Err(e) => return crate::log(&format!("{app}: no list of its files: {e}")),
+    };
+    let Some(epic) = library_epic_dir(&library_folders(&state.steam_dir), &root) else { return };
+    let list = own_files(&root, &files);
+    if !list.is_empty() {
+        let _ = crate::sys::write_atomic(list_file(&epic, app), json!({ "appName": app, "version": version, "files": list }).to_string());
+    }
+}
+
+/// The game is about to change: its list goes until the job is done.
+pub fn drop_file_list(state: &State, app: &str) {
+    if crate::shared::on() {
+        for l in library_folders(&state.steam_dir) {
+            let _ = std::fs::remove_file(list_file(&epic_dir(&l), app));
+        }
+    }
+}
+
+/// What the library folders say about an app that isn't installed there after all.
+pub fn drop_notes(state: &State, app: &str) {
+    for l in library_folders(&state.steam_dir) {
+        let epic = epic_dir(&l);
+        let _ = std::fs::remove_file(manifest_file(&epic, app));
+        let _ = std::fs::remove_file(list_file(&epic, app));
+    }
+}
+
+/// The lists of games installed before there were any, or whose list is of another build.
+fn write_missing_lists(state: &Arc<State>, lib: &Value) {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::SeqCst;
+    if !crate::shared::on() || BUSY.swap(true, SeqCst) {
+        return;
+    }
+    let (state, lib) = (state.clone(), lib.clone());
+    std::thread::spawn(move || {
+        let libraries = library_folders(&state.steam_dir);
+        for g in lib["games"].as_array().into_iter().flatten().filter(|g| !g["launchVia"].is_string()) {
+            let i = &g["installed"];
+            let (Some(app), Some(path), Some(account)) = (g["appName"].as_str(), i["path"].as_str(), i["accountId"].as_str()) else { continue };
+            let Some(epic) = library_epic_dir(&libraries, Path::new(path)) else { continue };
+            let has = std::fs::read_to_string(list_file(&epic, app)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let changing = || state.jobs.lock().unwrap_or_else(|e| e.into_inner()).jobs.iter().any(|j| j.app_name == app && matches!(j.state.as_str(), "queued" | "running" | "paused"));
+            if has.is_some_and(|h| h["version"] == i["version"]) || changing() {
+                continue;
+            }
+            let cfg = state.accounts.lock().unwrap_or_else(|e| e.into_inner()).config_dir(account);
+            write_file_list(&state, &cfg, app);
+            // (a job that began meanwhile had dropped the list)
+            if changing() {
+                drop_file_list(&state, app);
+            }
+        }
+        BUSY.store(false, SeqCst);
+    });
+}
+
 /// The `steamapps\epic` folder an install path is directly in, if it's in a Steam library.
 fn library_epic_dir(libraries: &[PathBuf], install: &Path) -> Option<PathBuf> {
     let parent = install.parent()?;
@@ -56,7 +143,7 @@ fn library_epic_dir(libraries: &[PathBuf], install: &Path) -> Option<PathBuf> {
 }
 
 /// Writes (or refreshes) the manifest of every Epic game installed in a Steam library folder.
-pub fn write_manifests(state: &State, lib: &Value) {
+pub fn write_manifests(state: &Arc<State>, lib: &Value) {
     let steam = state.steam_dir.as_path();
     let libraries = library_folders(steam);
     for g in lib["games"].as_array().into_iter().flatten() {
@@ -97,10 +184,14 @@ pub fn write_manifests(state: &State, lib: &Value) {
             let Some(dir) = m["installDir"].as_str().and_then(safe_dir_name) else { continue };
             if !epic.join(dir).is_dir() {
                 let _ = std::fs::remove_file(e.path());
+                if let Some(app) = m["appName"].as_str() {
+                    let _ = std::fs::remove_file(list_file(&epic, app));
+                }
                 crate::log(&format!("library folder: removed the manifest of {} (folder gone)", m["appName"].as_str().unwrap_or("?")));
             }
         }
     }
+    write_missing_lists(state, lib);
 }
 
 /// The folder a game is installed to in a library's `steamapps\epic`, if one is there with files:
@@ -159,6 +250,20 @@ pub fn import_found(state: &Arc<State>, lib: &Value) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_epics_files_at_their_size_are_listed() {
+        let d = std::env::temp_dir().join(format!("weener-ownfiles-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("Game/Content")).unwrap();
+        for (f, n) in [("Game/a.pak", 3), ("Game/Content/b.pak", 5), ("Game/modded.pak", 9), ("Game/save.sav", 4)] {
+            std::fs::write(d.join(f), vec![0u8; n]).unwrap();
+        }
+        std::fs::write(d.join("outside"), b"123").unwrap();
+        let f = |n: &str, s: u64| serde_json::json!({ "filename": n, "file_size": s, "sha_hash": "x", "install_tags": [] });
+        let files = serde_json::json!([f("Content/b.pak", 5), f("a.pak", 3), f("modded.pak", 8), f("not-installed.pak", 7), f("../outside", 3)]);
+        assert_eq!(super::own_files(&d.join("Game"), &files), [("Content/b.pak".to_string(), 5), ("a.pak".to_string(), 3)]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn reads_library_folders() {
         let dir = std::env::temp_dir().join(format!("weener-libscan-{}", std::process::id()));

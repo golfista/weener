@@ -24,16 +24,15 @@ import { mainWindow, navigate, openInSteamBrowser } from '../steam/router';
 import { steamModules } from '../steam/modules';
 import { withBoundary } from './boundary';
 import { openEpicPage, startEpicSignIn, loginStatus, setAfterAccountAdded } from '../epic/login';
-import { openBigPictureAccountSwitcher } from '../epic/bigPictureAccount';
 import { EpicAvatar, epicPictureUrl } from '../epic/avatars';
 import { EpicDialogHost, EpicFriendsHost, epicOnlineCount, onEpicFriendsChanged, openEpicFriends } from '../epic/friendsWindow';
 import { epicAway, epicOnline, epicPlayingElsewhere, onEpicPresenceChanged } from '../epic/social';
-import { anyEpicGameRunning, onLaunchChanged } from '../epic/launching';
+import { anyEpicGameRunning, launchUnderWay, onLaunchChanged } from '../epic/launching';
 import { epicGame } from '../epic/state';
 import { epicOwners } from '../epic/ownership';
 import { setLaunchAccountChooser } from '../epic/installs';
 import { LABEL_NAME_USE, LABEL_ROW_USE, WALLET_BALANCE_USE, learnSteamClass, steamAvatarClasses } from '../steam/classes';
-import { inBigPicture, openEpicAccountChooser } from '../epic/accountChooser';
+import { bigPictureOnScreen, bigPictureWindow, closeEpicAccountChooser, openEpicAccountChooser, openInBigPicture } from '../epic/accountChooser';
 import { epicLogo } from '../epic/logo';
 import { findSteamParts, openGuide } from '../pages/Onboarding';
 import { settingsParts } from '../steam/settingsParts';
@@ -98,6 +97,8 @@ export function onEpicAccountsChanged(cb: () => void): () => void {
 }
 /** Makes another signed-in Epic account the active one. */
 export function switchEpicAccount(id: string): Promise<unknown> {
+  // (picked in weener's window: an answer from elsewhere comes too late)
+  if (outside) outside.stop();
   const a = accounts.find((x) => x.id === id);
   return !a || a.active ? Promise.resolve() : call('accounts.setActive', { id }, 120000);
 }
@@ -179,17 +180,58 @@ export interface DialogSpec {
   noButtons?: boolean;
   /** The body brings its own title and text (Steam's switcher markup): no dialog header. */
   bare?: boolean;
+  /** In Big Picture: another title, text and body (made for a controller), instead of the desktop's. */
+  big?: { title: string; text: string; body: (close: () => void) => any };
+  /** However it was closed. */
+  onClosed?: () => void;
 }
 let modal: DialogSpec | null = null;
 const modalListeners = new Set<() => void>();
-/** Steam's own confirm dialog in its modal layer (used by WEENER's page too). */
-export function openModal(spec: DialogSpec) {
+/** Steam's own confirm dialog in its modal layer (used by WEENER's page too). Returns what closes it. */
+export function openModal(spec: DialogSpec): () => void {
+  const closeBig = openModalInBigPicture(spec);
+  if (closeBig) return closeBig;
   modal = spec;
   modalListeners.forEach((cb) => cb());
+  return () => void (modal === spec && closeModalNow());
 }
 function closeModalNow() {
+  const was = modal;
   modal = null;
   modalListeners.forEach((cb) => cb());
+  if (was && was.onClosed) was.onClosed();
+}
+
+/**
+ * Big Picture: the dialog in Big Picture's own window, with Steam's own showModal and dialog. The host
+ * above lives in Steam's desktop window, which nobody sees then: with one saved Steam sign-in (Steam's
+ * own Change account window needs two) Play waited for a choice that was never on screen (user,
+ * 2027-01-01: "if I hit change account, it doesn't show the pop-up"; Fortnite "did nothing").
+ */
+function openModalInBigPicture(spec: DialogSpec): (() => void) | null {
+  if (!bigPictureOnScreen()) return null;
+  const parts = findSteamParts();
+  const w = bigPictureWindow();
+  if (!parts || !w) return null;
+  let handle: any = null;
+  let closeIt: (() => void) | null = null;
+  const Body = (p: { closeModal?: () => void }) => {
+    const close = () => (p.closeModal ? p.closeModal() : handle && handle.Close());
+    closeIt = close;
+    const ok = spec.onOK;
+    return h(parts.Dialog, {
+      strTitle: spec.big ? spec.big.title : spec.title,
+      strDescription: spec.big ? spec.big.text : spec.description,
+      ...(ok ? { strOKButtonText: spec.okText, onOK: () => (ok(), close()) } : { bAlertDialog: true, strOKButtonText: steamText('#Button_Cancel'), onOK: close }),
+      onCancel: close,
+      closeModal: close,
+      children: spec.big ? spec.big.body(close) : spec.body ? spec.body(close) : null,
+    });
+  };
+  Promise.resolve(parts.show(h(Body, null), w, { strTitle: 'weener', fnOnClose: () => spec.onClosed && spec.onClosed() }))
+    .then((hd: any) => (handle = hd || null))
+    .catch((e: any) => console.warn('[weener] dialog in Big Picture', e));
+  return () => (closeIt ? closeIt() : handle && handle.Close());
 }
 
 // Steam's account switcher centers its title and text; its confirm dialog doesn't.
@@ -318,7 +360,7 @@ function SteamSwitcher(props: { close: () => void; title?: string; text?: string
     );
   return h(
     'div',
-    { className: SW.root },
+    { className: SW.root, 'data-weener-accounts': '' },
     h('div', { className: SW.head }, h('h2', { className: SW.title }, props.title || steamText('#ChangeUser_Title')), h('div', { className: SW.text }, props.text || t('account.chooser.subtitle'))),
     h(
       'div',
@@ -364,7 +406,7 @@ function AccountTiles(props: { close: () => void; only?: string[]; onChosen?: (i
   const addId = '+add';
   return h(
     'div',
-    { style: { paddingBottom: 64 } },
+    { style: { paddingBottom: 64 }, 'data-weener-accounts': '' },
     h(
       'div',
       { style: { display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 28, marginTop: 24, flexWrap: 'wrap' } },
@@ -389,6 +431,73 @@ function AccountTiles(props: { close: () => void; only?: string[]; onChosen?: (i
   );
 }
 
+interface SwitcherOptions {
+  title: string;
+  text: string;
+  only?: string[];
+  onChosen?: (id: string) => void;
+  pick?: StreamPick;
+  /** With weener's "Choose the Epic account when launching" (the question before a launch). */
+  ask?: boolean;
+  /** Closed without a choice. */
+  onCancel?: () => void;
+}
+
+/** weener's account list for Big Picture: Steam's own buttons in a column, so a controller reaches them. */
+function BigPictureAccounts(props: SwitcherOptions & { close: () => void }) {
+  const all = useAccounts();
+  const [ask, setAsk] = useState(askAccountOnLaunchEnabled());
+  const S = settingsParts();
+  const Panel = S.Focusable;
+  const Button = S.Button || 'button';
+  const list: Account[] = props.pick ? (props.pick.accounts as Account[]) : props.only ? all.filter((a) => props.only!.includes(a.id)) : all;
+  const row = (key: string, icon: any, name: string, sub: string, onClick: () => void, first = false) =>
+    h(
+      Button,
+      { key, onClick, autoFocus: first, style: { width: '100%', height: 'auto', padding: '10px 16px', marginBottom: 8 } },
+      h(
+        'div',
+        { style: { display: 'flex', alignItems: 'center', gap: 16, textAlign: 'left' } },
+        h('div', { style: { width: 48, height: 48, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' } }, icon),
+        h('div', { style: { minWidth: 0 } }, h('div', { style: { fontSize: 18, lineHeight: '24px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, name), sub ? h('div', { style: { fontSize: 13, lineHeight: '18px', opacity: 0.7 } }, sub) : null),
+      ),
+    );
+  const rows = list.map((a, i) =>
+    row(a.id, h(Avatar, { account: a, size: 48 }), a.displayName, a.active ? t('account.chooser.current') : t('account.epicAccount'), () => (props.pick ? (props.close(), props.pick.onPick(a.id)) : choose(a, props)), i === 0),
+  );
+  if (!props.only && !props.pick) rows.push(row('+add', h('div', { style: { width: 22, height: 22 } }, plusSvg()), steamText('#Login_AddAccount'), '', () => (props.close(), startEpicSignIn(true, openInBigPicture))));
+  const toggle =
+    props.ask && S.ToggleField
+      ? h(S.ToggleField, {
+          key: 'ask',
+          label: t('account.chooser.askOnLaunch'),
+          checked: ask,
+          bottomSeparator: 'none',
+          onChange: (v: boolean) => {
+            setAsk(v);
+            setAskAccountOnLaunch(v);
+            void call('settings.set', { key: 'askAccountOnLaunch', value: !!v }).catch(() => {});
+          },
+        })
+      : null;
+  const style = { marginTop: 16 };
+  return h('div', { 'data-weener-accounts': '', style }, Panel ? h(Panel, { 'flow-children': 'column', children: [...rows, toggle] }) : h('div', null, ...rows, toggle));
+}
+
+/** weener's own account window, for when Steam can't show its Change account window. */
+function accountDialog(o: SwitcherOptions): DialogSpec {
+  // The lists close the window themselves only when something in them was picked.
+  let picked = false;
+  const p = (close: () => void) => ({ close: () => ((picked = true), close()), title: o.title, text: o.text, only: o.only, onChosen: o.onChosen, pick: o.pick });
+  return {
+    ...(steamSwitcherCss()
+      ? { title: '', description: '', body: (close: () => void) => h(SteamSwitcher, p(close)), bare: true, noButtons: true }
+      : { title: o.title, description: o.text, body: (close: () => void) => h(AccountTiles, p(close)), centered: true, noButtons: true }),
+    big: { title: o.title, text: o.text, body: (close) => h(BigPictureAccounts, { ...p(close), ask: o.ask }) },
+    onClosed: () => void (!picked && o.onCancel && o.onCancel()),
+  };
+}
+
 /** Switch (Steam's Borrow state): the game is owned by another signed-in Epic account. */
 export function openSwitchForGame(appId: number) {
   const g = epicGame(appId);
@@ -397,11 +506,7 @@ export function openSwitchForGame(appId: number) {
   const title = t('account.chooser.switchTitle');
   const text = t('account.chooser.switchText', { game: g ? g.title : t('account.chooser.thisGame') });
   // Steam's own Change account window with the owning accounts (weener's copy only when Steam can't).
-  void openEpicAccountChooser({ title, subtitle: text, only: owners }).then((ok) => ok || openModal(
-    steamSwitcherCss()
-      ? { title: '', description: '', body: (close) => h(SteamSwitcher, { close, title, text, only: owners }), bare: true, noButtons: true }
-      : { title, description: text, body: (close) => h(AccountTiles, { close, only: owners }), centered: true, noButtons: true },
-  ));
+  void openEpicAccountChooser({ title, subtitle: text, only: owners }).then((ok) => ok || openModal(accountDialog({ title, text, only: owners })));
 }
 
 /**
@@ -427,20 +532,117 @@ export function chooseAccountForStream(appId: number, device: string, accounts: 
   const title = playTitle(g);
   const text = t('account.chooser.streamText', { device });
   void openEpicAccountChooser({ title, subtitle: text, pick: { accounts, onPick } }).then(
-    (ok) => ok || (steamSwitcherCss() ? openModal({ title: '', description: '', body: (close) => h(SteamSwitcher, { close, title, text, pick: { accounts, onPick } }), bare: true, noButtons: true }) : onPick(''))
+    (ok) => ok || (steamSwitcherCss() || bigPictureOnScreen() ? openModal(accountDialog({ title, text, pick: { accounts, onPick } })) : onPick('')),
   );
 }
-function chooseAccountForLaunch(appId: number, launch: () => void, cancel?: () => void) {
+/** Opens a launch's account window; returns what closes it without an answer. */
+type LaunchQuestion = (appId: number, launch: () => void, cancel?: () => void) => () => void;
+
+/**
+ * The open question as a PC's own program over Steam shows it too (a game streaming PC; user, 2027-01-01:
+ * "do like a overlay", "like a selector i mean"; epicd ask.rs). weener's window opens as always; the first
+ * answer wins. `seen`: that program has it on a screen.
+ */
+let outside: { seen: boolean; stop: () => void; drop: () => void } | null = null;
+function alsoOutside(ask: LaunchQuestion, launcher = false): LaunchQuestion {
+  return (appId, launch, cancel) => {
+    // (Play pressed again, or for another game: the question before it is cancelled)
+    if (outside) outside.drop();
+    const g = epicGame(appId);
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const offs: (() => void)[] = [];
+    const me = {
+      seen: false,
+      stop: () => {
+        if (outside !== me) return;
+        outside = null;
+        offs.forEach((off) => off());
+        void opened.then(() => call('ask.close', { id })).catch(() => {});
+      },
+      drop: () => (me.stop(), close(), cancel && cancel()),
+    };
+    outside = me;
+    const over = (then?: () => void) => () => (me.stop(), then && then());
+    offs.push(
+      on('ask.answer', (r: any) => {
+        if (!r || r.id !== id || outside !== me) return;
+        if (r.seen) return void (me.seen = true);
+        if (!r.account) me.drop();
+        else me.stop(), close();
+        if (r.ask === false) {
+          setAskAccountOnLaunch(false);
+          void call('settings.set', { key: 'askAccountOnLaunch', value: false }).catch(() => {});
+        }
+        if (r.account) switchEpicAccount(r.account).then(launch, (e: any) => (console.warn('[weener] switch', e), cancel && cancel()));
+      }),
+    );
+    // The launcher asked and was stopped, or ended: nothing is left to answer.
+    if (launcher) offs.push(onLaunchChanged(() => void (outside === me && !launchUnderWay(appId) && (me.stop(), close()))));
+    const opened: Promise<unknown> = g
+      ? call('ask.open', { id, appName: g.appName, appId, title: playTitle(g), text: t('account.chooser.playText'), accounts: epicOwners(appId), askLabel: t('account.chooser.askOnLaunch'), ask: askAccountOnLaunchEnabled() }).catch(() => {})
+      : Promise.resolve();
+    const close = ask(appId, over(launch), over(cancel));
+    return () => (me.stop(), close());
+  };
+}
+
+function chooseAccountForLaunch(appId: number, launch: () => void, cancel?: () => void): () => void {
   const g = epicGame(appId);
   const owners = epicOwners(appId);
   const title = playTitle(g);
   const text = t('account.chooser.playText');
+  // A question nobody can see must not keep the game from starting: it starts with the active account.
+  let over = false;
+  const unseen = (why: string) => {
+    // (on a screen of the PC's own program: that's where the answer comes from)
+    if (over || (outside && outside.seen)) return;
+    over = true;
+    console.warn('[weener] the account window', why, '- starting with the active account');
+    launch();
+  };
+  const chosen = () => {
+    if (over) return;
+    over = true;
+    launch();
+  };
+  const closed = () => {
+    if (over) return;
+    over = true;
+    if (cancel) cancel();
+  };
+  let closeIt: (() => void) | null = null;
   // Steam's own Change account window (desktop and Big Picture), the owners as tiles.
-  void openEpicAccountChooser({ title, subtitle: text, only: owners, includeActive: true, onChosen: () => launch(), onClosed: cancel }).then((ok) => ok || openModal(
-    steamSwitcherCss()
-      ? { title: '', description: '', body: (close) => h(SteamSwitcher, { close, title, text, only: owners, onChosen: () => launch() }), bare: true, noButtons: true }
-      : { title, description: text, body: (close) => h(AccountTiles, { close, only: owners, onChosen: () => launch() }), centered: true, noButtons: true },
-  ));
+  void openEpicAccountChooser({ title, subtitle: text, only: owners, includeActive: true, onChosen: chosen, onClosed: closed, onMissing: () => unseen('never opened') }).then((ok) => {
+    if (ok) {
+      closeIt = closeEpicAccountChooser;
+      if (over) closeIt();
+      return;
+    }
+    if (over) return;
+    const shut = (closeIt = openModal(accountDialog({ title, text, only: owners, onChosen: chosen, ask: true, onCancel: closed })));
+    setTimeout(() => {
+      if (over || accountListOnScreen()) return;
+      unseen('is not on screen');
+      if (over) shut();
+    }, 2500);
+  });
+  return () => {
+    if (over) return;
+    over = true;
+    if (closeIt) closeIt();
+  };
+}
+
+/** Whether weener's own account list is where somebody can see it: in a visible window, with a size. */
+function accountListOnScreen(): boolean {
+  for (const w of [bigPictureWindow(), mainWindow() as Window | undefined]) {
+    try {
+      const el = w && w.document.visibilityState === 'visible' && w.document.querySelector('[data-weener-accounts]');
+      const r = el && el.getBoundingClientRect();
+      if (r && r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < w!.innerHeight) return true;
+    } catch {}
+  }
+  return false;
 }
 /** The account window for a launch Steam's Play didn't ask for (a desktop shortcut or a
  *  steam://rungameid link): the same window, as its own Steam window, so Steam's main window isn't
@@ -484,11 +686,11 @@ function LaunchChooser(props: { closeModal?: () => void; title: string; only: st
   );
 }
 
-function chooseAccountInOwnWindow(appId: number, launch: () => void, cancel?: () => void) {
+function chooseAccountInOwnWindow(appId: number, launch: () => void, cancel?: () => void): () => void {
   // Big Picture: Steam's own Change account window there (its pop-up over Big Picture, made for
   // the controller); a desktop window would open behind it (user, 2026-12-12: "make sure big picture
   // also works as intended too with its own pop up").
-  if (inBigPicture()) return chooseAccountForLaunch(appId, launch, cancel);
+  if (bigPictureOnScreen()) return chooseAccountForLaunch(appId, launch, cancel);
   const parts = findSteamParts();
   const w = mainWindow();
   if (!parts || !w || !steamSwitcherCss()) return chooseAccountForLaunch(appId, launch, cancel);
@@ -498,6 +700,8 @@ function chooseAccountInOwnWindow(appId: number, launch: () => void, cancel?: ()
   let picked = false;
   let adding = false;
   let handle: any = null;
+  let closing = false;
+  let closeOther: (() => void) | null = null;
   const onAdd = () => {
     adding = true;
     try {
@@ -513,20 +717,38 @@ function chooseAccountInOwnWindow(appId: number, launch: () => void, cancel?: ()
       popupWidth: 820,
       popupHeight: 420,
       fnOnClose: () => {
-        if (!picked && cancel) cancel();
+        if (!picked && !closing && cancel) cancel();
         void adding;
       },
     }),
   )
-    .then((hd: any) => (handle = hd || null))
-    .catch((e: any) => (console.warn('[weener] launch account window', e), chooseAccountForLaunch(appId, launch, cancel)));
+    .then((hd: any) => {
+      handle = hd || null;
+      if (closing && handle) handle.Close();
+    })
+    .catch((e: any) => {
+      console.warn('[weener] launch account window', e);
+      if (!closing) closeOther = chooseAccountForLaunch(appId, launch, cancel);
+    });
+  return () => {
+    if (picked || closing) return;
+    closing = true;
+    if (closeOther) closeOther();
+    try {
+      handle && handle.Close();
+    } catch {}
+  };
 }
+const askForLaunch = alsoOutside(chooseAccountForLaunch);
+const askInOwnWindow = alsoOutside(chooseAccountInOwnWindow, true);
 export function openLaunchAccountWindow(appId: number, launch: () => void, cancel?: () => void) {
-  chooseAccountInOwnWindow(appId, launch, cancel);
+  alsoOutside(chooseAccountInOwnWindow)(appId, launch, cancel);
 }
 
 // After every module has loaded (installs.ts would otherwise reset it while loading).
-setTimeout(() => setLaunchAccountChooser((appId) => epicOwners(appId).length >= 2, chooseAccountForLaunch, chooseAccountInOwnWindow), 0);
+setTimeout(() => setLaunchAccountChooser((appId) => epicOwners(appId).length >= 2, askForLaunch, askInOwnWindow), 0);
+// A question from before this start of weener's page is over.
+setTimeout(() => void call('ask.close').catch(() => {}), 0);
 
 /** Purchase: the game's page on the Epic store, in Steam's browser. */
 export function openEpicStorePage(appId: number) {
@@ -537,17 +759,18 @@ export function openEpicStorePage(appId: number) {
     .catch(() => openInSteamBrowser(`https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(g.title)}`));
 }
 
-const changeAccountDialog = (): DialogSpec =>
-  steamSwitcherCss()
-    ? { title: '', description: '', body: (close) => h(SteamSwitcher, { close }), bare: true, noButtons: true }
-    : { title: steamText('#ChangeUser_Title'), description: t('account.chooser.subtitle'), body: (close) => h(AccountTiles, { close }), centered: true, noButtons: true };
+const changeAccountDialog = (): DialogSpec => accountDialog({ title: steamText('#ChangeUser_Title'), text: t('account.chooser.subtitle') });
+
+/** weener's own Change account window (Steam's needs two saved Steam sign-ins). */
+export function openChangeAccount() {
+  openModal(changeAccountDialog());
+}
 
 // After adding an account: Steam's Change account window with the accounts not in use (the new one
-// among them); without it, weener's copy on the desktop and the account page's menu in Big Picture.
+// among them); without it, weener's copy.
 setAfterAccountAdded(() => {
   if (epicAccounts().length < 2) return;
-  const bp = inBigPicture();
-  void openEpicAccountChooser({}).then((ok) => ok || (bp ? openBigPictureAccountSwitcher() : openModal(changeAccountDialog())));
+  void openEpicAccountChooser({}).then((ok) => ok || openChangeAccount());
 });
 
 const signOutDialog = (account: Account): DialogSpec => ({

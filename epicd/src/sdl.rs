@@ -242,15 +242,103 @@ pub fn default_tags(cfg: &Path, app: &str) -> Option<BTreeSet<String>> {
     Some(std::iter::once(String::new()).chain(required).collect())
 }
 
+/// Whether an install with these tags brings a file (`legendary list-files --json`).
+pub fn wanted(f: &Value, tags: &BTreeSet<String>) -> bool {
+    match f["install_tags"].as_array() {
+        Some(t) if !t.is_empty() => t.iter().any(|t| t.as_str().is_some_and(|t| tags.contains(t))),
+        _ => tags.contains(""),
+    }
+}
+
+/// The install tags of a game folder nobody here chose parts for (taken over from a drive, another person
+/// or the Epic launcher): what every install needs, and each further part that is there (nine of ten of its
+/// files, so a part with a damaged file is repaired, not dropped).
+fn tags_on_disk(files: &Value, required: &BTreeSet<String>, there: impl Fn(&str) -> bool) -> BTreeSet<String> {
+    let mut parts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for f in files.as_array().into_iter().flatten().filter(|f| !wanted(f, required)) {
+        let here = f["filename"].as_str().is_some_and(&there);
+        for t in f["install_tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str()) {
+            let n = parts.entry(t.to_string()).or_default();
+            n.0 += 1;
+            n.1 += usize::from(here);
+        }
+    }
+    required.iter().cloned().chain(parts.into_iter().filter(|(_, (all, here))| here * 10 >= all * 9).map(|(t, _)| t)).collect()
+}
+
+/// The parts legendary installs or updates of a game: the ones it has noted, else what every install needs.
+/// None: every file.
+pub fn chosen_tags(cfg: &Path, app: &str) -> Option<BTreeSet<String>> {
+    if !has_parts(cfg, app) {
+        return None;
+    }
+    let ini = std::fs::read_to_string(cfg.join("config.ini")).unwrap_or_default();
+    match noted_tags(&ini, app) {
+        Some(t) => Some(t),
+        None if parts_noted(&ini, app) => None,
+        None => default_tags(cfg, app),
+    }
+}
+
+/// `install_tags` of a game in legendary's config.ini.
+fn noted_tags(ini: &str, app: &str) -> Option<BTreeSet<String>> {
+    let header = format!("[{app}]");
+    let mut section = ini.lines().map(str::trim).skip_while(|l| *l != header).skip(1).take_while(|l| !l.starts_with('['));
+    section.find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "install_tags").map(|(_, v)| v.split(',').map(|t| t.trim().to_string()).collect()))
+}
+
+/// Whether legendary's config.ini says which parts of the game are installed (or that it has none).
+fn parts_noted(ini: &str, app: &str) -> bool {
+    let header = format!("[{app}]");
+    let section = ini.lines().map(str::trim).skip_while(|l| *l != header).skip(1).take_while(|l| !l.starts_with('['));
+    section.filter_map(|l| l.split('=').next()).any(|k| matches!(k.trim(), "install_tags" | "disable_sdl"))
+}
+
+/// Before the files of a game legendary installs in parts are checked: it is told which parts are there.
+/// After an import it doesn't know, checks for every file there is, and then asks for the parts on its
+/// console, where nobody answers: the check of every Fortnite taken over ended with "EOF when reading a
+/// line" (found 2027-01-01). Nothing is done when it knows.
+pub fn note_parts(state: &State, cfg: &Path, app: &str) {
+    let ini = cfg.join("config.ini");
+    if !has_parts(cfg, app) || parts_noted(&std::fs::read_to_string(&ini).unwrap_or_default(), app) {
+        return;
+    }
+    let (root, _, files) = match crate::lan::installed_files(state, cfg, app) {
+        Ok(f) => f,
+        Err(e) => return crate::log(&format!("{app}: its parts are not known: {e}")),
+    };
+    // (its list of parts can't be had: what is there stays, nothing more is fetched)
+    let required = default_tags(cfg, app).unwrap_or_else(|| BTreeSet::from([String::new()]));
+    let tags = tags_on_disk(&files, &required, |f| crate::lan::safe_join(&root, f).is_some());
+    let line = tags.iter().cloned().collect::<Vec<_>>().join(",");
+    let _lock = crate::legendary::AccountLock::take(cfg);
+    if let Some(new) = crate::proton::with_option(&std::fs::read_to_string(&ini).unwrap_or_default(), app, "install_tags", &line) {
+        let ok = crate::sys::write_atomic(&ini, new).is_ok();
+        crate::log(&format!("{app}: {} of its parts are here ({} beyond what it needs){}", tags.len(), tags.len() - required.len(), if ok { "" } else { "; not noted" }));
+    }
+}
+
+/// The same install in another account's folder: that account's legendary is told the same parts (without them an
+/// update of Fortnite there would bring all 169 GB). Nothing when it knows, or the first one doesn't.
+pub fn copy_parts(from: &Path, to: &Path, app: &str) {
+    let text = |c: &Path| std::fs::read_to_string(c.join("config.ini")).unwrap_or_default();
+    let Some(tags) = noted_tags(&text(from), app) else { return };
+    let _lock = crate::legendary::AccountLock::take(to);
+    let ini = text(to);
+    if parts_noted(&ini, app) {
+        return;
+    }
+    if let Some(new) = crate::proton::with_option(&ini, app, "install_tags", &tags.into_iter().collect::<Vec<_>>().join(",")) {
+        let ok = crate::sys::write_atomic(to.join("config.ini"), new).is_ok();
+        crate::log(&format!("{app}: its parts {} for the other account", if ok { "noted" } else { "couldn't be noted" }));
+    }
+}
+
 /// The bytes of a build's files (`legendary list-files --json`) that an install with these tags brings,
 /// each file once (a file can have several tags; adding up legendary's per-tag sizes counted 24 GB of
 /// Fortnite twice).
 pub fn size_of(files: &Value, tags: &BTreeSet<String>) -> u64 {
-    let wanted = |f: &Value| match f["install_tags"].as_array() {
-        Some(t) if !t.is_empty() => t.iter().any(|t| t.as_str().is_some_and(|t| tags.contains(t))),
-        _ => tags.contains(""),
-    };
-    files.as_array().into_iter().flatten().filter(|f| wanted(f)).filter_map(|f| f["file_size"].as_u64()).sum()
+    files.as_array().into_iter().flatten().filter(|f| wanted(f, tags)).filter_map(|f| f["file_size"].as_u64()).sum()
 }
 
 /// Which visible optional components are installed, from the game's install tags (empty = every
@@ -417,6 +505,27 @@ mod tests {
         assert_eq!(installed(&f, &[]).len(), 2);
     }
 
+    #[test]
+    fn parts_are_known_from_what_is_there() {
+        let f = |n: &str, tags: &[&str]| json!({ "filename": n, "file_size": 1, "install_tags": tags });
+        let hd: Vec<Value> = (0..20).map(|i| f(&format!("hd{i}"), &["Hd"])).collect();
+        let mut files = vec![f("exe", &[]), f("core", &["Core"]), f("both", &["Core", "Stw"]), f("stw", &["Stw"]), f("de", &["De"])];
+        files.extend(hd);
+        let files = Value::Array(files);
+        let need: BTreeSet<String> = ["".to_string(), "Core".to_string()].into();
+        let tags = |gone: &[&str]| tags_on_disk(&files, &need, |f| !gone.contains(&f)).into_iter().collect::<Vec<_>>().join(",");
+        assert_eq!(tags(&["stw", "de", "hd3", "hd4"]), ",Core,Hd"); // two of twenty damaged: repaired
+        assert_eq!(tags(&["stw", "de", "hd3", "hd4", "hd5"]), ",Core");
+        assert_eq!(tags(&["core", "exe", "stw", "de"]), ",Core,Hd"); // what it needs always counts
+        assert!(parts_noted("[Other]\ninstall_tags = a\n\n[Fortnite]\nwine_prefix = /x\ninstall_tags = ,Core\n", "Fortnite"));
+        assert!(parts_noted("[Fortnite]\ndisable_sdl = true", "Fortnite"));
+        assert!(!parts_noted("[Fortnite]\nwine_prefix = /x\n[Other]\ninstall_tags = a", "Fortnite"));
+        assert_eq!(noted_tags("[Other]\ninstall_tags = a\n[Fortnite]\ninstall_tags = ,Core\n", "Fortnite"), Some(need.clone()));
+        assert_eq!(noted_tags("[Fortnite]\ndisable_sdl = true\n[Other]\ninstall_tags = a", "Fortnite"), None);
+        let ini = crate::proton::with_option("[Fortnite]\nwine_prefix = /x\n", "Fortnite", "install_tags", ",Core").unwrap();
+        assert_eq!(ini, "[Fortnite]\nwine_prefix = /x\ninstall_tags = ,Core\n");
+    }
+
     /// By hand, with the real list: WEENER_CFG = a folder with legendary's version.json, WEENER_FILES = the
     /// output of `legendary list-files Fortnite --json`.
     #[test]
@@ -426,6 +535,12 @@ mod tests {
         let files: Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("WEENER_FILES").expect("WEENER_FILES")).unwrap()).unwrap();
         let tags = default_tags(&cfg, "Fortnite").expect("the list");
         println!("{} tags, {} bytes; kept for legendary: {}", tags.len(), size_of(&files, &tags), cfg.join("tmp").join("Fortnite.json").is_file());
+        // WEENER_ROOT = the installed game: the parts found there, and legendary's own note of them
+        if let Ok(root) = std::env::var("WEENER_ROOT").map(PathBuf::from) {
+            let found = tags_on_disk(&files, &tags, |f| crate::lan::safe_join(&root, f).is_some());
+            let noted: BTreeSet<String> = std::env::var("WEENER_TAGS").unwrap_or_default().split(',').map(str::to_string).collect();
+            println!("found {} ({} bytes), noted {} ({} bytes), only found {:?}, only noted {:?}", found.len(), size_of(&files, &found), noted.len(), size_of(&files, &noted), found.difference(&noted), noted.difference(&found));
+        }
     }
 
     #[test]

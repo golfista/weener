@@ -34,6 +34,8 @@ interface ChooserMode {
   onChosen?: (id: string) => void;
   /** The window closed without a choice (a launch waiting on it is cancelled). */
   onClosed?: () => void;
+  /** Steam never showed it. */
+  onMissing?: () => void;
   chosen?: boolean;
   /** Link mode (user, 2026-12-09): Steam's own tiles (its saved sign-ins); choosing one calls this
    *  with that Steam login name instead of switching anything. No "+", no toggle. */
@@ -81,7 +83,17 @@ export function bigPictureOnScreen(): boolean {
   }
 }
 
-function openInBigPicture(url: string) {
+/** Big Picture's own window. */
+export function bigPictureWindow(): Window | undefined {
+  try {
+    return (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance.BrowserWindow || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A page in Big Picture's own browser. */
+export function openInBigPicture(url: string) {
   try {
     (window as any).SteamUIStore.WindowStore.GamepadUIMainWindowInstance.Navigator.SteamWeb(url);
   } catch {}
@@ -174,9 +186,26 @@ export async function openEpicAccountChooser(m: ChooserMode): Promise<boolean> {
   }
   // If Steam never shows it (nothing rendered the window), Epic mode and the guard end anyway.
   setTimeout(() => {
-    if (mode === m && !closeChooser) endChooser();
+    if (mode !== m || closeChooser) return;
+    if (m.onMissing) m.onClosed = undefined;
+    endChooser();
+    if (m.onMissing) m.onMissing();
   }, 5000);
   return true;
+}
+
+/** Closes the window without a choice and without a word to who opened it (answered somewhere else). */
+export function closeEpicAccountChooser() {
+  const m = mode;
+  if (!m) return;
+  m.chosen = true;
+  m.onClosed = m.onMissing = undefined;
+  if (closeChooser) return closeChooser();
+  // Still on its way: closed once it's there, never left to Steam's own tiles.
+  const wait = setInterval(() => {
+    if (mode !== m) return clearInterval(wait);
+    if (closeChooser) clearInterval(wait), closeChooser();
+  }, 100);
 }
 
 function endChooser() {
