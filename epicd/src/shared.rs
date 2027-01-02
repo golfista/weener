@@ -37,6 +37,8 @@ const BEAT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_secs(20);
 /// How long a finished game's copy may take to arrive.
 const ARRIVES: Duration = Duration::from_secs(120);
+/// How often the library folders are looked at for a new copy.
+const LOOK: Duration = Duration::from_secs(5);
 
 fn file() -> Option<PathBuf> {
     #[cfg(test)]
@@ -124,6 +126,53 @@ pub fn stage_of(state: &State, app: &str) -> Option<(PathBuf, String)> {
     let text = std::fs::read_to_string(file()?).ok().filter(|t| t.len() <= 256 * 1024)?;
     let dir = stage_in(&text, app, &latest(&crate::rpc::read_library(state), app)?)?;
     Some((dir, parse(&text, 0).0))
+}
+
+/// A copy of the game is in one of Steam's library folders.
+pub fn copy_there(steam: &Path, app: &str) -> bool {
+    crate::libscan::library_folders(steam).iter().any(|l| arrived(&l.join("steamapps").join("epic"), app))
+}
+
+/// The library owns the game and doesn't have it installed, and nobody asked for it here (or just removed it).
+fn wants(lib: &Value, list: &[Job], now: u64, app: &str) -> bool {
+    let g = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app));
+    g.is_some_and(|g| !g["installed"].is_object() && g["owners"].as_array().is_some_and(|o| !o.is_empty()))
+        && !list.iter().any(|j| j.app_name == app && (matches!(j.state.as_str(), "queued" | "running" | "paused" | "scheduled") || (j.state == "done" && now.saturating_sub(j.finished_at) <= 120)))
+}
+
+/// The copies put into Steam's library folders, so that a new one is taken over at once, not at the next
+/// refresh of the library (10 minutes): a player signed in, got the game a few seconds later and was told
+/// three times that it isn't installed (2027-01-01).
+#[derive(Default)]
+struct Copies {
+    /// Manifests dealt with (installed, or taken over once), as they were then.
+    settled: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+}
+
+impl Copies {
+    /// The games whose copy is new and wanted here. `lib` is read only when there's a manifest to look at.
+    fn new_ones(&mut self, steam: &Path, lib: &dyn Fn() -> Value, list: &[Job], now: u64) -> Vec<String> {
+        let there: Vec<_> = crate::libscan::manifests(steam).into_iter().map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).ok(), p)).map(|(t, p)| (p, t)).collect();
+        self.settled.retain(|s| there.contains(s));
+        let open: Vec<_> = there.into_iter().filter(|m| !self.settled.contains(m)).collect();
+        if open.is_empty() {
+            return Vec::new();
+        }
+        let lib = lib();
+        let mut new = Vec::new();
+        for m in open {
+            let Some(app) = std::fs::read_to_string(&m.0).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["appName"].as_str().map(str::to_string)) else { continue };
+            let installed = lib["games"].as_array().into_iter().flatten().any(|g| g["appName"].as_str() == Some(app.as_str()) && g["installed"].is_object());
+            let take = !installed && wants(&lib, list, now, &app) && m.0.parent().is_some_and(|epic| arrived(epic, &app));
+            if installed || take {
+                self.settled.push(m);
+            }
+            if take {
+                new.push(app);
+            }
+        }
+        new
+    }
 }
 
 /// A finished copy: its manifest (written last) and its folder are in the library.
@@ -266,7 +315,7 @@ pub fn start(state: Arc<State>) {
         let _ = std::fs::remove_file(&out); // from a weener that stopped mid-download
         let (mut written, mut at) = (serde_json::Map::new(), Instant::now());
         let mut last = (String::new(), (Instant::now(), 0u64));
-        let mut looked: Option<(String, Instant)> = None;
+        let (mut copies, mut looked) = (Copies::default(), Instant::now());
         loop {
             if file().is_none() {
                 if THEIRS.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
@@ -292,11 +341,7 @@ pub fn start(state: Arc<State>) {
             }
             // Someone else's download of a game owned and not installed here, and not asked for here.
             let (device, entries) = theirs_now;
-            let wanted = |app: &str| {
-                let g = lib["games"].as_array().into_iter().flatten().find(|g| g["appName"].as_str() == Some(app));
-                g.is_some_and(|g| !g["installed"].is_object()) && !list.iter().any(|j| j.app_name == app && (matches!(j.state.as_str(), "queued" | "running" | "paused" | "scheduled") || (j.state == "done" && now.saturating_sub(j.finished_at) <= 120)))
-            };
-            let other = entries.into_iter().find(|(app, e)| e.coming() && wanted(app) && latest(&lib, app).is_some_and(|v| same_build(&v, &e.version)));
+            let other = entries.into_iter().find(|(app, e)| e.coming() && wants(&lib, &list, now, app) && latest(&lib, app).is_some_and(|v| same_build(&v, &e.version)));
             let shown = other.map(|(app, e)| {
                 if last.0 != app {
                     last = (app.clone(), (Instant::now(), 0));
@@ -312,25 +357,20 @@ pub fn start(state: Arc<State>) {
             let changed = {
                 let mut t = THEIRS.lock().unwrap_or_else(|e| e.into_inner());
                 let changed = t.as_ref().map(|j| (j.app_name.clone(), j.downloaded_bytes)) != shown.as_ref().map(|j| (j.app_name.clone(), j.downloaded_bytes));
-                // gone from the list: its copy arrives now, and is looked for until it's there
-                if let (Some(old), None) = (t.as_ref(), &shown) {
-                    looked = Some((old.app_name.clone(), Instant::now()));
-                }
                 *t = shown;
                 changed
             };
             if changed {
                 jobs::publish_progress(&state);
             }
-            // The copy is there: taken over now, not at the next refresh of the library (10 minutes).
-            if let Some((app, since)) = looked.clone() {
-                if !wanted(&app) || since.elapsed() > ARRIVES {
-                    looked = None;
-                } else if crate::libscan::library_folders(&state.steam_dir).iter().any(|l| arrived(&l.join("steamapps").join("epic"), &app)) {
-                    crate::log(&format!("{app}: a copy from this PC's other download has arrived"));
+            // A new copy in the library folders: the refresh takes it over (libscan.rs).
+            if looked.elapsed() >= LOOK {
+                let new = copies.new_ones(&state.steam_dir, &|| crate::rpc::read_library(&state), &list, now);
+                if !new.is_empty() {
+                    crate::log(&format!("{}: a copy has arrived in the library folder", new.join(", ")));
                     crate::rpc::refresh_library_async(state.clone());
-                    looked = None;
                 }
+                looked = Instant::now();
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -403,6 +443,36 @@ mod tests {
         std::fs::write(d.join("weenermanifest_App.json"), r#"{"appName":"App","installDir":"../Game"}"#).unwrap();
         assert!(!arrived(&d, "App"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_new_copy_is_taken_over_once() {
+        let steam = std::env::temp_dir().join(format!("weener-copies-{}", std::process::id()));
+        let epic = steam.join("steamapps/epic");
+        std::fs::create_dir_all(&epic).unwrap();
+        let lib = |owners: Value, installed: Value| json!({ "games": [{ "appName": "App", "owners": owners, "installed": installed }] });
+        let (mine, not_mine, there) = (lib(json!(["a"]), Value::Null), json!({ "games": [] }), lib(json!(["a"]), json!({ "path": "x" })));
+        let mut c = Copies::default();
+        let mut look = |l: &Value, jobs: &[Job]| c.new_ones(&steam, &|| l.clone(), jobs, 1000);
+        assert!(look(&mine, &[]).is_empty());
+        let manifest = epic.join("weenermanifest_App.json");
+        std::fs::write(&manifest, r#"{"appName":"App","installDir":"Game"}"#).unwrap();
+        assert!(look(&mine, &[]).is_empty(), "its folder isn't there");
+        std::fs::create_dir_all(epic.join("Game")).unwrap();
+        assert!(look(&not_mine, &[]).is_empty(), "nobody signed in owns it yet");
+        let mut j = jobs::new_job("App", "App", 7, "a", "uninstall", None);
+        (j.state, j.finished_at) = ("done".into(), 950);
+        assert!(look(&mine, &[j]).is_empty(), "just uninstalled");
+        assert!(copy_there(&steam, "App") && !copy_there(&steam, "Other"));
+        assert_eq!(look(&mine, &[]), ["App"]);
+        assert!(look(&mine, &[]).is_empty(), "once, also if it couldn't be taken over");
+        // gone and there again
+        std::fs::remove_file(&manifest).unwrap();
+        assert!(look(&mine, &[]).is_empty());
+        std::fs::write(&manifest, r#"{"appName":"App","installDir":"Game"}"#).unwrap();
+        assert!(look(&there, &[]).is_empty(), "installed");
+        assert!(look(&mine, &[]).is_empty(), "uninstalled since: not brought back");
+        let _ = std::fs::remove_dir_all(&steam);
     }
 
     /// Two people on one PC, each with a real State; the test plays the PC's own program: it copies one's

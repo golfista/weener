@@ -9,6 +9,7 @@
 // stable.
 
 import { isLocalApp } from '../steam/localApp';
+import { cachedDetails, WEENER_EXE } from '../steam/shortcutDetails';
 import { iconSetNow } from './icons';
 import { call } from '../ipc';
 import { readAccount, writeAccount } from '../steam/accountStorage';
@@ -53,15 +54,6 @@ function overview(appId: number) {
   }
 }
 
-/** A shortcut's target (Steam's app details), or null. */
-function shortcutExe(appId: number): Promise<string | null> {
-  return shortcutDetails(appId).then((d) => d && d.exe);
-}
-
-/** weener's own program as a shortcut's target: `…\epicd.exe` on Windows, `…/epicd` on Linux (quoted or not). */
-const WEENER_EXE = /(^|[\\/"])epicd(\.exe)?"?\s*$/i;
-
-/** A shortcut's program and launch options (Steam's app details). */
 function validLogoPosition(p: any): boolean {
   if (!p || typeof p !== 'object' || typeof p.pinnedPosition !== 'string' || !/^[A-Za-z]{1,24}$/.test(p.pinnedPosition)) return false;
   for (const k of ['nWidthPct', 'nHeightPct']) if (k in p && !(typeof p[k] === 'number' && p[k] >= 0 && p[k] <= 100)) return false;
@@ -70,36 +62,6 @@ function validLogoPosition(p: any): boolean {
 
 /** Shortcuts found not to be weener's this session (the clean-up pass skips them). */
 const notWeeners = new Set<number>();
-
-function shortcutDetails(appId: number): Promise<{ exe: string; options: string } | null> {
-  return new Promise((resolve) => {
-    const apps = (window as any).SteamClient && (window as any).SteamClient.Apps;
-    if (!apps || typeof apps.RegisterForAppDetails !== 'function') return resolve(null);
-    let reg: any = null;
-    const done = (v: { exe: string; options: string } | null) => {
-      clearTimeout(timer);
-      try {
-        reg && reg.unregister && reg.unregister();
-      } catch {}
-      resolve(v);
-    };
-    const timer = setTimeout(() => done(null), 4000);
-    try {
-      reg = apps.RegisterForAppDetails(appId, (d: any) => done(d && typeof d.strShortcutExe === 'string' ? { exe: d.strShortcutExe, options: typeof d.strLaunchOptions === 'string' ? d.strLaunchOptions : '' } : null));
-    } catch {
-      done(null);
-    }
-  });
-}
-
-/** Each shortcut's program and launch options this session (they never change for an id). */
-const detailsCache = new Map<number, { exe: string; options: string } | null>();
-async function cachedDetails(appId: number) {
-  if (detailsCache.has(appId)) return detailsCache.get(appId)!;
-  const d = await shortcutDetails(appId);
-  if (d) detailsCache.set(appId, d);
-  return d;
-}
 
 /** This PC's shortcuts, once Steam has loaded them (their number unchanged for 2 s, at most 30 s). */
 async function localShortcuts(): Promise<any[]> {
@@ -507,8 +469,6 @@ onAppOverviewChanges(() => {
  * shortcuts; if it ever does, Steam's value wins.
  */
 const epicAcquired = new Map<number, number>();
-/** Recently acquired games Steam was asked to re-sort this session. */
-const resorted = new Set<number>();
 // Steam resets a shortcut's activity time when it updates the app: put it back each time.
 onAppOverviewChanges(() => {
   for (const [appId, rt] of epicAcquired) {
@@ -520,6 +480,7 @@ export function applyEpicAcquired(appId: number, rt: number) {
   epicAcquired.set(appId, rt);
   const o = overview(appId);
   if (!o || !rt) return;
+  resortSoon();
   const curAcq = Object.getOwnPropertyDescriptor(o, 'rt_purchased_time');
   if (curAcq && curAcq.configurable === false) {
     // Steam's newer overview objects have fixed fields (MobX observables): set the values the
@@ -532,7 +493,6 @@ export function applyEpicAcquired(appId: number, rt: number) {
     return;
   }
   // Each field on its own: Steam's next overview can carry one of them over and not the other.
-  let changed = false;
   if (!(curAcq && curAcq.get && (curAcq.get as any).__weener)) {
     let steam = Number(o.rt_purchased_time) || 0;
     const get: any = () => steam || rt;
@@ -545,7 +505,6 @@ export function applyEpicAcquired(appId: number, rt: number) {
       enumerable: true,
       configurable: true,
     });
-    changed = true;
   }
   // Steam's Recent sort and month groups use rt_recent_activity_time, which for a Steam game is
   // also set by its purchase: a newly bought or claimed Epic game goes to the top the same way.
@@ -568,29 +527,43 @@ export function applyEpicAcquired(appId: number, rt: number) {
       enumerable: true,
       configurable: true,
     });
-    changed = true;
   }
-  // Steam's Recent order is computed once and only redone when Steam updates an app; a value set
-  // here doesn't redo it. For a game bought or claimed lately, Steam is asked once per session to
-  // update the shortcut the native way: its name with an invisible zero-width character, then its
-  // name again (nothing visible changes; Steam re-sorts with the times above).
-  if (rt > Date.now() / 1000 - 14 * 86400 && !resorted.has(appId)) {
-    resorted.add(appId);
-    void changed;
-    setTimeout(() => {
-      try {
-        const cur = overview(appId);
-        const name = String((cur && cur.display_name) || '').replace(/​/g, '');
-        if (!name) return;
-        const SC = (window as any).SteamClient;
-        SC.Apps.SetShortcutName(appId, name + '​');
-        setTimeout(() => {
-          try {
-            SC.Apps.SetShortcutName(appId, name);
-          } catch {}
-        }, 400);
-      } catch {}
-    }, 2000);
+}
+
+let resortTimer: any = null;
+let resortedAt = 0;
+/**
+ * Steam's Recent order is computed once and only redone when its map of apps changes; a value set on an
+ * entry doesn't redo it, so a game bought or claimed lately stayed far down. Looked at a moment after
+ * games got their times.
+ */
+function resortSoon() {
+  if (resortTimer) return;
+  resortTimer = setTimeout(() => {
+    resortTimer = null;
+    resortRecent();
+  }, Math.max(2000, resortedAt + 10000 - Date.now()));
+}
+/**
+ * When the order is wrong, one entry is put into the map again as a copy, the way Steam's own "Sort as"
+ * does it: Steam works all its lists out anew. (Until 2027-01-01 the shortcut was renamed and back: Steam
+ * announced that to the person's other PCs, and each added the game as a new one every time.)
+ */
+function resortRecent() {
+  try {
+    const list: any[] = collectionStore.allRecentAppsCollection.allApps;
+    const at = (o: any) => Number(o.rt_recent_activity_time) || 0;
+    if (!list.some((o, i) => i > 0 && at(o) > at(list[i - 1]))) return;
+    const map = appStore.m_mapApps;
+    // any entry does; not one with live fields (a copy would lose them), a shortcut rather than a Steam game
+    const plain = list.filter((o) => typeof o.BHasObservables === 'function' && !o.BHasObservables() && map.get(o.appid) === o);
+    const o = plain.find((x) => x.app_type === 1073741824) || plain[0];
+    if (!o) return;
+    resortedAt = Date.now();
+    map.set(o.appid, Object.assign(Object.create(Object.getPrototypeOf(o)), o));
+    status.resorted = (status.resorted || 0) + 1;
+  } catch (e) {
+    console.warn('[weener] Recent order', e);
   }
 }
 

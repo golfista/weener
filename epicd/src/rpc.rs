@@ -495,6 +495,8 @@ fn dispatch(state: &Arc<State>, method: &str, p: &Value) -> Result<Value, String
             crate::ask::close(&state.data_dir, p["id"].as_str());
             Ok(json!(true))
         }
+        // The texts of a launch's known errors in the page's language (launchtext.rs).
+        "launch.texts" => crate::launchtext::store(&state.data_dir, &p["texts"]).map(|_| json!(true)),
         "launch.choice" => {
             let app = p["appName"].as_str().ok_or("appName missing")?;
             // "retry", Steam's Cloud Conflict answers, a launch choice's index (Steam's chooser), else "continue"

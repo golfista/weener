@@ -77,9 +77,15 @@ pub fn main(app: &str) -> i32 {
     match run(app, &weener_dir) {
         Ok(()) => 0,
         Err(msg) => {
+            let (text, known) = crate::launchtext::shown(&weener_dir.join("data"), &msg);
+            let msg = crate::msg::english(&msg);
             log(&format!("launch {app} failed: {msg}"));
-            // the error, and whether to send a report of it
-            crate::crash::ask_after_error("weener", &msg, "launch", &format!("launch {app} failed: {msg}"));
+            if known {
+                crate::sys::error_box("weener", &text);
+            } else {
+                // the error, and whether to send a report of it
+                crate::crash::ask_after_error("weener", &msg, "launch", &format!("launch {app} failed: {msg}"));
+            }
             1
         }
     }
@@ -215,9 +221,10 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
     // Fortnite Festival is its own Steam game); everything else plays its game.
     let steps = Steps::new(&data, entry);
     steps.set("starting");
-    let library: Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or("weener's library isn't ready yet. Open the WEENER tab in Steam and try again.")?;
+    let library: Value = std::fs::read_to_string(data.join("library.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or_else(|| crate::msg::err("launchNotReady", json!({}), "weener's library isn't ready yet. Try again in a moment."))?;
     let find = |a: &str| library["games"].as_array().and_then(|g| g.iter().find(|x| x["appName"].as_str() == Some(a)));
-    let mut game = find(entry).ok_or_else(|| format!("{entry} isn't in your Epic library."))?;
+    let not_owned = |a: &str| crate::msg::err("launchNotOwned", json!({ "game": a }), format!("{a} isn't in your Epic library."));
+    let mut game = find(entry).ok_or_else(|| not_owned(entry))?;
     // A game's mode (Festival, LEGO Fortnite…; rpc add_launch_modes): its base game, with the
     // mode's arguments.
     let mut mode_args: Vec<String> = Vec::new();
@@ -225,21 +232,31 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
     if let Some(base) = game["launchVia"].as_str() {
         mode_args = split_args(game["launchArgs"].as_str().unwrap_or(""));
         log(&format!("{}: plays {base} with {}", game["title"].as_str().unwrap_or(entry), mode_args.join(" ")));
-        game = find(base).ok_or_else(|| format!("{base} isn't in your Epic library."))?;
+        game = find(base).ok_or_else(|| not_owned(base))?;
         app = game["appName"].as_str().unwrap_or(base);
     }
     let title = game["title"].as_str().unwrap_or(app);
     if game["installed"]["source"].as_str() == Some("launcher") {
-        return Err(format!(
-            "{title} is still installed by the Epic Games Launcher.\n\nSign in to an Epic account that owns it in the WEENER tab: weener takes it over by itself, or use WEENER → Setup guide to move it into a Steam library. Nothing is downloaded again."
+        return Err(crate::msg::err(
+            "launchFromLauncher",
+            json!({ "game": title }),
+            format!("{title} is still installed by the Epic Games Launcher.\n\nSign in to an Epic account that owns it in Steam Settings → weener: weener takes it over by itself. Nothing is downloaded again."),
         ));
     }
     if game["installed"]["source"].as_str() == Some("orphan") {
-        return Err(format!(
-            "{title} belongs to an Epic account that isn't signed in on this PC.\n\nSign in to an Epic account that owns it in Steam Settings → weener (nothing is downloaded again), or buy it on the Epic Games Store."
+        return Err(crate::msg::err(
+            "launchOtherAccount",
+            json!({ "game": title }),
+            format!("{title} belongs to an Epic account that isn't signed in on this PC.\n\nSign in to an Epic account that owns it in Steam Settings → weener (nothing is downloaded again), or buy it on the Epic Games Store."),
         ));
     }
-    let installer = game["installed"]["accountId"].as_str().ok_or_else(|| format!("{title} isn't installed yet. Press Install on its page in Steam."))?;
+    let installer = game["installed"]["accountId"].as_str().ok_or_else(|| {
+        // (a copy somebody else on this PC left here is taken over by weener within seconds: shared.rs)
+        if cfg!(target_os = "linux") && data.join("shared-file").exists() && crate::shared::copy_there(&crate::proton::steam_dir(), app) {
+            return crate::msg::err("launchBeingAdded", json!({ "game": title }), format!("{title} is being added to your library. Try again in a moment."));
+        }
+        crate::msg::err("launchNotInstalled", json!({ "game": title }), format!("{title} isn't installed yet. Press Install on its page in Steam."))
+    })?;
     // Linux: Easy Anti-Cheat games need EAC Linux v2's requirements; say which one is missing.
     crate::eac::check_before_launch(app, title)?;
     let legendary = Legendary { exe: weener_dir.join("legendary").join(crate::sys::exe("legendary")) };
@@ -445,7 +462,9 @@ fn run(entry: &str, weener_dir: &Path) -> Result<(), String> {
     let out = legendary.run(&cfg, &largs)?;
     if !out.ok {
         if crate::legendary::network_crash(&out.stderr) {
-            return Err(format!("Couldn't start {title}: Epic couldn't be reached ({}).\n\nCheck your internet connection and press Play again.", last_error(&out.stderr)));
+            let why = last_error(&out.stderr);
+            log(&format!("{title}: {why}"));
+            return Err(crate::msg::err("launchUnreachable", json!({ "game": title }), format!("Couldn't start {title}: Epic couldn't be reached.\n\nCheck your internet connection and press Play again.")));
         }
         return Err(format!("Couldn't start {title}: {}\n\nIf your Epic sign-in expired, sign in again in Steam Settings → weener.", last_error(&out.stderr)));
     }

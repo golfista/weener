@@ -151,16 +151,13 @@ pub fn disk_free(path: &Path) -> u64 {
     }
 }
 
-/// An error the user must see (the game couldn't start, …). (Launch errors now use ask_box, with
-/// the question whether to send a crash report.)
-#[allow(dead_code)]
+/// An error the user must see, with nothing to answer (a launch's known errors, launchtext.rs; others
+/// use ask_box, with the question whether to send a crash report).
 pub fn error_box(title: &str, text: &str) {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-        let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let m: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR) };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK};
+        message_box(title, text, MB_OK | MB_ICONERROR);
     }
     #[cfg(unix)]
     {
@@ -203,23 +200,27 @@ fn keep_on_top(title: &[u16], done: &std::sync::atomic::AtomicBool) {
     }
 }
 
+/// A message box that stays in front: Big Picture is a topmost full-screen window too and stayed above the
+/// question (second PC, 2026-12-13), so while the box is open it is put back on top of the topmost windows.
+#[cfg(windows)]
+fn message_box(title: &str, text: &str, kind: u32) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
+    let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let m: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (watch, title_w) = (done.clone(), t.clone());
+    std::thread::spawn(move || keep_on_top(&title_w, &watch));
+    let answer = unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), kind | MB_TOPMOST | MB_SETFOREGROUND) };
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    answer
+}
+
 /// A question the person answers (Yes / No), in front of other windows. True for Yes.
 pub fn ask_box(title: &str, text: &str, error: bool) -> bool {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
-        let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let m: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let icon = if error { MB_ICONERROR } else { MB_ICONQUESTION };
-        // Big Picture is a topmost full-screen window too and stayed above the question (second PC,
-        // 2026-12-13): while the question is open it is put back on top of the topmost windows.
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watch = done.clone();
-        let title_w = t.clone();
-        std::thread::spawn(move || keep_on_top(&title_w, &watch));
-        let yes = unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_YESNO | icon | MB_TOPMOST | MB_SETFOREGROUND) == IDYES };
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
-        yes
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_YESNO};
+        message_box(title, text, MB_YESNO | if error { MB_ICONERROR } else { MB_ICONQUESTION }) == IDYES
     }
     #[cfg(unix)]
     {

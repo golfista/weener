@@ -59,5 +59,12 @@
   "feedbackTooLarge": "The attachments are too large together (20 MB at most); leave some out",
   "feedbackOffline": "Couldn't send it. Check your internet connection and try again.",
   "feedbackLimit": "That's enough feedback for today from this network. Thanks! Try again tomorrow.",
-  "feedbackFailed": "The server didn't take it (HTTP {status}). Try again later."
+  "feedbackFailed": "The server didn't take it (HTTP {status}). Try again later.",
+  "launchNotReady": "weener's library isn't ready yet. Try again in a moment.",
+  "launchNotOwned": "{game} isn't in your Epic library.",
+  "launchFromLauncher": "{game} is still installed by the Epic Games Launcher.\n\nSign in to an Epic account that owns it in Steam Settings → weener: weener takes it over by itself. Nothing is downloaded again.",
+  "launchOtherAccount": "{game} belongs to an Epic account that isn't signed in on this PC.\n\nSign in to an Epic account that owns it in Steam Settings → weener (nothing is downloaded again), or buy it on the Epic Games Store.",
+  "launchBeingAdded": "{game} is being added to your library. Try again in a moment.",
+  "launchNotInstalled": "{game} isn't installed yet. Press Install on its page in Steam.",
+  "launchUnreachable": "Couldn't start {game}: Epic couldn't be reached.\n\nCheck your internet connection and press Play again."
 }

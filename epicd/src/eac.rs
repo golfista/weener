@@ -174,7 +174,8 @@ pub fn check_before_launch(app: &str, title: &str) -> Result<(), String> {
         }
         let miss = missing(&facts);
         if !miss.is_empty() {
-            return Err(format!("{title} uses Easy Anti-Cheat, which can't run on this PC yet:\n\n• {}", miss.join("\n• ")));
+            // (a known state, not a crash: no text for it in the translations yet, so English)
+            return Err(crate::msg::err("launchAntiCheat", serde_json::json!({}), format!("{title} uses Easy Anti-Cheat, which can't run on this PC yet:\n\n• {}", miss.join("\n• "))));
         }
     }
     Ok(())

@@ -5,6 +5,16 @@ what changed in each weener release. the newest is at the top. downloads are on 
 
 ---
 
+## 0.12.10-alpha, 2 january 2027
+
+### fixes
+- **games showing up twice (or twelve times)**: with the same steam account on more than one pc, steam could add another
+  pc's epic games to your library again each time steam started there. weener no longer causes it, and copies that are
+  already there are hidden: one entry per game. entries you added yourself stay.
+- **recently added games** are in the right place in the library's "recent" order again.
+- **when a game can't start** for a known reason (it isn't installed, it belongs to another epic account, epic can't be
+  reached…), the message is in steam's language and no longer asks to send a crash report.
+
 ## 0.12.9-alpha, 1 january 2027
 
 please update if you play fortnite with weener.

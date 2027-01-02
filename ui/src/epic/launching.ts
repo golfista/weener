@@ -10,6 +10,7 @@
 // epicd's launch process reports its steps (launch.status); see epicd launch.rs `Steps`.
 
 import { call, on } from '../ipc';
+import { loadLanguage, t } from '../i18n';
 import { chooseLaunchAccount } from './installs';
 import { openInSteamBrowser } from '../steam/router';
 import { allEpicGames } from './state';
@@ -369,7 +370,26 @@ function stopEpicGame(gameid: string, steamTerminate: () => void): boolean {
   return true;
 }
 
+/**
+ * The launcher (`epicd launch`) shows a launch's known errors itself and has no translations: it gets their
+ * texts in Steam's language (epicd launchtext.rs; `{game}` is filled in there).
+ */
+async function giveLaunchTexts() {
+  await loadLanguage();
+  const texts = {
+    launchNotReady: t('errors.launchNotReady'),
+    launchNotOwned: t('errors.launchNotOwned'),
+    launchFromLauncher: t('errors.launchFromLauncher'),
+    launchOtherAccount: t('errors.launchOtherAccount'),
+    launchBeingAdded: t('errors.launchBeingAdded'),
+    launchNotInstalled: t('errors.launchNotInstalled'),
+    launchUnreachable: t('errors.launchUnreachable'),
+  };
+  await call('launch.texts', { texts });
+}
+
 export function startEpicLaunches() {
+  giveLaunchTexts().catch(() => {});
   setEpicLaunchActions({
     stop: stopEpicGame,
     forApp(gameid) {

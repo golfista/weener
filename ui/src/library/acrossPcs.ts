@@ -7,7 +7,8 @@
 //  - each PC's id per Epic game (AppName) is kept in Steam's cloud storage (namespace 1, where Steam
 //    syncs collections), so every PC knows the others' ids even while they're off;
 //  - another PC's copy of a game this PC has is left out of Steam's lists (one row per game; the
-//    other PC stays reachable from the Play button's device menu, lan.ts);
+//    other PC stays reachable from the Play button's device menu, lan.ts); so are the copies Steam
+//    makes of another PC's shortcut as if it were this PC's own (shortcutDetails.ts foreignCopy);
 //  - a game's ids are in a collection all together or not at all (user collections, Favorites,
 //    Hidden): adding or removing any of them on any PC does the same for the others;
 //  - last played is the newest from any PC (user, 2026-12-16: "last player should sync"): each PC
@@ -18,6 +19,7 @@ import { call } from '../ipc';
 import { beforeAppOverviewChanges, onAppOverviewChanges } from '../steam/clienthooks';
 import { steamCloud, steamCloudNow } from '../steam/cloud';
 import { isLocalApp } from '../steam/localApp';
+import { cachedDetails, foreignCopy } from '../steam/shortcutDetails';
 
 declare const appStore: any;
 declare const collectionStore: any;
@@ -69,6 +71,13 @@ function readTwins(): Set<number> {
     return new Set();
   }
 }
+/** Copies of other PCs' weener games that Steam lists as this PC's own, and the shortcuts looked at. */
+const copies = new Set<number>();
+const checked = new Set<number>();
+/** Shortcuts with this PC's own program but no launch options (yet), and when they were first seen. */
+const suspects = new Map<number, number>();
+let ownExe = '';
+let checking = false;
 /** When a pending removal was first seen (key collection|AppName). */
 const pendingSince = new Map<string, number>();
 
@@ -218,11 +227,12 @@ function markTwins(apps: any[]): any[] {
   const changed: any[] = [];
   for (const o of apps) {
     if (!o || o.app_type !== SHORTCUT) continue;
-    if (isLocalApp(o)) {
+    const copy = copies.has(o.appid);
+    if (isLocalApp(o) && !copy) {
       if (markPlayed(o)) changed.push(o);
       continue;
     }
-    const hide = twins.has(o.appid);
+    const hide = copy || twins.has(o.appid);
     if (hide && o.visible_in_game_list !== false) {
       o.__weenerTwin = true;
       o.visible_in_game_list = false;
@@ -234,6 +244,46 @@ function markTwins(apps: any[]): any[] {
     }
   }
   return changed;
+}
+/** Looks at shortcuts not seen yet this session and hides the ones that are another PC's (foreignCopy). */
+async function findCopies() {
+  if (checking) return;
+  checking = true;
+  try {
+    if (!ownExe) ownExe = String(((await call('paths').catch(() => null)) || {}).epicd || '');
+    const mine = new Set(localIds.values());
+    const todo: any[] = (appStore.allApps || []).filter((o: any) => o && o.app_type === SHORTCUT && !checked.has(o.appid) && !mine.has(o.appid) && isLocalApp(o));
+    let found = 0;
+    let i = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(8, todo.length) }, async () => {
+        while (i < todo.length) {
+          const id = todo[i++].appid;
+          const d = await cachedDetails(id);
+          if (!d) continue; // (Steam didn't say in time: asked again next pass)
+          const verdict = foreignCopy(d, ownExe);
+          if (verdict === 'maybe') {
+            // weener sets the options right after making a shortcut: still none after 10 s is a copy
+            if (!suspects.has(id)) suspects.set(id, Date.now());
+            if (Date.now() - suspects.get(id)! < 10000) continue;
+          }
+          checked.add(id);
+          if (verdict === 'no') continue;
+          copies.add(id);
+          found++;
+        }
+      }),
+    );
+    acrossPcsStatus.copies = copies.size;
+    if (found) {
+      console.log(`[weener] ${found} copies of another PC's games left out of the library`);
+      markAll();
+    }
+  } catch (e) {
+    console.warn('[weener] copies of other PCs', e);
+  } finally {
+    checking = false;
+  }
 }
 function markAll() {
   const changed = markTwins(appStore.allApps || []);
@@ -406,6 +456,7 @@ async function pass() {
     await publish();
     rebuild();
     markAll();
+    await findCopies();
     await mirrorArt();
     // collections only once Steam has them (from its cloud) and this PC's games are known
     if (localIds.size && collectionStore.collectionsFromStorage && collectionStore.collectionsFromStorage.size) mirror();
@@ -428,6 +479,8 @@ export function startAcrossPcs() {
   beforeAppOverviewChanges((apps) => markTwins(apps));
   let t: any = null;
   const soon = () => {
+    // a new copy is hidden at once, not at the next pass (it needs this PC's own ids first)
+    if (localIds.size) void findCopies();
     clearTimeout(t);
     t = setTimeout(() => void pass(), 2000);
   };

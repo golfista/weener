@@ -45,6 +45,12 @@ fn epic_dir(library: &Path) -> PathBuf {
     library.join("steamapps").join("epic")
 }
 
+/// Every game's manifest in Steam's library folders.
+pub fn manifests(steam: &Path) -> Vec<PathBuf> {
+    let named = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("weenermanifest_") && n.ends_with(".json"));
+    library_folders(steam).iter().filter_map(|l| std::fs::read_dir(epic_dir(l)).ok()).flat_map(|d| d.flatten().map(|e| e.path())).filter(named).collect()
+}
+
 fn manifest_file(epic: &Path, app: &str) -> PathBuf {
     epic.join(format!("weenermanifest_{}.json", crate::launch::file_name(app)))
 }

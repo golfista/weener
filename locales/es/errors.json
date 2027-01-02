@@ -59,5 +59,12 @@
   "feedbackTooLarge": "Los adjuntos son demasiado grandes en total (20 MB como máximo); quita alguno",
   "feedbackOffline": "No se pudo enviar. Revisa tu conexión a internet e inténtalo de nuevo.",
   "feedbackLimit": "Ya se envió suficiente feedback hoy desde esta red. ¡Gracias! Inténtalo mañana.",
-  "feedbackFailed": "El servidor no lo aceptó (HTTP {status}). Inténtalo más tarde."
+  "feedbackFailed": "El servidor no lo aceptó (HTTP {status}). Inténtalo más tarde.",
+  "launchNotReady": "La biblioteca de weener aún no está lista. Inténtalo de nuevo en un momento.",
+  "launchNotOwned": "{game} no está en tu biblioteca de Epic.",
+  "launchFromLauncher": "{game} todavía está instalado por el Epic Games Launcher.\n\nInicia sesión con una cuenta de Epic que lo tenga en Configuración de Steam → weener: weener se encarga del juego solo. No se vuelve a descargar nada.",
+  "launchOtherAccount": "{game} pertenece a una cuenta de Epic que no tiene la sesión iniciada en este PC.\n\nInicia sesión con una cuenta de Epic que lo tenga en Configuración de Steam → weener (no se vuelve a descargar nada), o cómpralo en la Epic Games Store.",
+  "launchBeingAdded": "{game} se está añadiendo a tu biblioteca. Inténtalo de nuevo en un momento.",
+  "launchNotInstalled": "{game} aún no está instalado. Pulsa Instalar en su página de Steam.",
+  "launchUnreachable": "No se pudo iniciar {game}: no se puede acceder a Epic.\n\nRevisa tu conexión a internet y vuelve a pulsar Jugar."
 }
